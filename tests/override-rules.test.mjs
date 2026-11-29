@@ -68,6 +68,34 @@ test('one limit does not switch on the others', () => {
     assert.equal(requiresOverride('pay_out', 999999, t), false);
 });
 
+test('a limit of zero does not put a PIN in front of every sale', () => {
+    // "Needs approval at ... % and above" accepts 0, and a shopkeeper who
+    // wants every discount approved will type it. Under a plain "at or above"
+    // that gated 0% too, which is almost every sale in the shop, and the till
+    // could not complete one without a manager at it.
+    const t = parseThresholds({ discountPercent: 0 });
+    assert.equal(requiresOverride('discount', 0, t), false);
+    // It still does what they meant: any actual discount needs a manager.
+    assert.equal(requiresOverride('discount', 0.01, t), true);
+    assert.equal(requiresOverride('discount', 50, t), true);
+});
+
+test('nothing refunded and nothing paid out need no approval', () => {
+    const t = parseThresholds({ refundAmount: 0, payOutAmount: 0 });
+    assert.equal(requiresOverride('refund', 0, t), false);
+    assert.equal(requiresOverride('pay_out', 0, t), false);
+    assert.equal(requiresOverride('refund', 0.01, t), true);
+    assert.equal(requiresOverride('pay_out', 0.01, t), true);
+});
+
+test('a zero amount under a real limit is still not gated', () => {
+    // The ordinary case: a shop gates discounts at 10% and sells all day with
+    // no discount. Nothing about those sales concerns a manager.
+    const t = parseThresholds({ discountPercent: 10, refundAmount: 500 });
+    assert.equal(requiresOverride('discount', 0, t), false);
+    assert.equal(requiresOverride('refund', 0, t), false);
+});
+
 test('rubbish in the settings row is treated as no limit', () => {
     // Never as a limit of zero, which would demand a manager for every sale
     // and stop the shop trading over a bad column.

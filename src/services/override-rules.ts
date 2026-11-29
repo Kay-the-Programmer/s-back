@@ -54,7 +54,19 @@ export const parseThresholds = (raw: unknown): OverrideThresholds => {
  * The comparison is "at or above", so a limit of 10% means a 10% discount is
  * already the manager's decision. A limit someone sets expecting it to bite at
  * exactly that number should bite there.
+ *
+ * An amount of zero is never gated, whatever the limit. A shopkeeper who wants
+ * every discount approved types 0 into "needs approval at ... % and above" --
+ * the settings card accepts it -- and under a plain "at or above" that limit
+ * caught every sale in the shop, including the overwhelming majority carrying
+ * no discount at all: 0 >= 0. The till then could not complete a single sale
+ * without a manager standing at it. Zero off is not a discount, zero refunded
+ * is not a refund, and nothing taken out of the drawer is not a pay-out, so
+ * none of them is the manager's business.
  */
+const gated = (limit: number | null | undefined, value: number): boolean =>
+    limit !== null && limit !== undefined && value > 0 && value >= limit;
+
 export const requiresOverride = (
     action: OverrideAction,
     amount: number,
@@ -62,18 +74,14 @@ export const requiresOverride = (
 ): boolean => {
     const value = num(amount) ?? 0;
     switch (action) {
-        case 'discount': {
-            const limit = thresholds.discountPercent;
-            return limit !== null && limit !== undefined && value >= limit;
-        }
-        case 'refund': {
-            const limit = thresholds.refundAmount;
-            return limit !== null && limit !== undefined && value >= limit;
-        }
-        case 'pay_out': {
-            const limit = thresholds.payOutAmount;
-            return limit !== null && limit !== undefined && value >= limit;
-        }
+        case 'discount':
+            return gated(thresholds.discountPercent, value);
+        case 'refund':
+            return gated(thresholds.refundAmount, value);
+        case 'pay_out':
+            return gated(thresholds.payOutAmount, value);
+        // No amount to compare: opening the drawer is either the manager's
+        // business or it is not.
         case 'no_sale':
             return thresholds.noSale === true;
     }
