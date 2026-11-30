@@ -1,32 +1,49 @@
 import db from '../db_client';
+import {
+    MODULES as PAID_MODULES,
+    isCoreModule,
+    planById,
+    DEFAULT_PLAN,
+} from './plans';
 
 /**
- * Premium add-on entitlements (modular packaging). The runtime source of truth
- * is `store_settings.enabled_modules`. Features default to LOCKED — a store must
- * have the module granted (after paying) before the feature works.
+ * What a store may use.
+ *
+ * The tier table in `plans.ts` decides which paid capabilities each tier
+ * includes; `store_settings.enabled_modules` is a Super Admin grant layered on
+ * top, never the source of truth. The reasoning for every gate is in
+ * `salepilot/PRICING.md`.
+ */
+
+/**
+ * Capability ids, paid and legacy.
+ *
+ * The paid ones come from the tier table. The legacy ones below were sold as
+ * à-la-carte add-ons under a retired model and are now **included on every
+ * tier** (see `plans.CORE_MODULES`): a shopkeeper cannot buy or lose them. They
+ * are kept as named constants so old `enabled_modules` rows, old client builds
+ * and the existing call sites keep resolving — to "yes, included".
+ *
+ * `social_marketing` is the exception: it is neither paid nor core, it is **off
+ * sale**, because the Marketing Suite is not in the launcher. It stays locked
+ * unless a Super Admin grants it explicitly.
  */
 export const MODULES = {
-    SMS_MESSAGING: 'sms_messaging',
-    WHATSAPP_MESSAGING: 'whatsapp_messaging',
-    SOCIAL_MARKETING: 'social_marketing',
-    TEAM_MEMBERS: 'team_members',
-    AUTO_REORDER: 'auto_reorder',
-    AI_ASSISTANT: 'ai_assistant',
-    QUICK_IMPORT: 'quick_import',
+    ...PAID_MODULES,
     ADVANCED_REPORTS: 'advanced_reports',
     UNLIMITED_PRODUCTS: 'unlimited_products',
+    TEAM_MEMBERS: 'team_members',
+    QUICK_IMPORT: 'quick_import',
+    WHATSAPP_MESSAGING: 'whatsapp_messaging',
     PAYMENT_GATEWAY: 'payment_gateway',
+    HOSPITALITY: 'hospitality',
+    SOCIAL_MARKETING: 'social_marketing',
 } as const;
 
-export type ModuleId = typeof MODULES[keyof typeof MODULES];
+export type { ModuleId } from './plans';
+export { CORE_MODULES, isCoreModule, cheapestPlanWith } from './plans';
 
-/** User seats included for free (the owner). Extra seats need TEAM_MEMBERS. */
-export const FREE_SEATS = 1;
-
-/** Products allowed on the free core. Going beyond needs UNLIMITED_PRODUCTS. */
-export const FREE_PRODUCT_LIMIT = parseInt(process.env.FREE_PRODUCT_LIMIT || '100', 10);
-
-/** All modules currently granted to a store (empty when none / unknown). */
+/** All capabilities granted to a store by hand (empty when none / unknown). */
 export const getEnabledModules = async (storeId?: string | null): Promise<string[]> => {
     if (!storeId) return [];
     try {
@@ -40,30 +57,83 @@ export const getEnabledModules = async (storeId?: string | null): Promise<string
     }
 };
 
-/**
- * Whether a store may use a given feature.
- *
- * Every tier includes every feature now, so the real question is simply
- * "is this shop paid up?" — and that is answered from the subscription, NOT
- * from `enabled_modules`. Reading the column would mean a store that has paid
- * loses features whenever the column drifts: it is only written at checkout
- * and at trial start, the lifecycle job clears it on a lapse, and a store
- * created or repaired by any other path never had it filled in at all.
- * Entitlement has to follow the money, not a cache of it.
- *
- * `enabled_modules` is still honoured as a grant on top, so a Super Admin can
- * hand a specific feature to a store that is not currently subscribed.
- */
-export const isModuleEnabled = async (storeId: string | null | undefined, moduleId: string): Promise<boolean> => {
-    if (!storeId) return false;
-    if (await isStoreSubscribed(storeId)) return true;
-    const mods = await getEnabledModules(storeId);
-    return mods.includes(moduleId);
+/** A store's subscription row, as entitlement needs it. */
+interface StoreSubscription {
+    status: string | null;
+    plan: string | null;
+    endsAt: Date | null;
+}
+
+const readSubscription = async (storeId: string): Promise<StoreSubscription | null> => {
+    try {
+        const res = await db.query(
+            'SELECT subscription_status, subscription_plan, subscription_ends_at FROM stores WHERE id = $1',
+            [storeId],
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+            status: row.subscription_status ?? null,
+            plan: row.subscription_plan ?? null,
+            endsAt: row.subscription_ends_at ? new Date(row.subscription_ends_at) : null,
+        };
+    } catch (e: any) {
+        console.warn('[entitlements] could not read subscription (treating as unsubscribed):', e.message);
+        return null;
+    }
+};
+
+/** Whether a subscription row is inside its paid period plus the grace days. */
+const isCurrent = async (sub: StoreSubscription): Promise<boolean> => {
+    if (sub.status === 'canceled') return false;
+    if (!sub.endsAt) {
+        // No end date: an open-ended store (legacy or platform-granted).
+        return sub.status === 'active' || sub.status === 'trial';
+    }
+    const { GRACE_DAYS } = await import('./plan-modules');
+    return Date.now() <= sub.endsAt.getTime() + GRACE_DAYS * 86400000;
 };
 
 /**
- * Whether a store's subscription currently entitles it to the product: on
- * trial or paid, and not past its end date plus the grace days.
+ * Whether a store may use a given capability.
+ *
+ *     explicit Super Admin grant
+ *  OR the capability is core (included on every tier)
+ *  OR (paid up AND on trial)              — the trial unlocks everything
+ *  OR (paid up AND the tier includes it)
+ *
+ * The grant is checked first so a Super Admin can hand one feature to one shop
+ * that is not currently subscribed. Everything after it follows the money:
+ * `enabled_modules` is only written at checkout and cleared on a lapse, so a
+ * store that has paid must never go half-working because that column drifted.
+ */
+export const isModuleEnabled = async (storeId: string | null | undefined, moduleId: string): Promise<boolean> => {
+    if (!storeId) return false;
+
+    const granted = await getEnabledModules(storeId);
+    if (granted.includes(moduleId)) return true;
+
+    const sub = await readSubscription(storeId);
+    if (!sub) return false;
+    if (!(await isCurrent(sub))) return false;
+
+    // Included on every tier — nothing to check against the plan.
+    if (isCoreModule(moduleId)) return true;
+
+    // On trial the whole product is open, so the shop can taste what it would
+    // be paying for before it has chosen a tier.
+    if (sub.status === 'trial') return true;
+
+    const plan = planById(sub.plan);
+    // An unrecognised plan id (a Super Admin's own tier, or a stale row) grants
+    // everything rather than nothing: refusing a paying store is the worse bug.
+    if (!plan) return true;
+    return (plan.modules as readonly string[]).includes(moduleId);
+};
+
+/**
+ * Whether a store's subscription currently entitles it to the product at all:
+ * on trial or paid, and not past its end date plus the grace days.
  *
  * Computed from the dates rather than trusting `subscription_status` alone, so
  * a late lifecycle job cannot hand out free months and an early one cannot cut
@@ -71,25 +141,16 @@ export const isModuleEnabled = async (storeId: string | null | undefined, module
  */
 export const isStoreSubscribed = async (storeId?: string | null): Promise<boolean> => {
     if (!storeId) return false;
-    try {
-        const { GRACE_DAYS } = await import('./plan-modules');
-        const res = await db.query(
-            'SELECT subscription_status, subscription_ends_at FROM stores WHERE id = $1',
-            [storeId],
-        );
-        const row = res.rows[0];
-        if (!row) return false;
-        if (row.subscription_status === 'canceled') return false;
-        if (!row.subscription_ends_at) {
-            // No end date: an open-ended store (legacy or platform-granted).
-            return row.subscription_status === 'active' || row.subscription_status === 'trial';
-        }
-        const lockedAt = new Date(row.subscription_ends_at).getTime() + GRACE_DAYS * 86400000;
-        return Date.now() <= lockedAt;
-    } catch (e: any) {
-        console.warn('[entitlements] could not read subscription (treating as unsubscribed):', e.message);
-        return false;
-    }
+    const sub = await readSubscription(storeId);
+    if (!sub) return false;
+    return isCurrent(sub);
+};
+
+/** The tier a store is on, for a 402 that can name what to upgrade from. */
+export const planForStore = async (storeId?: string | null) => {
+    if (!storeId) return DEFAULT_PLAN;
+    const sub = await readSubscription(storeId);
+    return planById(sub?.plan) || DEFAULT_PLAN;
 };
 
 /** Replace a store's granted modules (superadmin-controlled "unlock at a fee"). */
@@ -99,7 +160,7 @@ export const setEnabledModules = async (storeId: string, modules: string[]): Pro
     return clean;
 };
 
-/** Add modules to a store's granted set (union) — used when an add-on is purchased. */
+/** Add modules to a store's granted set (union) — used when a grant is made. */
 export const addEnabledModules = async (storeId: string, modules: string[]): Promise<string[]> => {
     const current = await getEnabledModules(storeId);
     const next = Array.from(new Set([...current, ...(modules || []).filter(m => typeof m === 'string' && m.trim())]));

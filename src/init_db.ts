@@ -1,5 +1,6 @@
 import db from './db_client';
 import bcrypt from 'bcryptjs';
+import initializeLodgeSchema from './init_lodge';
 
 function genId(prefix: string): string {
     return `${prefix}_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36)}`;
@@ -2513,6 +2514,26 @@ async function initializeDatabase() {
         await client.query(`CREATE INDEX IF NOT EXISTS idx_open_tab_items_tab ON open_tab_items(tab_id);`);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_open_tab_items_store ON open_tab_items(store_id);`);
         console.log('✅ Hospitality (menu / open bills) tables verified/created');
+
+        // --- Lodge: rooms, bookings and room revenue -------------------------
+        //
+        // A lodge sells NIGHTS. That is a different unit from a bottle of beer
+        // and from a plate of food: it is dated, it perishes, and the one thing
+        // that must never happen is letting the same room twice over the same
+        // night. So rooms and bookings get their own tables — but a room NIGHT
+        // is still an ordinary product with track_stock = false, and a stay is
+        // still settled through POST /sales. That is what keeps revenue, tax,
+        // COGS, the journal, the VAT return and every report working untouched;
+        // a parallel money path here would have had to rebuild all of it, and
+        // would have drifted from it inside a month.
+        //
+        // Nothing here is gated on business_mode. A lodge with a restaurant is
+        // the ordinary case, not the edge case, and business_mode holds ONE
+        // value — so Lodge is a capability a store has, not a shape it takes.
+        // Its own module only because this file is already 2,500 lines; it is
+        // part of the same single boot-time pass and follows the same rules
+        // (idempotent, additive, every constraint guarded).
+        await initializeLodgeSchema(client);
 
         // Replay anything that ran before its table existed (see deferredMigrations).
         // Every CREATE TABLE has now run, so these must succeed; if one still

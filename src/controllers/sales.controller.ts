@@ -470,8 +470,19 @@ export const createSale = async (req: express.Request, res: express.Response) =>
                     [saleData.customerPhone, saleData.customerId, storeId]
                 );
             } else {
+                // Matched on the last nine digits — the national significant
+                // number. A shop writes a regular's number as 0977123456 one
+                // week and +260977123456 the next; both are the same person,
+                // and matching the digits outright would quietly open a second
+                // customer record for them. The tills apply the same rule
+                // before they save, so till and server never disagree about
+                // whether two numbers belong to one person.
                 const existing = await client.query(
-                    `SELECT id, name FROM customers WHERE store_id = $2 AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') = $1 LIMIT 1`,
+                    `SELECT id, name FROM customers
+                      WHERE store_id = $2
+                        AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') <> ''
+                        AND RIGHT(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 9) = RIGHT($1, 9)
+                      LIMIT 1`,
                     [phoneDigits, storeId]
                 );
                 if (existing.rowCount) {

@@ -10,10 +10,23 @@ import {
     deleteDocument,
 } from '../controllers/sales-documents.controller';
 import { protect } from '../middleware/auth.middleware';
+import { requireModule } from '../middleware/entitlements.middleware';
+import { MODULES } from '../services/entitlements.service';
 import { requirePermission, requireAnyPermission } from '../auth/rbac';
 
 const router = express.Router();
 router.use(protect);
+
+/**
+ * Quoting a job and then chasing what you are owed for it is a paid capability
+ * (`receivables`, Shop tier up — see `salepilot/PRICING.md`). A cash-only shop
+ * never opens this screen; a hardware shop selling to a contractor on 30 days
+ * lives on it.
+ *
+ * The whole group is gated, reads included: nothing in the app fetches sales
+ * documents at start-up, so there is no login 402 to avoid here.
+ */
+router.use(requireModule(MODULES.RECEIVABLES));
 
 /**
  * Quotations & invoices.

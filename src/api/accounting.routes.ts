@@ -6,19 +6,40 @@ import {
     getFinancialOverview
 } from '../controllers/accounting.controller';
 import { protect, adminOnly } from '../middleware/auth.middleware';
+import { requireModule } from '../middleware/entitlements.middleware';
+import { MODULES } from '../services/entitlements.service';
 import { getStatements, getTaxReport, getJournalPage, getTakings, getBooksHealth, getBooksLock, setBooksLock } from '../controllers/books.controller';
 
 const router = express.Router();
 router.use(protect, adminOnly);
 
+/**
+ * Keeping the books is a paid capability (`books`, on the Shop tier up) — see
+ * `salepilot/PRICING.md`. It is gated here rather than in the launcher because
+ * hiding a tile is UX, not enforcement.
+ *
+ * `/summary` is deliberately left open: it is the money overview the dashboard
+ * reads for every shop, and a tier boundary must not empty the home screen.
+ * Recording what the shop spent (`/expenses`) is likewise cash hygiene, not
+ * accounting, and stays on every tier.
+ *
+ * The plain list reads below are open too, and only the writes and the ledger
+ * reports are gated. The app fetches accounts, journal entries and supplier
+ * invoices for every shop at start-up; refusing those would mean a 402 on
+ * login for every entry-tier shop, and letting a Till shop look at its seeded
+ * chart of accounts costs nothing. What it cannot do is post to the ledger,
+ * bill a supplier on account, or run a statement — which is where the value is.
+ */
+const books = requireModule(MODULES.BOOKS);
+
 // Reports from the whole ledger (books.controller).
-router.get('/statements', getStatements);
-router.get('/tax-report', getTaxReport);
-router.get('/journal', getJournalPage);
-router.get('/takings', getTakings);
-router.get('/health', getBooksHealth);
-router.get('/lock', getBooksLock);
-router.put('/lock', setBooksLock);
+router.get('/statements', books, getStatements);
+router.get('/tax-report', books, getTaxReport);
+router.get('/journal', books, getJournalPage);
+router.get('/takings', books, getTakings);
+router.get('/health', books, getBooksHealth);
+router.get('/lock', books, getBooksLock);
+router.put('/lock', books, setBooksLock);
 
 /**
  * @openapi
@@ -63,7 +84,7 @@ router.get('/summary', getFinancialOverview);
  */
 router.route('/accounts')
     .get(getAccounts)
-    .post(createAccount);
+    .post(books, createAccount);
 
 /**
  * @openapi
@@ -86,8 +107,8 @@ router.route('/accounts')
  *       - bearerAuth: []
  */
 router.route('/accounts/:id')
-    .put(updateAccount)
-    .delete(deleteAccount);
+    .put(books, updateAccount)
+    .delete(books, deleteAccount);
 
 /**
  * @openapi
@@ -104,7 +125,7 @@ router.route('/accounts/:id')
  *         schema:
  *           type: string
  */
-router.post('/accounts/:id/adjust', adjustAccountBalance);
+router.post('/accounts/:id/adjust', books, adjustAccountBalance);
 
 /**
  * @openapi
@@ -122,7 +143,7 @@ router.post('/accounts/:id/adjust', adjustAccountBalance);
  */
 router.route('/journal-entries')
     .get(getJournalEntries)
-    .post(createManualJournalEntry);
+    .post(books, createManualJournalEntry);
 
 /**
  * @openapi
@@ -140,7 +161,7 @@ router.route('/journal-entries')
  */
 router.route('/supplier-invoices')
     .get(getSupplierInvoices)
-    .post(createSupplierInvoice);
+    .post(books, createSupplierInvoice);
 
 /**
  * @openapi
@@ -158,7 +179,7 @@ router.route('/supplier-invoices')
  *           type: string
  */
 router.route('/supplier-invoices/:id')
-    .put(updateSupplierInvoice);
+    .put(books, updateSupplierInvoice);
 
 /**
  * @openapi
@@ -175,7 +196,7 @@ router.route('/supplier-invoices/:id')
  *         schema:
  *           type: string
  */
-router.post('/supplier-invoices/:id/payments', recordSupplierPayment);
-router.post('/suppliers/:supplierId/payments', paySupplier);
+router.post('/supplier-invoices/:id/payments', books, recordSupplierPayment);
+router.post('/suppliers/:supplierId/payments', books, paySupplier);
 
 export default router;

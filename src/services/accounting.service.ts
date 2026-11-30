@@ -74,6 +74,67 @@ const findAccount = async (subType: Account['subType'], storeId: string, client?
 };
 
 /**
+ * A field off a row, read whichever way it is spelled.
+ *
+ * `db_client` hands rows back exactly as Postgres names them — snake_case —
+ * but the `Product` and `Category` interfaces those rows are typed as are
+ * camelCase, and nothing converts between the two on the way in. So
+ * `product.categoryId` and `category.revenueAccountId` below were always
+ * `undefined`, and a shop that mapped a category to its own revenue or COGS
+ * account had that mapping silently ignored: everything posted to the store
+ * defaults instead. Reading both spellings fixes it without depending on which
+ * shape a caller happens to pass.
+ */
+const pick = (row: any, camel: string, snake: string): any => row?.[camel] ?? row?.[snake];
+
+/**
+ * The revenue or COGS account a product's category maps to, falling back to the
+ * store's default when the category has no mapping of its own.
+ *
+ * One function rather than the same twelve lines in `recordSale`, `voidSale`
+ * and `recordReturn`: those three MUST agree, or a void would reverse a sale
+ * out of an account it was never posted to — the totals would still balance
+ * while each account's own balance drifted, which is the hardest kind of
+ * ledger error to find.
+ *
+ * `accountsMap` is a per-call cache, so a basket of twenty items in one
+ * category costs one extra query rather than twenty.
+ */
+const accountForCategory = async (
+    product: any,
+    categoryMap: Map<string, any>,
+    accountsMap: Map<string, Account>,
+    which: 'revenue' | 'cogs',
+    fallback: Account,
+    storeId: string,
+    dbClient: DBClient,
+): Promise<Account> => {
+    const categoryId = pick(product, 'categoryId', 'category_id');
+    if (!categoryId) return fallback;
+
+    const category = categoryMap.get(categoryId);
+    const accountId = which === 'revenue'
+        ? pick(category, 'revenueAccountId', 'revenue_account_id')
+        : pick(category, 'cogsAccountId', 'cogs_account_id');
+    if (!accountId) return fallback;
+
+    if (!accountsMap.has(accountId)) {
+        const result = await dbClient.query(
+            'SELECT * FROM accounts WHERE id = $1 AND store_id = $2',
+            [accountId, storeId],
+        );
+        if (result.rowCount > 0) accountsMap.set(accountId, result.rows[0]);
+    }
+    // A mapping pointing at an account that has since been deleted falls back
+    // rather than throwing: a sale must never fail to post.
+    return accountsMap.get(accountId) || fallback;
+};
+
+/** The cost of one unit of a product, however the row or line spells it. */
+const unitCostOf = (product: any): number =>
+    Number(pick(product, 'costPrice', 'cost_price')) || 0;
+
+/**
  * Which money account a payment method lands in. Notes and coins are Cash on
  * Hand; MTN / Airtel / any mobile money is Mobile Money; card and bank
  * transfer are Bank. Everything used to go to Cash on Hand, so the cash
@@ -243,40 +304,20 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
         const product = productMap.get(item.productId);
         if (!product) continue;
 
-        let revenueAccount = defaultRevenueAccount;
-        if (product.categoryId) {
-            const category = categoryMap.get(product.categoryId);
-            if (category?.revenueAccountId) {
-                if (!accountsMap.has(category.revenueAccountId)) {
-                    const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.revenueAccountId, storeId]);
-                    if (accountResult.rowCount > 0) {
-                        accountsMap.set(category.revenueAccountId, accountResult.rows[0]);
-                    }
-                }
-                revenueAccount = accountsMap.get(category.revenueAccountId) || defaultRevenueAccount;
-            }
-        }
+        const revenueAccount = await accountForCategory(
+            product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient,
+        );
         const itemRevenue = (item.price * item.quantity) * discountRatio;
         const currentRevenue = revenueByAccount.get(revenueAccount.id) || { account: revenueAccount, amount: 0 };
         currentRevenue.amount += itemRevenue;
         revenueByAccount.set(revenueAccount.id, currentRevenue);
 
-        let cogsAccount = defaultCogsAccount;
-        if (product.categoryId) {
-            const category = categoryMap.get(product.categoryId);
-            if (category?.cogsAccountId) {
-                if (!accountsMap.has(category.cogsAccountId)) {
-                    const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.cogsAccountId, storeId]);
-                    if (accountResult.rowCount > 0) {
-                        accountsMap.set(category.cogsAccountId, accountResult.rows[0]);
-                    }
-                }
-                cogsAccount = accountsMap.get(category.cogsAccountId) || defaultCogsAccount;
-            }
-        }
+        const cogsAccount = await accountForCategory(
+            product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient,
+        );
         // Use the cost captured on the line at sale time so a void/return reverses
         // the exact COGS originally posted, and it matches sale_items.cost_at_sale.
-        const itemCogs = ((item as any).costPrice ?? product.costPrice ?? 0) * item.quantity;
+        const itemCogs = ((item as any).costPrice ?? unitCostOf(product)) * item.quantity;
         const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
         currentCogs.amount += itemCogs;
         cogsByAccount.set(cogsAccount.id, currentCogs);
@@ -391,36 +432,20 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
         const product = productMap.get(item.productId);
         if (!product) continue;
 
-        let revenueAccount = defaultRevenueAccount;
-        if (product.categoryId) {
-            const category = categoryMap.get(product.categoryId);
-            if (category?.revenueAccountId) {
-                if (!accountsMap.has(category.revenueAccountId)) {
-                    const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.revenueAccountId, storeId]);
-                    if (accountResult.rowCount > 0) accountsMap.set(category.revenueAccountId, accountResult.rows[0]);
-                }
-                revenueAccount = accountsMap.get(category.revenueAccountId) || defaultRevenueAccount;
-            }
-        }
+        const revenueAccount = await accountForCategory(
+            product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient,
+        );
         const itemRevenue = (item.price * item.quantity) * discountRatio;
         const currentRevenue = revenueByAccount.get(revenueAccount.id) || { account: revenueAccount, amount: 0 };
         currentRevenue.amount += itemRevenue;
         revenueByAccount.set(revenueAccount.id, currentRevenue);
 
-        let cogsAccount = defaultCogsAccount;
-        if (product.categoryId) {
-            const category = categoryMap.get(product.categoryId);
-            if (category?.cogsAccountId) {
-                if (!accountsMap.has(category.cogsAccountId)) {
-                    const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.cogsAccountId, storeId]);
-                    if (accountResult.rowCount > 0) accountsMap.set(category.cogsAccountId, accountResult.rows[0]);
-                }
-                cogsAccount = accountsMap.get(category.cogsAccountId) || defaultCogsAccount;
-            }
-        }
+        const cogsAccount = await accountForCategory(
+            product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient,
+        );
         // Use the cost captured on the line at sale time so a void/return reverses
         // the exact COGS originally posted, and it matches sale_items.cost_at_sale.
-        const itemCogs = ((item as any).costPrice ?? product.costPrice ?? 0) * item.quantity;
+        const itemCogs = ((item as any).costPrice ?? unitCostOf(product)) * item.quantity;
         const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
         currentCogs.amount += itemCogs;
         cogsByAccount.set(cogsAccount.id, currentCogs);
@@ -685,36 +710,20 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
         // Amount to debit from this item's revenue account (share of the balanced total)
         const itemRevenueReduction = targetRevenueReduction * weight;
 
-        let revenueAccount = defaultRevenueAccount;
-        if (product.categoryId) {
-            const category = categoryMap.get(product.categoryId);
-            if (category?.revenueAccountId) {
-                if (!accountsMap.has(category.revenueAccountId)) {
-                    const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.revenueAccountId, storeId]);
-                    if (accountResult.rowCount > 0) accountsMap.set(category.revenueAccountId, accountResult.rows[0]);
-                }
-                revenueAccount = accountsMap.get(category.revenueAccountId) || defaultRevenueAccount;
-            }
-        }
+        const revenueAccount = await accountForCategory(
+            product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient,
+        );
 
         const currentRevenue = revenueByAccount.get(revenueAccount.id) || { account: revenueAccount, amount: 0 };
         currentRevenue.amount += itemRevenueReduction;
         revenueByAccount.set(revenueAccount.id, currentRevenue);
 
         if (item.addToStock) {
-            let cogsAccount = defaultCogsAccount;
-            if (product.categoryId) {
-                const category = categoryMap.get(product.categoryId);
-                if (category?.cogsAccountId) {
-                    if (!accountsMap.has(category.cogsAccountId)) {
-                        const accountResult = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [category.cogsAccountId, storeId]);
-                        if (accountResult.rowCount > 0) accountsMap.set(category.cogsAccountId, accountResult.rows[0]);
-                    }
-                    cogsAccount = accountsMap.get(category.cogsAccountId) || defaultCogsAccount;
-                }
-            }
+            const cogsAccount = await accountForCategory(
+                product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient,
+            );
             // Use historical cost if available
-            const cost = saleItem ? ((saleItem as any).costAtSale || (saleItem as any).costPrice || 0) : (product.costPrice || 0);
+            const cost = saleItem ? ((saleItem as any).costAtSale || (saleItem as any).costPrice || 0) : unitCostOf(product);
             const itemCogs = cost * item.quantity;
             const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
             currentCogs.amount += itemCogs;

@@ -1,15 +1,18 @@
 import db from '../db_client';
 import { MODULES } from './entitlements.service';
-import { PLAN_MODULES, ALL_MODULES } from './plan-modules';
+import { ALL_MODULES } from './plan-modules';
+import { PLANS, PlanLimits } from './plans';
 
 /**
- * Configurable commerce catalog — the single source of truth for add-on module
- * prices, subscription plans, the pages each module unlocks, and whether a
- * module can be bought à la carte. Persisted in `catalog_modules` /
- * `catalog_plans` and edited by the Super Admin.
+ * The catalogue the Super Admin console edits: tier prices and copy, the
+ * capabilities each tier includes, the pages a capability unlocks, and each
+ * tier's capacity. Persisted in `catalog_plans` / `catalog_modules`.
  *
- * Everything falls back to the seed constants below if the tables are empty or
- * unavailable, so behavior is identical until a Super Admin changes something.
+ * It is a *tunable copy*, not the origin: the tier table in `plans.ts` is the
+ * single source of truth and seeds this, so prices and packaging can be
+ * retuned without a deploy but never drift away from something nobody wrote
+ * down. Everything falls back to the seed if the tables are empty or
+ * unavailable.
  */
 
 export interface CatalogModule {
@@ -34,79 +37,76 @@ export interface CatalogPlan {
     interval: 'month' | 'year';
     moduleIds: string[];
     features: string[];
+    /** Capacity for this tier (seats / products / shops / AI). `-1` = unlimited. */
+    limits: PlanLimits;
     aiRequestsLimit: number; // -1 = unlimited
     isPopular: boolean;
     active: boolean;
     sortOrder: number;
 }
 
-// --- Seed data (mirrors the legacy constants; only inserted when empty) -------
+// --- Seed data (derived from the one tier table in plans.ts) -----------------
 
+/**
+ * Catalogue rows for the paid capabilities. Prices are 0 and nothing is
+ * independently purchasable: nothing is sold per feature any more, a tier is.
+ * The rows exist so the Super Admin console can see what each tier includes and
+ * so the page -> capability map that locks a launcher tile has somewhere to live.
+ */
 const MODULE_SEED: CatalogModule[] = [
-    { id: MODULES.AI_ASSISTANT,    name: 'AI Assistant',             description: 'AI business advisor, data chat, product descriptions and forecasting.', price: 120, currency: 'ZMW', pages: ['quick-view'], independentlyPurchasable: true, isCore: false, active: true, sortOrder: 1 },
-    { id: MODULES.ADVANCED_REPORTS, name: 'Advanced Reports',         description: 'Full analytics: profit, channels, trends and exports.',                  price: 70,  currency: 'ZMW', pages: ['reports'],    independentlyPurchasable: true, isCore: false, active: true, sortOrder: 2 },
-    { id: MODULES.TEAM_MEMBERS,    name: 'Team Members',             description: 'Add staff accounts with role-based permissions (beyond the free seat).', price: 60,  currency: 'ZMW', pages: [],             independentlyPurchasable: true, isCore: false, active: true, sortOrder: 3 },
-    { id: MODULES.AUTO_REORDER,    name: 'Auto Reorder & POs',       description: 'Auto-generate purchase orders from low-stock alerts.',                    price: 80,  currency: 'ZMW', pages: [],             independentlyPurchasable: true, isCore: false, active: true, sortOrder: 4 },
-    // Quick Import is FREE CORE as of launch. Getting a catalogue into the app
-    // is the first thing a new store must do, so charging at that moment just
-    // costs activations. Kept in the catalogue as an inactive, zero-priced core
-    // row so already-seeded databases stop offering it for sale.
-    { id: MODULES.QUICK_IMPORT,    name: 'Quick Import',             description: 'Bulk-import products and build purchase orders from lists fast. Included free.', price: 0, currency: 'ZMW', pages: [],         independentlyPurchasable: false, isCore: true,  active: false, sortOrder: 5 },
-    { id: MODULES.SMS_MESSAGING,   name: 'SMS Messaging',            description: 'Send SMS to customers directly from the app.',                            price: 90,  currency: 'ZMW', pages: [],             independentlyPurchasable: true, isCore: false, active: true, sortOrder: 6 },
-    // Included free at launch rather than sold. Connecting the inbox means the
-    // shop creating a Meta app, getting a phone_number_id and a permanent
-    // access token, and registering our callback URL in the Meta dashboard
-    // (see CrmWhatsAppConnect) — there is no shared platform number for stores.
-    // That is not something a one-till shop does unaided, so charging 110 for
-    // it would sell support calls. The price returns when onboarding is
-    // self-serve; until then the feature works and is not billed.
-    { id: MODULES.WHATSAPP_MESSAGING, name: 'WhatsApp Messaging',     description: 'Chat with customers on WhatsApp Business — two-way inbox right inside the CRM. Included free.', price: 0, currency: 'ZMW', pages: [],  independentlyPurchasable: false, isCore: true,  active: false, sortOrder: 7 },
-    // Withdrawn from sale for launch: the Marketing Suite is not in the
-    // launcher, so it cannot be sold honestly yet. Re-activate its row when that
-    // app ships.
-    { id: MODULES.SOCIAL_MARKETING, name: 'Social Marketing',        description: 'Manage your Facebook Page — publish posts, moderate comments and see engagement insights.', price: 120, currency: 'ZMW', pages: ['marketing'], independentlyPurchasable: true, isCore: false, active: false, sortOrder: 8 },
-    { id: MODULES.UNLIMITED_PRODUCTS, name: 'Unlimited Products',    description: 'Remove the free 100-product limit — add as many products as you like.',   price: 100, currency: 'ZMW', pages: [],             independentlyPurchasable: true, isCore: false, active: true, sortOrder: 10 },
-    { id: MODULES.PAYMENT_GATEWAY,    name: 'Accept Mobile Money',      description: 'Take Airtel & MTN mobile-money payments at checkout. Connect your own Lenco account and get paid directly.', price: 60, currency: 'ZMW', pages: [], independentlyPurchasable: true, isCore: false, active: true, sortOrder: 11 },
+    { id: MODULES.BOOKS, name: 'The books', description: 'Ledger, journals, supplier bills, statements, cash flow and a VAT return.', price: 0, currency: 'ZMW', pages: ['books'], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 1 },
+    { id: MODULES.RECEIVABLES, name: 'Invoices & money owed', description: 'Quotations, invoices, customer accounts with credit limits, and statements.', price: 0, currency: 'ZMW', pages: ['sales-docs'], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 2 },
+    { id: MODULES.AUTO_REORDER, name: 'Buying suggestions', description: 'Tells you what to reorder and from whom, as draft purchase orders.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 3 },
+    { id: MODULES.SMS_MESSAGING, name: 'SMS to customers', description: 'Send SMS to customers directly from the app.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 4 },
+    { id: MODULES.AI_ASSISTANT, name: 'Ask SalePilot', description: 'Ask questions about your shop. Included on every tier, with a monthly allowance.', price: 0, currency: 'ZMW', pages: ['quick-view'], independentlyPurchasable: false, isCore: true, active: false, sortOrder: 5 },
+    { id: MODULES.MULTI_SHOP, name: 'All your shops on one dashboard', description: 'Not built yet — see PRICING.md. Declared so there is one place to wire it.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 6 },
+    { id: MODULES.LODGE, name: 'Rooms and bookings', description: 'For a lodge or guesthouse: rooms, bookings without double-letting, and what the rooms earned.', price: 0, currency: 'ZMW', pages: ['lodge'], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 7 },
 ];
 
-/** Module that, when present in a store's entitlements, lifts the free product cap. */
-const UNLIMITED_PRODUCTS_SEED = MODULE_SEED[MODULE_SEED.length - 1];
-
-/** WhatsApp add-on — backfilled into already-seeded catalogs (see seed step). */
-const WHATSAPP_MESSAGING_SEED = MODULE_SEED.find(m => m.id === MODULES.WHATSAPP_MESSAGING)!;
-
-/** Social Marketing add-on — backfilled into already-seeded catalogs. */
-const SOCIAL_MARKETING_SEED = MODULE_SEED.find(m => m.id === MODULES.SOCIAL_MARKETING)!;
-
-/** Accept Mobile Money add-on — backfilled into already-seeded catalogs. */
-const PAYMENT_GATEWAY_SEED = MODULE_SEED.find(m => m.id === MODULES.PAYMENT_GATEWAY)!;
-
-const PLAN_SEED: CatalogPlan[] = [
-    // All three tiers include EVERY feature (see plan-modules.modulesForPlan).
-    // They differ on capacity only, and the feature lists below say so plainly
-    // rather than implying one tier can do things another cannot.
-    {
-        id: 'plan_basic', name: 'Basic', description: 'Everything included, sized for one till',
-        price: 99, currency: 'ZMW', interval: 'month',
-        moduleIds: [...ALL_MODULES],
-        features: ['Every feature included', '1 shop', 'Owner + 1 staff login', 'Up to 500 products', '50 AI requests/month', 'Email support'],
-        aiRequestsLimit: 50, isPopular: false, active: true, sortOrder: 1,
-    },
-    {
-        id: 'plan_pro', name: 'Pro', description: 'Everything included, sized for a full shift',
-        price: 249, currency: 'ZMW', interval: 'month',
-        moduleIds: [...ALL_MODULES],
-        features: ['Every feature included', '1 shop', 'Up to 6 staff logins', 'Unlimited products', '500 AI requests/month', 'Priority support'],
-        aiRequestsLimit: 500, isPopular: true, active: true, sortOrder: 2,
-    },
-    {
-        id: 'plan_enterprise', name: 'Enterprise', description: 'Everything included, no ceilings', 
-        price: 599, currency: 'ZMW', interval: 'month',
-        moduleIds: [...ALL_MODULES],
-        features: ['Every feature included', 'Unlimited shops', 'Unlimited staff logins', 'Unlimited products', 'Unlimited AI requests', 'Dedicated account manager'],
-        aiRequestsLimit: -1, isPopular: false, active: true, sortOrder: 3,
-    },
+/**
+ * Capability rows retired by the move to value tiers. Each was once sold as an
+ * add-on; all but `social_marketing` are now included on every tier, and that
+ * one is off sale because the Marketing Suite is not in the launcher. The rows
+ * are flagged rather than deleted so an already-seeded catalogue stops offering
+ * them while keeping its history.
+ */
+const RETIRED_MODULE_IDS: string[] = [
+    MODULES.ADVANCED_REPORTS,
+    MODULES.UNLIMITED_PRODUCTS,
+    MODULES.TEAM_MEMBERS,
+    MODULES.QUICK_IMPORT,
+    MODULES.WHATSAPP_MESSAGING,
+    MODULES.PAYMENT_GATEWAY,
+    MODULES.SOCIAL_MARKETING,
 ];
+
+/**
+ * Capability ids included on every tier, so they read as core rows and stop
+ * locking a launcher tile: the retired add-ons (all but `social_marketing`,
+ * which is off sale rather than included) plus any live capability that every
+ * tier grants — Ask SalePilot, which is metered rather than gated.
+ */
+const CORE_MODULE_IDS: string[] = [
+    ...RETIRED_MODULE_IDS.filter(id => id !== MODULES.SOCIAL_MARKETING),
+    ...ALL_MODULES.filter(id => PLANS.every(p => (p.modules as readonly string[]).includes(id))),
+];
+
+/** The three tiers, straight from the tier table. */
+const PLAN_SEED: CatalogPlan[] = PLANS.map(p => ({
+    id: p.id,
+    name: p.name,
+    description: p.description,
+    price: p.price,
+    currency: p.currency,
+    interval: p.interval,
+    moduleIds: [...p.modules],
+    features: [...p.features],
+    limits: { ...p.limits },
+    aiRequestsLimit: p.limits.aiRequests,
+    isPopular: p.isPopular,
+    active: true,
+    sortOrder: p.sortOrder,
+}));
 
 // --- Schema + seeding --------------------------------------------------------
 
@@ -181,153 +181,113 @@ export const ensureCatalogSeeded = async (): Promise<void> => {
     await db.query(`ALTER TABLE stores ADD COLUMN IF NOT EXISTS plan_last_renewal_at TIMESTAMPTZ;`);
     await db.query(`ALTER TABLE stores ADD COLUMN IF NOT EXISTS plan_last_renewal_reference TEXT;`);
 
-    const mCount = await db.query('SELECT COUNT(*)::int AS n FROM catalog_modules');
-    if (mCount.rows[0].n === 0) {
-        for (const m of MODULE_SEED) await writeModule(m);
-        console.log(`[catalog] seeded ${MODULE_SEED.length} add-on modules.`);
-    } else {
-        // Idempotently add the Unlimited Products add-on to already-seeded DBs
-        // (without overwriting any admin edits to existing modules).
-        const exists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [UNLIMITED_PRODUCTS_SEED.id]);
-        if (exists.rowCount === 0) {
-            await writeModule(UNLIMITED_PRODUCTS_SEED);
-            console.log('[catalog] added Unlimited Products add-on to existing catalog.');
-        }
-        // Likewise backfill the WhatsApp Messaging add-on for the CRM.
-        const waExists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [WHATSAPP_MESSAGING_SEED.id]);
-        if (waExists.rowCount === 0) {
-            await writeModule(WHATSAPP_MESSAGING_SEED);
-            console.log('[catalog] added WhatsApp Messaging add-on to existing catalog.');
-        }
-        // And the Social Marketing (Facebook Pages) add-on.
-        const smExists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [SOCIAL_MARKETING_SEED.id]);
-        if (smExists.rowCount === 0) {
-            await writeModule(SOCIAL_MARKETING_SEED);
-            console.log('[catalog] added Social Marketing add-on to existing catalog.');
-        }
-        // And the Accept Mobile Money (payment gateway) add-on.
-        const pgExists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [PAYMENT_GATEWAY_SEED.id]);
-        if (pgExists.rowCount === 0) {
-            await writeModule(PAYMENT_GATEWAY_SEED);
-            console.log('[catalog] added Accept Mobile Money add-on to existing catalog.');
-        }
-    }
-
-    // --- Launch catalogue correction (one-time) ------------------------------
-    // Seeding above only runs on an empty catalogue, so an existing database
-    // would keep selling three add-ons we are no longer selling:
-    //   • quick_import      → now free core (charging at import time cost activations)
-    //   • social_marketing  → its app is not in the launcher
-    // Applied once and recorded, so a Super Admin can re-activate any of them
-    // afterwards without this undoing their decision on the next boot.
+    // The catalogue needs somewhere to record the one-time corrections below,
+    // so they are not re-applied over a Super Admin's later decision.
     await db.query(`
         CREATE TABLE IF NOT EXISTS catalog_meta (
             key TEXT PRIMARY KEY,
             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`);
-    const CORRECTION_KEY = 'launch_withdrawals_v1';
-    const applied = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [CORRECTION_KEY]);
-    if (applied.rowCount === 0) {
+    // Capacity per tier, so a Super Admin can retune a ceiling without a deploy.
+    await db.query(`ALTER TABLE catalog_plans ADD COLUMN IF NOT EXISTS limits JSONB;`);
+
+    const mCount = await db.query('SELECT COUNT(*)::int AS n FROM catalog_modules');
+    if (mCount.rows[0].n === 0) {
+        for (const m of MODULE_SEED) await writeModule(m);
+        console.log(`[catalog] seeded ${MODULE_SEED.length} capability rows.`);
+    }
+
+    // --- Value tiers (one-time) ---------------------------------------------
+    // SalePilot's ladder used to rest on capacity caps: every tier held every
+    // feature and they differed on how many products, logins and shops you got.
+    // Two of those caps were indefensible — the product cap punished SKU-heavy
+    // trades and fired during onboarding, and the shops cap double-charged an
+    // owner who was already paying per shop — so the ladder is rebuilt out of
+    // jobs instead: the books, the money owed to you, what to reorder, SMS.
+    //
+    // Seeding above only runs on an empty catalogue, so an existing database
+    // would keep the old names, prices, copy, capacity and "every tier grants
+    // everything" module sets. This brings it to the tier table once, and
+    // records that it did, so a Super Admin's own edits survive the next boot.
+    //
+    // The reasoning for every price and gate is in `salepilot/PRICING.md`.
+    const VALUE_TIERS_KEY = 'value_tiers_v1';
+    const retiered = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [VALUE_TIERS_KEY]);
+    if (retiered.rowCount === 0) {
+        // Nothing is sold per feature, so no capability row is on sale.
         await db.query(
             `UPDATE catalog_modules
-                SET active = FALSE, independently_purchasable = FALSE, updated_at = NOW()
-              WHERE id = ANY($1::text[])`,
-            [[MODULES.SOCIAL_MARKETING]],
+                SET active = FALSE, independently_purchasable = FALSE, price = 0, updated_at = NOW()`,
+        );
+        // Capabilities now included on every tier read as core; the Marketing
+        // Suite is off sale rather than core, because its app is not shipped.
+        await db.query(
+            `UPDATE catalog_modules SET is_core = TRUE, updated_at = NOW() WHERE id = ANY($1::text[])`,
+            [CORE_MODULE_IDS],
         );
         await db.query(
-            `UPDATE catalog_modules
-                SET active = FALSE, independently_purchasable = FALSE, is_core = TRUE, price = 0, updated_at = NOW()
-              WHERE id = $1`,
-            [MODULES.QUICK_IMPORT],
+            `UPDATE catalog_modules SET is_core = FALSE, updated_at = NOW() WHERE id = $1`,
+            [MODULES.SOCIAL_MARKETING],
         );
-        // Paid plans no longer advertise an add-on that is now free core.
+        // Add any capability row this database has never seen (the new packs).
+        for (const m of MODULE_SEED) {
+            const exists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [m.id]);
+            if (exists.rowCount === 0) await writeModule(m);
+        }
+        // A capability every tier includes must stop locking a launcher tile, or
+        // a shop would find a core app behind an add-on nobody can buy any more.
+        await db.query(
+            `UPDATE catalog_modules SET pages = '{}', updated_at = NOW() WHERE id = ANY($1::text[])`,
+            [CORE_MODULE_IDS],
+        );
+        // The retired public shipment-tracking row has no product behind it.
+        await db.query('DELETE FROM catalog_modules WHERE id = $1', ['public_tracking']);
+
+        // The three known tiers come to the tier table in full: name, price,
+        // copy, capacity and the capabilities they include. A tier a Super
+        // Admin added themselves is left exactly as it is, except that it
+        // stops granting a capability that no longer exists.
+        for (const seed of PLAN_SEED) await writePlan(seed);
         await db.query(
             `UPDATE catalog_plans
                 SET module_ids = array_remove(module_ids, $1), updated_at = NOW()
               WHERE $1 = ANY(module_ids)`,
-            [MODULES.QUICK_IMPORT],
-        );
-        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [CORRECTION_KEY]);
-        console.log('[catalog] applied launch withdrawals (quick_import now core; social_marketing off sale).');
-    }
-
-    // Logistics was removed from the product. Its catalogue row (Public Shipment
-    // Tracking) is deleted once, and it is taken out of any plan that listed it.
-    // Nothing references catalog_modules by foreign key.
-    const LOGISTICS_REMOVAL_KEY = 'remove_logistics_v1';
-    const logisticsRemoved = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [LOGISTICS_REMOVAL_KEY]);
-    if (logisticsRemoved.rowCount === 0) {
-        await db.query('DELETE FROM catalog_modules WHERE id = $1', ['public_tracking']);
-        await db.query(
-            'UPDATE catalog_plans SET module_ids = array_remove(module_ids, $1), updated_at = NOW() WHERE $1 = ANY(module_ids)',
             ['public_tracking'],
         );
-        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [LOGISTICS_REMOVAL_KEY]);
-        console.log('[catalog] removed the retired public_tracking module row.');
+
+        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [VALUE_TIERS_KEY]);
+        console.log('[catalog] value tiers applied: Till / Shop / Branches; product and shop caps removed.');
     }
 
-    // WhatsApp Messaging, same treatment, separate key: it was listed at 110
-    // but given away by a dev override, so nobody was ever billed for it.
-    // Connecting the inbox needs Meta dashboard work the shop cannot do alone,
-    // so it ships included rather than sold. Its own key, because the step
-    // above may already have been applied on this database.
-    const WHATSAPP_KEY = 'whatsapp_included_v1';
-    const waApplied = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [WHATSAPP_KEY]);
-    if (waApplied.rowCount === 0) {
-        await db.query(
-            `UPDATE catalog_modules
-                SET active = FALSE, independently_purchasable = FALSE, is_core = TRUE, price = 0, updated_at = NOW()
-              WHERE id = $1`,
-            [MODULES.WHATSAPP_MESSAGING],
-        );
-        await db.query(
-            `UPDATE catalog_plans
-                SET module_ids = array_remove(module_ids, $1), updated_at = NOW()
-              WHERE $1 = ANY(module_ids)`,
-            [MODULES.WHATSAPP_MESSAGING],
-        );
-        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [WHATSAPP_KEY]);
-        console.log('[catalog] WhatsApp Messaging is now included free rather than sold.');
-    }
-
-    // --- Paid-only packaging (one-time) -------------------------------------
-    // SalePilot is no longer free core plus à-la-carte add-ons: it is a paid
-    // product with a 7-day trial where every tier includes every feature, and
-    // the tiers differ on capacity (see plan-limits.ts). So nothing is sold
-    // per-feature any more — every add-on comes off sale, and every plan
-    // grants the full set.
+    // --- Lodge capability (one-time) ----------------------------------------
+    // Seeding above only runs on an EMPTY catalogue, and the value-tiers
+    // correction has already been recorded on every live database, so neither
+    // would introduce a capability added after them. This brings `lodge` in
+    // once: the row that locks the /lodge tile, and its place on Branches.
     //
-    // The module rows and the entitlement machinery stay: a subscribed store
-    // holds all of them, a lapsed one holds none, which is what keeps the
-    // per-feature gates meaningful and leaves the door open to re-tiering.
-    const PAID_ONLY_KEY = 'paid_only_all_features_v1';
-    const paidOnly = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [PAID_ONLY_KEY]);
-    if (paidOnly.rowCount === 0) {
-        await db.query(
-            `UPDATE catalog_modules
-                SET active = FALSE, independently_purchasable = FALSE, updated_at = NOW()
-              WHERE active = TRUE OR independently_purchasable = TRUE`,
-        );
-        await db.query(
-            `UPDATE catalog_plans SET module_ids = $1::text[], updated_at = NOW()`,
-            [[...ALL_MODULES]],
-        );
-        // The tier copy has to move with the model. A catalogue seeded under
-        // the old packaging still says things like "Up to 100 Products" and
-        // "1 User Account" on Basic — both now false, and the second one reads
-        // as "no cashier", which is exactly the objection this pricing fixes.
-        // Only the three known tiers are rewritten; a tier the Super Admin
-        // added is left alone.
-        for (const seed of PLAN_SEED) {
+    // Recorded in catalog_meta so a Super Admin who later moves it to another
+    // tier, or takes it off one, does not have that undone on the next boot.
+    const LODGE_MODULE_KEY = 'lodge_module_v1';
+    const lodgeApplied = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [LODGE_MODULE_KEY]);
+    if (lodgeApplied.rowCount === 0) {
+        const lodgeSeed = MODULE_SEED.find(m => m.id === MODULES.LODGE);
+        if (lodgeSeed) {
+            const exists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [MODULES.LODGE]);
+            if (exists.rowCount === 0) await writeModule(lodgeSeed);
+        }
+        // Only the tiers the tier table says include it, and only by adding —
+        // a Super Admin's own tier is left exactly as it is.
+        for (const plan of PLANS) {
+            if (!(plan.modules as readonly string[]).includes(MODULES.LODGE)) continue;
             await db.query(
                 `UPDATE catalog_plans
-                    SET description = $2, features = $3::text[], updated_at = NOW()
-                  WHERE id = $1`,
-                [seed.id, seed.description, seed.features],
+                    SET module_ids = array_append(module_ids, $2), updated_at = NOW()
+                  WHERE id = $1 AND NOT ($2 = ANY(module_ids))`,
+                [plan.id, MODULES.LODGE],
             );
         }
-        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [PAID_ONLY_KEY]);
-        console.log('[catalog] paid-only packaging applied: add-ons off sale, every plan grants every feature.');
+        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [LODGE_MODULE_KEY]);
+        console.log('[catalog] lodge capability applied (rooms and bookings).');
     }
 
     const pCount = await db.query('SELECT COUNT(*)::int AS n FROM catalog_plans');
@@ -354,6 +314,22 @@ const toModule = (r: any): CatalogModule => ({
     sortOrder: r.sort_order ?? 0,
 });
 
+/**
+ * Capacity off a `catalog_plans.limits` row, falling back to the tier table
+ * (and to the entry tier for a plan the table has never heard of). A Super
+ * Admin may set just one ceiling, so each field falls back on its own.
+ */
+const toLimits = (raw: any, planId?: string): PlanLimits => {
+    const base = { ...(PLANS.find(p => p.id === planId)?.limits ?? PLANS[0].limits) };
+    if (raw && typeof raw === 'object') {
+        for (const key of ['stores', 'seats', 'products', 'aiRequests'] as const) {
+            const v = Number((raw as any)[key]);
+            if (Number.isFinite(v)) base[key] = v;
+        }
+    }
+    return base;
+};
+
 const toPlan = (r: any): CatalogPlan => ({
     id: r.id,
     name: r.name,
@@ -363,6 +339,7 @@ const toPlan = (r: any): CatalogPlan => ({
     interval: (r.interval === 'year' ? 'year' : 'month'),
     moduleIds: Array.isArray(r.module_ids) ? r.module_ids : [],
     features: Array.isArray(r.features) ? r.features : [],
+    limits: toLimits(r.limits, r.id),
     aiRequestsLimit: typeof r.ai_requests_limit === 'number' ? r.ai_requests_limit : parseInt(r.ai_requests_limit ?? '0', 10),
     isPopular: !!r.is_popular,
     active: !!r.active,
@@ -418,11 +395,14 @@ export const getPlan = async (id: string): Promise<CatalogPlan | undefined> =>
     (await loadPlans()).find(p => p.id === id);
 
 /**
- * Module ids a plan grants. Every tier includes every feature now, so this is
- * the full set for any plan a store could be on — the catalogue row is only
- * consulted so a Super Admin who has deliberately narrowed a tier is honoured.
- * Paying for something must never leave a store half-working, so an unknown or
- * un-narrowed plan gets everything.
+ * Capabilities a tier grants, as the catalogue has it — so a Super Admin can
+ * move a capability between tiers without a deploy.
+ *
+ * A tier whose row grants nothing gets the whole set rather than nothing:
+ * paying for something must never leave a store half-working because a row is
+ * empty. The entitlement check in `entitlements.service` reads the tier table
+ * directly and is what actually guards a route; this is for the console and
+ * for what a store is granted at checkout.
  */
 export const modulesForPlan = async (planId?: string | null): Promise<string[]> => {
     if (!planId) return [];
@@ -466,15 +446,17 @@ const writeModule = async (m: CatalogModule): Promise<void> => {
 
 const writePlan = async (p: CatalogPlan): Promise<void> => {
     await db.query(
-        `INSERT INTO catalog_plans (id, name, description, price, currency, interval, module_ids, features, ai_requests_limit, is_popular, active, sort_order, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, NOW())
+        `INSERT INTO catalog_plans (id, name, description, price, currency, interval, module_ids, features, limits, ai_requests_limit, is_popular, active, sort_order, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, NOW())
          ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name, description = EXCLUDED.description, price = EXCLUDED.price,
             currency = EXCLUDED.currency, interval = EXCLUDED.interval, module_ids = EXCLUDED.module_ids,
-            features = EXCLUDED.features, ai_requests_limit = EXCLUDED.ai_requests_limit,
+            features = EXCLUDED.features, limits = EXCLUDED.limits,
+            ai_requests_limit = EXCLUDED.ai_requests_limit,
             is_popular = EXCLUDED.is_popular, active = EXCLUDED.active, sort_order = EXCLUDED.sort_order,
             updated_at = NOW()`,
-        [p.id, p.name, p.description, p.price, p.currency, p.interval, p.moduleIds, p.features, p.aiRequestsLimit, p.isPopular, p.active, p.sortOrder]
+        [p.id, p.name, p.description, p.price, p.currency, p.interval, p.moduleIds, p.features,
+         JSON.stringify(p.limits), p.aiRequestsLimit, p.isPopular, p.active, p.sortOrder]
     );
 };
 
@@ -516,6 +498,7 @@ export const upsertPlan = async (input: Partial<CatalogPlan> & { name: string })
         interval: input.interval ?? existing?.interval ?? 'month',
         moduleIds: input.moduleIds ?? existing?.moduleIds ?? [],
         features: input.features ?? existing?.features ?? [],
+        limits: { ...(existing?.limits ?? PLANS[0].limits), ...(input.limits ?? {}) },
         aiRequestsLimit: input.aiRequestsLimit ?? existing?.aiRequestsLimit ?? 0,
         isPopular: input.isPopular ?? existing?.isPopular ?? false,
         active: input.active ?? existing?.active ?? true,

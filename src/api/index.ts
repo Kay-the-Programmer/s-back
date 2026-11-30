@@ -38,6 +38,7 @@ import smsRoutes from './sms.routes';
 import feedbackRoutes from './feedback.routes';
 import releaseRoutes from './releases.routes';
 import hospitalityRoutes from './hospitality.routes';
+import lodgeRoutes from './lodge.routes';
 
 const router = express.Router();
 
@@ -78,6 +79,7 @@ router.use('/sms', smsRoutes);
 router.use('/feedback', feedbackRoutes);
 router.use('/releases', releaseRoutes);
 router.use('/hospitality', hospitalityRoutes);
+router.use('/lodge', lodgeRoutes);
 
 
 // A simple health check endpoint

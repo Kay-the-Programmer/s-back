@@ -3,6 +3,7 @@ import db from '../db_client';
 import { smsService } from '../services/sms.service';
 import { auditService } from '../services/audit.service';
 import { MODULES, isModuleEnabled } from '../services/entitlements.service';
+import { ensureModule } from '../middleware/entitlements.middleware';
 import { generateId, toCamelCase } from '../utils/helpers';
 import {
     resolveOutboundSms,
@@ -91,14 +92,10 @@ export const sendSms = async (req: express.Request, res: express.Response) => {
     if (!to || !to.trim()) return res.status(400).json({ message: 'A recipient phone number is required.' });
     if (!message || !message.trim()) return res.status(400).json({ message: 'Message text is required.' });
 
-    // Premium gate: SMS messaging is a paid add-on (402 Payment Required when locked).
-    if (!(await isModuleEnabled(storeId, MODULES.SMS_MESSAGING))) {
-        return res.status(402).json({
-            message: 'SMS messaging is a premium feature. Unlock it to send messages to customers.',
-            code: 'MODULE_LOCKED',
-            module: MODULES.SMS_MESSAGING,
-        });
-    }
+    // Reaching a customer by SMS is a paid capability (Shop tier up). It also
+    // costs us real money per message, so it is one of the few gates that is
+    // about cost as well as value — see `salepilot/PRICING.md`.
+    if (!(await ensureModule(req, res, MODULES.SMS_MESSAGING))) return;
 
     if (!smsService.isConfigured()) {
         return res.status(503).json({ message: 'SMS is not configured for this server. Add Africa\'s Talking credentials.', code: 'SMS_NOT_CONFIGURED' });

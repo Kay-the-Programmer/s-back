@@ -1,5 +1,7 @@
 import express from 'express';
 import { protect, requirePermission } from '../middleware/auth.middleware';
+import { requireModule } from '../middleware/entitlements.middleware';
+import { MODULES } from '../services/entitlements.service';
 import * as recurringExpensesController from '../controllers/recurring-expenses.controller';
 
 const router = express.Router();
@@ -7,6 +9,16 @@ const router = express.Router();
 // Recurring expenses are financial records — restricted to roles that can
 // manage expenses (admin / superadmin).
 router.use(protect, requirePermission('expenses:manage'));
+
+/**
+ * A standing monthly cost that posts itself is part of keeping the books, so it
+ * rides with the `books` capability (Shop tier up — see `salepilot/PRICING.md`).
+ * Recording a one-off expense by hand (`/expenses`) is on every tier.
+ *
+ * Reads stay open: the app lists recurring expenses at start-up for every shop,
+ * and a tier boundary must not throw a 402 at a shopkeeper on login.
+ */
+const books = requireModule(MODULES.BOOKS);
 
 /**
  * @openapi
@@ -39,7 +51,7 @@ router.use(protect, requirePermission('expenses:manage'));
  *               paymentAccountId: { type: string }
  */
 router.get('/', recurringExpensesController.getRecurringExpenses);
-router.post('/', recurringExpensesController.createRecurringExpense);
+router.post('/', books, recurringExpensesController.createRecurringExpense);
 
 /**
  * @openapi
@@ -61,8 +73,8 @@ router.post('/', recurringExpensesController.createRecurringExpense);
  *     security:
  *       - bearerAuth: []
  */
-router.put('/:id', recurringExpensesController.updateRecurringExpense);
-router.delete('/:id', recurringExpensesController.deleteRecurringExpense);
+router.put('/:id', books, recurringExpensesController.updateRecurringExpense);
+router.delete('/:id', books, recurringExpensesController.deleteRecurringExpense);
 
 /**
  * @openapi
@@ -73,6 +85,6 @@ router.delete('/:id', recurringExpensesController.deleteRecurringExpense);
  *     security:
  *       - bearerAuth: []
  */
-router.post('/process', recurringExpensesController.processRecurringExpenses);
+router.post('/process', books, recurringExpensesController.processRecurringExpenses);
 
 export default router;

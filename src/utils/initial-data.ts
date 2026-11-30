@@ -313,6 +313,20 @@ export const BUSINESS_TYPES: BusinessType[] = [
         ]
     },
     {
+        // Deliberately NOT in HOSPITALITY_TYPE_IDS: a lodge keeps the product
+        // grid till, because what it rings up at the counter is drinks and
+        // sundries. A lodge that also runs a restaurant ticks that type too —
+        // business_types is a multi-select — and gets the menu till from it.
+        id: 'lodge',
+        label: 'Lodge / Guesthouse',
+        description: 'Rooms let by the night, with a bar or shop alongside',
+        categories: [
+            "Hospitality & Events",
+            "Food & Beverages",
+            "Services (Non-Inventory)"
+        ]
+    },
+    {
         id: 'pharmacy',
         label: 'Pharmacy & Health',
         description: 'Medicines, supplements, personal care',
