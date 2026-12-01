@@ -89,6 +89,14 @@ export type Permission =
     // written off revenue, so it stays with whoever answers for the float.
     | 'tabs:operate'
     | 'tabs:void'
+    // A lodge's rooms. `rooms:manage` is the owner's job — what rooms exist,
+    // what they cost, which are out of service. `bookings:operate` is the front
+    // desk: book a room, check a guest in, check them out. `bookings:void`
+    // cancels or no-shows a stay, which is a night's trade written off, so it
+    // stays with whoever answers for the takings.
+    | 'rooms:manage'
+    | 'bookings:operate'
+    | 'bookings:void'
     // AI assistant tools
     | 'ai:use';
 
@@ -128,6 +136,9 @@ const STORE_PERMISSIONS: Permission[] = [
     'messaging:manage',
     'tabs:operate',
     'tabs:void',
+    'rooms:manage',
+    'bookings:operate',
+    'bookings:void',
     'ai:use',
 ];
 
@@ -152,6 +163,11 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
         'purchasing:manage',
         'reports:dashboard',
         'settings:read',
+        // A lodge's duty manager: sets up the rooms and can write off a stay,
+        // which is the same level of trust as repricing stock.
+        'rooms:manage',
+        'bookings:operate',
+        'bookings:void',
         'ai:use',
     ],
 
@@ -169,6 +185,9 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
         // Takes orders onto open bills. Voiding one with items on it is
         // written-off revenue, so that stays with a manager.
         'tabs:operate',
+        // Works the front desk: books rooms, checks guests in and out.
+        // Cancelling a stay is written-off trade, so that stays with a manager.
+        'bookings:operate',
         'expenses:record',
         'sales_docs:create',
         'customers:read',

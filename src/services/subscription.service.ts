@@ -14,6 +14,7 @@ import {
     CatalogPlan,
 } from './catalog.service';
 import { processSuccessfulModulePayment } from './module-purchase.service';
+import { PLANS } from './plans';
 
 dotenv.config();
 
@@ -34,64 +35,20 @@ export interface SubscriptionPlan {
 }
 
 /**
- * Fallback plans for when the Super-Admin catalogue cannot be read. All three
- * tiers include every feature — they differ on capacity, so the copy below
- * must never imply that a bigger plan can do something a smaller one cannot.
- * Capacity itself lives in plan-limits.ts.
+ * Fallback tiers for when the Super-Admin catalogue cannot be read. Derived
+ * from the one tier table in `services/plans.ts` — never edit prices or copy
+ * here. The reasoning behind them is in `salepilot/PRICING.md`.
  */
-export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
-    {
-        id: 'plan_basic',
-        name: 'Basic',
-        price: 99,
-        currency: 'ZMW',
-        interval: 'month',
-        description: 'Everything included, sized for one till',
-        features: [
-            'Every feature included',
-            '1 shop',
-            'Owner + 1 staff login',
-            'Up to 500 products',
-            '50 AI requests/month',
-            'Email support'
-        ],
-        aiRequestsLimit: 50
-    },
-    {
-        id: 'plan_pro',
-        name: 'Pro',
-        price: 249,
-        currency: 'ZMW',
-        interval: 'month',
-        description: 'Everything included, sized for a full shift',
-        features: [
-            'Every feature included',
-            '1 shop',
-            'Up to 6 staff logins',
-            'Unlimited products',
-            '500 AI requests/month',
-            'Priority support'
-        ],
-        aiRequestsLimit: 500
-    },
-    {
-        id: 'plan_enterprise',
-        name: 'Enterprise',
-        price: 599,
-        currency: 'ZMW',
-        interval: 'month',
-        description: 'Everything included, no ceilings',
-        features: [
-            'Every feature included',
-            'Unlimited shops',
-            'Unlimited staff logins',
-            'Unlimited products',
-            'Unlimited AI requests',
-            'Dedicated account manager'
-        ],
-        aiRequestsLimit: -1
-    }
-];
+export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = PLANS.map(p => ({
+    id: p.id,
+    name: p.name,
+    price: p.price,
+    currency: p.currency,
+    interval: p.interval,
+    description: p.description,
+    features: [...p.features],
+    aiRequestsLimit: p.limits.aiRequests,
+}));
 
 const catalogToSubscriptionPlan = (p: CatalogPlan): SubscriptionPlan => ({
     id: p.id,

@@ -1,15 +1,25 @@
 /**
- * The paid-only packaging, end to end.
+ * The paid packaging, end to end.
  *
- * SalePilot used to be free core plus à-la-carte add-ons. It is now a paid
- * product: a 7-day trial, then you pay. All three tiers include every feature
- * and differ on capacity instead (shops, staff logins, products, AI).
+ * SalePilot is a paid product: a 14-day trial, then you pay. Three tiers —
+ * Till, Shop, Branches — and the ladder is built out of jobs a shopkeeper can
+ * name (the books, money owed to them, what to reorder, SMS), NOT out of caps
+ * on the things they need to ring up a sale. The reasoning is in
+ * `salepilot/PRICING.md`.
  *
- * Two things here are worth more than the rest. First, that a lapsed shop is
- * actually locked out — the old model deliberately let `past_due` through,
- * because core POS was free, and that must no longer be true. Second, that the
- * lock does NOT close the door it has to leave open: a store with no access
- * must still reach billing, or it can never pay its way back in.
+ * What is worth more than the rest here:
+ *
+ *  1. A lapsed shop is actually locked out. The old free-core model let
+ *     `past_due` through; that must no longer be true.
+ *  2. The lock does NOT close the door it has to leave open: a store with no
+ *     access must still reach billing, or it can never pay its way back in.
+ *  3. The entry tier can still do its whole job. Selling, stock of any size,
+ *     the true margin on a sale — if any of that 402s, the pricing is broken,
+ *     because it is what the shop is paying for in the first place.
+ *  4. The caps that were abolished stay abolished. The product cap fired during
+ *     catalogue import, and the shops cap double-charged an owner who was
+ *     already paying per shop. A regression on either is a regression in the
+ *     pricing, not just in the code.
  *
  * Self-contained: seeds throwaway stores and users, and removes them after.
  *
@@ -26,6 +36,22 @@ const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:password
 
 const RUN = `paidonly-${Date.now()}`;
 const PASSWORD = 'paidonly-password-1';
+
+/** The tier table this suite pins, mirroring `src/services/plans.ts`. */
+const TIERS = [
+    { id: 'plan_basic', name: 'Till', price: 149, seats: 3, ai: 100, modules: ['ai_assistant'] },
+    {
+        id: 'plan_pro', name: 'Shop', price: 399, seats: 8, ai: 1000,
+        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging'],
+    },
+    {
+        id: 'plan_enterprise', name: 'Branches', price: 549, seats: -1, ai: 5000,
+        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging', 'multi_shop'],
+    },
+];
+
+/** Days of free trial a brand-new shop gets (`TRIAL_DAYS` on the server). */
+const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '14', 10);
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -78,7 +104,7 @@ const seedStore = async (tag, { plan = 'plan_basic', status = 'active', endsInDa
 
 const cleanup = async () => {
     for (const storeId of storeIds) {
-        for (const t of ['products', 'suppliers', 'accounts', 'audit_logs', 'store_settings']) {
+        for (const t of ['sales_documents', 'products', 'suppliers', 'accounts', 'audit_logs', 'store_settings']) {
             await db.query(`DELETE FROM ${t} WHERE store_id = $1`, [storeId]).catch(() => {});
         }
     }
@@ -93,24 +119,102 @@ const cleanup = async () => {
 const main = async () => {
     await db.connect();
 
-    // ------------------------------------------------- a paying store -------
-    const paid = await seedStore('paid', { plan: 'plan_basic', status: 'active', endsInDays: 30 });
-    if (!paid.token) {
-        console.error('FATAL: login failed', paid.login.status, JSON.stringify(paid.login.data).slice(0, 300));
-        process.exit(1);
-    }
-    const PAID = { Authorization: `Bearer ${paid.token}` };
-
-    check('a paying store can trade', (await req('GET', '/products', null, PAID)).status === 200);
-
-    // Every feature is included on every tier, so what used to be the priciest
-    // add-ons must answer on the cheapest plan.
     const today = new Date().toISOString().slice(0, 10);
     const range = `startDate=${today}&endDate=${today}`;
-    check('Basic includes the advanced reports',
-        (await req('GET', `/reports/product-sales?${range}`, null, PAID)).status === 200);
-    check('Basic includes auto-reorder suggestions',
-        (await req('GET', '/purchase-orders/reorder-suggestions', null, PAID)).status === 200);
+
+    // ------------------------------------------- the entry tier's whole job --
+    // Everything a shop needs to trade, see its real margin and keep stock has
+    // to answer on the cheapest tier. If any of this 402s, the pricing is
+    // gating the thing the shopkeeper is paying for.
+    const till = await seedStore('till', { plan: 'plan_basic', status: 'active', endsInDays: 30 });
+    if (!till.token) {
+        console.error('FATAL: login failed', till.login.status, JSON.stringify(till.login.data).slice(0, 300));
+        process.exit(1);
+    }
+    const TILL = { Authorization: `Bearer ${till.token}` };
+
+    check('Till can trade', (await req('GET', '/products', null, TILL)).status === 200);
+    check('Till sees its dashboard',
+        (await req('GET', `/reports/dashboard?${range}`, null, TILL)).status === 200);
+    // "Knowing your true margin" is how the product proves it is worth paying
+    // for, so it is core. It used to sit behind the advanced_reports add-on.
+    check('Till sees its true margin (product sales)',
+        (await req('GET', `/reports/product-sales?${range}`, null, TILL)).status === 200);
+    check('Till sees stock taken for personal use',
+        (await req('GET', `/reports/personal-use?${range}`, null, TILL)).status === 200);
+    check('Till can record what the shop spent',
+        (await req('GET', '/expenses', null, TILL)).status === 200);
+    // The dashboard reads these at start-up for every shop, so a tier boundary
+    // must not 402 them — that would be a modal on login for every Till shop.
+    check('Till can still load the ledger lists the app fetches at start-up',
+        (await req('GET', '/accounting/accounts', null, TILL)).status === 200
+        && (await req('GET', '/accounting/journal-entries', null, TILL)).status === 200
+        && (await req('GET', '/accounting/supplier-invoices', null, TILL)).status === 200
+        && (await req('GET', '/recurring-expenses', null, TILL)).status === 200);
+    check('Till sees the money overview',
+        (await req('GET', '/accounting/summary', null, TILL)).status === 200);
+
+    // ------------------------------------------ what the step up actually buys
+    const books = await req('GET', `/accounting/statements?${range}`, null, TILL);
+    check('the books are not on Till', books.status === 402, `status=${books.status}`);
+    check('the refusal is a tier gate, not a lapse', books.data?.code === 'FEATURE_NOT_IN_PLAN',
+        JSON.stringify(books.data).slice(0, 160));
+    check('it names the tier that includes it', books.data?.requiredPlanName === 'Shop',
+        JSON.stringify(books.data?.requiredPlanName));
+
+    check('posting to the ledger is not on Till',
+        (await req('POST', '/accounting/journal-entries', {
+            date: today, description: 'test', lines: [],
+        }, TILL)).status === 402);
+    check('the VAT return is not on Till',
+        (await req('GET', `/accounting/tax-report?${range}`, null, TILL)).status === 402);
+    check('scheduling a recurring cost is not on Till',
+        (await req('POST', '/recurring-expenses', {
+            description: 'Rent', amount: 100, frequency: 'monthly', nextDueDate: today,
+        }, TILL)).status === 402);
+
+    const invoices = await req('GET', '/sales-documents', null, TILL);
+    check('quotes and invoices are not on Till', invoices.status === 402, `status=${invoices.status}`);
+    check('the invoice refusal names Shop too', invoices.data?.requiredPlanName === 'Shop',
+        JSON.stringify(invoices.data).slice(0, 160));
+
+    check('reorder suggestions are not on Till',
+        (await req('GET', '/purchase-orders/reorder-suggestions', null, TILL)).status === 402);
+    // Buying stock by hand is core — only the suggestions are paid for.
+    check('Till can still see its purchase orders',
+        (await req('GET', '/purchase-orders', null, TILL)).status === 200);
+    check('Till can still see its suppliers',
+        (await req('GET', '/suppliers', null, TILL)).status === 200);
+
+    // ---------------------------------------------- the same shop, on Shop --
+    // A larger tier opens the capability; nothing else about the shop changes.
+    await db.query(`UPDATE stores SET subscription_plan = 'plan_pro' WHERE id = $1`, [till.storeId]);
+    check('Shop gets the books',
+        (await req('GET', `/accounting/statements?${range}`, null, TILL)).status === 200);
+    check('Shop gets the VAT return',
+        (await req('GET', `/accounting/tax-report?${range}`, null, TILL)).status === 200);
+    check('Shop gets quotes and invoices',
+        (await req('GET', '/sales-documents', null, TILL)).status === 200);
+    check('Shop gets reorder suggestions',
+        (await req('GET', '/purchase-orders/reorder-suggestions', null, TILL)).status === 200);
+    await db.query(`UPDATE stores SET subscription_plan = 'plan_basic' WHERE id = $1`, [till.storeId]);
+
+    // A Super Admin grant hands one capability to one shop, over the tier.
+    await db.query(`UPDATE store_settings SET enabled_modules = $1 WHERE store_id = $2`, [['books'], till.storeId]);
+    check('a Super Admin grant beats the tier',
+        (await req('GET', `/accounting/statements?${range}`, null, TILL)).status === 200);
+    await db.query(`UPDATE store_settings SET enabled_modules = '{}' WHERE store_id = $1`, [till.storeId]);
+
+    // ------------------------------------------------ the abolished caps -----
+    // The product cap used to fire at 500 on the entry tier, during catalogue
+    // import. It is gone, and the server must say so rather than quietly
+    // refusing the 501st product.
+    const limitsRow = await db.query(`SELECT limits FROM catalog_plans WHERE id = 'plan_basic'`);
+    const basicLimits = limitsRow.rows[0]?.limits || {};
+    check('the entry tier has no product ceiling', Number(basicLimits.products) === -1,
+        JSON.stringify(basicLimits));
+    check('the entry tier has no shop ceiling', Number(basicLimits.stores) === -1,
+        JSON.stringify(basicLimits));
 
     // ------------------------------------------------ inside the grace ------
     // Expired yesterday: still trading, because a payment may be in flight.
@@ -152,32 +256,41 @@ const main = async () => {
         (await req('GET', `/reports/dashboard?${range}`, null, LAPSED)).status === 402);
 
     // ------------------------------------------------ capacity ceilings -----
-    // Seats: Basic is owner + 1 cashier. The owner already holds a seat, so one
-    // more must be allowed and the one after that refused.
+    // Staff logins are the one capacity dial left, because a shop with more
+    // people on the register genuinely is a bigger shop. Till is owner + two
+    // cashiers; the owner already holds a seat.
     const secondSeat = await req('POST', '/users', {
         name: 'Cashier One', email: `cashier1-${RUN}@test.local`, password: 'cashier-pass-1', role: 'staff',
-    }, PAID);
-    check('Basic includes the cashier (second seat)', secondSeat.status === 201 || secondSeat.status === 200,
+    }, TILL);
+    check('Till includes a second login', secondSeat.status === 201 || secondSeat.status === 200,
         `status=${secondSeat.status}`);
 
     const thirdSeat = await req('POST', '/users', {
         name: 'Cashier Two', email: `cashier2-${RUN}@test.local`, password: 'cashier-pass-2', role: 'staff',
-    }, PAID);
-    check('a third seat is refused on Basic', thirdSeat.status === 402, `status=${thirdSeat.status}`);
-    check('the refusal is a plan ceiling, not a locked feature', thirdSeat.data?.code === 'PLAN_LIMIT',
-        JSON.stringify(thirdSeat.data).slice(0, 140));
-    check('it names which ceiling was hit', thirdSeat.data?.limit === 'seats', JSON.stringify(thirdSeat.data?.limit));
+    }, TILL);
+    check('Till includes a third login (owner + two cashiers)',
+        thirdSeat.status === 201 || thirdSeat.status === 200, `status=${thirdSeat.status}`);
 
-    // A larger tier raises the same ceiling rather than unlocking a feature.
-    await db.query(`UPDATE stores SET subscription_plan = 'plan_pro' WHERE id = $1`, [paid.storeId]);
-    const seatOnPro = await req('POST', '/users', {
+    const fourthSeat = await req('POST', '/users', {
         name: 'Cashier Three', email: `cashier3-${RUN}@test.local`, password: 'cashier-pass-3', role: 'staff',
-    }, PAID);
-    check('Pro raises the seat ceiling', seatOnPro.status === 201 || seatOnPro.status === 200, `status=${seatOnPro.status}`);
+    }, TILL);
+    check('a fourth login is refused on Till', fourthSeat.status === 402, `status=${fourthSeat.status}`);
+    check('the refusal is a plan ceiling, not a locked feature', fourthSeat.data?.code === 'PLAN_LIMIT',
+        JSON.stringify(fourthSeat.data).slice(0, 140));
+    check('it names which ceiling was hit', fourthSeat.data?.limit === 'seats', JSON.stringify(fourthSeat.data?.limit));
 
-    // ----------------------------------------------- the trial length -------
-    // A brand-new shop gets 7 days and nothing else: there is no free tier for
-    // it to fall back to, which is the whole point of the change.
+    // A larger tier raises the same ceiling.
+    await db.query(`UPDATE stores SET subscription_plan = 'plan_pro' WHERE id = $1`, [till.storeId]);
+    const seatOnShop = await req('POST', '/users', {
+        name: 'Cashier Four', email: `cashier4-${RUN}@test.local`, password: 'cashier-pass-4', role: 'staff',
+    }, TILL);
+    check('Shop raises the seat ceiling', seatOnShop.status === 201 || seatOnShop.status === 200,
+        `status=${seatOnShop.status}`);
+    await db.query(`UPDATE stores SET subscription_plan = 'plan_basic' WHERE id = $1`, [till.storeId]);
+
+    // ----------------------------------------------- the trial --------------
+    // A brand-new shop gets TRIAL_DAYS and nothing else: there is no free tier
+    // for it to fall back to, which is the whole point.
     const newOwnerId = `user-newowner-${RUN}`;
     const newOwnerEmail = `newowner-${RUN}@test.local`;
     userIds.push(newOwnerId);
@@ -202,29 +315,73 @@ const main = async () => {
     const trialDays = trialRow.rows[0]?.subscription_ends_at
         ? Math.round((new Date(trialRow.rows[0].subscription_ends_at).getTime() - Date.now()) / 86400000)
         : null;
-    check('the trial is 7 days', trialDays === 7, `days=${trialDays}`);
+    check(`the trial is ${TRIAL_DAYS} days`, trialDays === TRIAL_DAYS, `days=${trialDays}`);
 
-    // A second shop is refused on Basic — shops are a capacity too.
+    // The trial opens the whole product, so a shop can taste what it would be
+    // paying for before it has chosen a tier — even on the entry plan id.
+    const trialStoreId = trialRow.rows[0]?.id;
+    if (trialStoreId) {
+        await db.query('UPDATE users SET current_store_id = $1 WHERE id = $2', [trialStoreId, newOwnerId]);
+        const reLogin = await req('POST', '/auth/login', { email: newOwnerEmail, password: PASSWORD });
+        const TRIAL = { Authorization: `Bearer ${reLogin.data?.token}` };
+        const trialBooks = await req('GET', `/accounting/statements?${range}`, null, TRIAL);
+        check('the trial opens the books even on the entry plan', trialBooks.status === 200,
+            `status=${trialBooks.status}`);
+    } else {
+        check('the trial opens the books even on the entry plan', false, 'trial store not found');
+    }
+
+    // --------------------------------------- a second shop is not a ceiling --
+    // Every shop is its own subscription, so refusing a second one on the entry
+    // tier charged the top price AND charged per shop. That cap is gone.
     const secondShop = await req('POST', '/stores/register', { name: `Second Shop ${RUN}`, planId: 'plan_basic' }, NEW);
-    check('a second shop is refused on Basic', secondShop.status === 402, `status=${secondShop.status}`);
-    check('the second-shop refusal names the stores ceiling', secondShop.data?.limit === 'stores',
-        JSON.stringify(secondShop.data).slice(0, 140));
+    check('a second shop is allowed on the entry tier',
+        secondShop.status === 201 || secondShop.status === 200, `status=${secondShop.status}`);
+    const secondRow = await db.query(
+        `SELECT id, subscription_status, subscription_plan FROM stores WHERE LOWER(trim(name)) = LOWER($1)`,
+        [`Second Shop ${RUN}`],
+    );
+    if (secondRow.rowCount > 0) storeIds.push(secondRow.rows[0].id);
+    check('the second shop starts its own trial, so it bills on its own',
+        secondRow.rows[0]?.subscription_status === 'trial', secondRow.rows[0]?.subscription_status);
 
     // ------------------------------------------------- the catalogue --------
-    const plansRes = await req('GET', '/subscriptions/plans', null, PAID);
+    const plansRes = await req('GET', '/subscriptions/plans', null, TILL);
     const plans = Array.isArray(plansRes.data) ? plansRes.data : (plansRes.data?.plans || []);
     check('all three tiers are on sale', plans.filter(p => p.active !== false).length >= 3, `count=${plans.length}`);
 
-    // The public payload does not carry module ids, so this is read from the
-    // catalogue itself: every tier must grant the whole set.
-    const planRows = await db.query('SELECT id, module_ids FROM catalog_plans ORDER BY id');
-    const grants = planRows.rows.map(r => `${r.id}:${(r.module_ids || []).length}`);
-    check('every tier grants every feature',
-        planRows.rowCount > 0 && planRows.rows.every(r => (r.module_ids || []).length >= 10), grants.join(' '));
+    for (const tier of TIERS) {
+        const live = plans.find(p => p.id === tier.id);
+        check(`${tier.name} is named and priced as agreed`,
+            live?.name === tier.name && Number(live?.price) === tier.price,
+            `name=${live?.name} price=${live?.price}`);
+        check(`${tier.name} quotes in Kwacha, monthly`,
+            live?.currency === 'ZMW' && (live?.interval || 'month') === 'month',
+            `${live?.currency}/${live?.interval}`);
+        check(`${tier.name} says what it costs in AI allowance`,
+            Number(live?.aiRequestsLimit) === tier.ai, `ai=${live?.aiRequestsLimit}`);
+    }
 
-    const addonsRes = await req('GET', '/subscriptions/addons', null, PAID);
+    // The public payload carries no capability ids, so the tier's contents are
+    // read from the catalogue itself. A tier that granted everything would be
+    // the old model; a tier that granted nothing would be a crippled product.
+    const planRows = await db.query('SELECT id, module_ids, limits FROM catalog_plans ORDER BY id');
+    const byId = Object.fromEntries(planRows.rows.map(r => [r.id, r]));
+    for (const tier of TIERS) {
+        const row = byId[tier.id];
+        const got = [...(row?.module_ids || [])].sort();
+        check(`${tier.name} includes exactly the capabilities it is sold on`,
+            JSON.stringify(got) === JSON.stringify([...tier.modules].sort()), got.join(','));
+        check(`${tier.name} holds the agreed number of staff logins`,
+            Number(row?.limits?.seats) === tier.seats, JSON.stringify(row?.limits));
+    }
+    check('the tiers are a ladder, not three copies of the same thing',
+        (byId.plan_basic?.module_ids || []).length < (byId.plan_pro?.module_ids || []).length
+        && (byId.plan_pro?.module_ids || []).length < (byId.plan_enterprise?.module_ids || []).length);
+
+    const addonsRes = await req('GET', '/subscriptions/addons', null, TILL);
     const addons = Array.isArray(addonsRes.data) ? addonsRes.data : (addonsRes.data?.modules || addonsRes.data?.addons || []);
-    check('nothing is sold à la carte any more', addons.length === 0, `addons=${addons.map(a => a.id).join(',') || 'none'}`);
+    check('nothing is sold à la carte', addons.length === 0, `addons=${addons.map(a => a.id).join(',') || 'none'}`);
 
     await cleanup();
     await db.end();

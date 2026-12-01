@@ -1,15 +1,15 @@
 /**
- * Server-side enforcement of the paid add-ons, end to end.
+ * Server-side enforcement of the tier gates, end to end.
  *
- * The add-on catalogue was only ever enforced in the browser for several
- * modules: `requireModule` existed but was mounted nowhere, so a store without
- * Advanced Reports could simply call the reports API, and Auto Reorder was
- * computed entirely client-side. Hiding a button is UX, not enforcement — this
- * suite is the negative control for that claim.
+ * `requireModule` once existed and was mounted nowhere, so a store without a
+ * capability could simply call its API. Hiding a tile is UX, not enforcement —
+ * this suite is the negative control for that claim, now that the ladder is
+ * built out of capabilities (`books`, `receivables`, `auto_reorder`,
+ * `sms_messaging`) rather than out of capacity caps. See `salepilot/PRICING.md`.
  *
- * It also pins the launch catalogue decisions: Quick Import is free core, and
- * Social Marketing and Public Tracking are off sale while their apps are not
- * in the launcher.
+ * It also pins the other half of the bargain: everything core answers on the
+ * cheapest tier, the retired add-ons cannot lock anybody out of anything, and
+ * the capabilities that are genuinely gated are gated on the server.
  *
  * Self-contained: seeds a throwaway store and user, and removes them after.
  *
@@ -32,6 +32,16 @@ const LOW_ID = `prod-low-${RUN}`;
 const OK_ID = `prod-ok-${RUN}`;
 const EMAIL = `${RUN}@test.local`;
 const PASSWORD = 'entgate-password-1';
+
+/**
+ * Capabilities included on every tier, which therefore can never be lost and
+ * must never lock a launcher tile. The retired add-ons, plus Ask SalePilot,
+ * which every tier grants and which is metered rather than gated.
+ */
+const CORE_IDS = [
+    'advanced_reports', 'unlimited_products', 'team_members', 'quick_import',
+    'whatsapp_messaging', 'payment_gateway', 'hospitality', 'ai_assistant',
+];
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -56,10 +66,16 @@ const db = new pg.Client({ connectionString: DATABASE_URL });
 const setModules = async (mods) =>
     db.query('UPDATE store_settings SET enabled_modules = $1 WHERE store_id = $2', [mods, STORE_ID]);
 
+const setPlan = async (planId) =>
+    db.query('UPDATE stores SET subscription_plan = $1 WHERE id = $2', [planId, STORE_ID]);
+
 const seed = async () => {
     const hash = bcrypt.hashSync(PASSWORD, 10);
+    // 'active' rather than 'trial': the trial deliberately opens the whole
+    // product, so a gate can only be observed on a paid tier.
     await db.query(
-        `INSERT INTO stores (id, name, status, subscription_status) VALUES ($1, $2, 'active', 'active')`,
+        `INSERT INTO stores (id, name, status, subscription_status, subscription_plan)
+         VALUES ($1, $2, 'active', 'active', 'plan_basic')`,
         [STORE_ID, `Entitlement Test Store ${RUN}`],
     );
     await db.query(
@@ -91,7 +107,7 @@ const seed = async () => {
 };
 
 const cleanup = async () => {
-    for (const t of ['products', 'suppliers', 'accounts', 'audit_logs', 'store_settings']) {
+    for (const t of ['sales_documents', 'products', 'suppliers', 'accounts', 'audit_logs', 'store_settings']) {
         await db.query(`DELETE FROM ${t} WHERE store_id = $1`, [STORE_ID]).catch(() => {});
     }
     await db.query('DELETE FROM users WHERE id = $1', [USER_ID]).catch(() => {});
@@ -111,52 +127,76 @@ const main = async () => {
     const today = new Date().toISOString().slice(0, 10);
     const range = `startDate=${today}&endDate=${today}`;
 
-    // ------------------------------------------------ advanced reports ---
-    // MODEL CHANGE: these gates used to answer "has this store bought the
-    // add-on?". SalePilot is now a paid product where every tier includes
-    // every feature, so they answer "is this shop paid up?" instead — and the
-    // answer must NOT depend on `enabled_modules`, which is only written at
-    // checkout and cleared on a lapse. A subscribed store gets everything even
-    // with that column empty; `tests/paid-only-plans` covers the lapsed side.
+    // ------------------------------------------------- core is really core ---
+    // No grant at all, on the cheapest tier: everything a shop needs to trade
+    // and see what the trade was worth must still answer.
+    await setModules([]);
+    await setPlan('plan_basic');
+
+    check('the analytical reports are core now',
+        (await req('GET', `/reports/product-sales?${range}`, null, H)).status === 200);
+    check('the personal-use report is core now',
+        (await req('GET', `/reports/personal-use?${range}`, null, H)).status === 200);
+    check('the dashboard answers', (await req('GET', `/reports/dashboard?${range}`, null, H)).status === 200);
+    check('the POS daily-sales summary answers',
+        (await req('GET', `/reports/daily-sales?${range}`, null, H)).status === 200);
+    check('bulk import is core (never charge at catalogue time)',
+        (await req('GET', '/products', null, H)).status === 200);
+
+    // ----------------------------------------------- the gated capabilities --
+    const gated = [
+        ['books', 'GET', `/accounting/statements?${range}`],
+        ['books', 'GET', `/accounting/tax-report?${range}`],
+        ['books', 'GET', '/accounting/journal'],
+        ['books', 'GET', '/accounting/health'],
+        ['receivables', 'GET', '/sales-documents'],
+        ['auto_reorder', 'GET', '/purchase-orders/reorder-suggestions'],
+    ];
+    for (const [mod, method, path] of gated) {
+        const res = await req(method, path, null, H);
+        check(`${path} is refused without ${mod}`, res.status === 402, `status=${res.status}`);
+        check(`${path} refuses with FEATURE_NOT_IN_PLAN`, res.data?.code === 'FEATURE_NOT_IN_PLAN',
+            JSON.stringify(res.data).slice(0, 140));
+        check(`${path} names the capability`, res.data?.module === mod, String(res.data?.module));
+    }
+    const smsSend = await req('POST', '/sms/send', { to: '0970000000', message: 'hello' }, H);
+    check('sending an SMS is refused without sms_messaging', smsSend.status === 402, `status=${smsSend.status}`);
+    check('the SMS refusal names the tier', smsSend.data?.requiredPlanName === 'Shop',
+        JSON.stringify(smsSend.data).slice(0, 140));
+
+    // A grant on exactly one capability opens exactly that one.
+    await setModules(['books']);
+    check('a grant of books opens the statements',
+        (await req('GET', `/accounting/statements?${range}`, null, H)).status === 200);
+    check('a grant of books does not open invoices',
+        (await req('GET', '/sales-documents', null, H)).status === 402);
     await setModules([]);
 
-    const openProductSales = await req('GET', `/reports/product-sales?${range}`, null, H);
-    check('a subscribed store gets the analytical reports', openProductSales.status === 200, `status=${openProductSales.status}`);
-
-    const openPersonalUse = await req('GET', `/reports/personal-use?${range}`, null, H);
-    check('a subscribed store gets the personal-use report', openPersonalUse.status === 200, `status=${openPersonalUse.status}`);
-
-    const freeDashboard = await req('GET', `/reports/dashboard?${range}`, null, H);
-    check('the dashboard answers', freeDashboard.status === 200, `status=${freeDashboard.status}`);
-
-    const freeDaily = await req('GET', `/reports/daily-sales?${range}`, null, H);
-    check('the POS daily-sales summary answers', freeDaily.status === 200, `status=${freeDaily.status}`);
-
-    // An explicit grant on an unsubscribed store still works — that is how a
-    // Super Admin hands one feature to a shop that is not paying.
+    // And a grant works even with no subscription at all — that is how a Super
+    // Admin hands one capability to a shop that is not paying.
     await db.query(`UPDATE stores SET subscription_status = 'canceled' WHERE id = $1`, [STORE_ID]);
-    await setModules(['advanced_reports']);
-    const grantedWhileUnpaid = await req('GET', `/reports/product-sales?${range}`, null, H);
-    check('a superadmin grant works without a subscription',
+    await setModules(['auto_reorder']);
+    const grantedWhileUnpaid = await req('GET', '/purchase-orders/reorder-suggestions', null, H);
+    check('a Super Admin grant works without a subscription',
         grantedWhileUnpaid.status === 200 || grantedWhileUnpaid.status === 403,
         `status=${grantedWhileUnpaid.status}`);
     await db.query(`UPDATE stores SET subscription_status = 'active' WHERE id = $1`, [STORE_ID]);
-
-    // ----------------------------------------------------- auto reorder ---
     await setModules([]);
-    const openReorderSubscribed = await req('GET', '/purchase-orders/reorder-suggestions', null, H);
-    check('a subscribed store gets reorder suggestions', openReorderSubscribed.status === 200, `status=${openReorderSubscribed.status}`);
 
-    // Raising a purchase order by hand works too, on every tier.
+    // ----------------------------------------------------- auto reorder ------
+    // On the tier that includes it, the suggestions have to be right as well as
+    // reachable: this is the job the shopkeeper is paying for.
+    await setPlan('plan_pro');
     const manualPo = await req('POST', '/purchase-orders', {
         id: `po-${RUN}`, poNumber: `PO-${RUN.slice(-6)}`, supplierId: SUPPLIER_ID, status: 'draft',
         items: [{ productId: LOW_ID, productName: 'Cooking Oil 2L', sku: `LOW-${RUN}`, quantity: 10, costPrice: 60, receivedQuantity: 0 }],
         subtotal: 600, shippingCost: 0, tax: 0, total: 600,
     }, H);
-    check('raising a PO by hand works', manualPo.status === 201 || manualPo.status === 200, `status=${manualPo.status}`);
+    check('raising a PO by hand works on every tier', manualPo.status === 201 || manualPo.status === 200,
+        `status=${manualPo.status}`);
 
     const openReorder = await req('GET', '/purchase-orders/reorder-suggestions', null, H);
-    check('the suggestions endpoint answers', openReorder.status === 200, `status=${openReorder.status}`);
+    check('Shop gets the suggestions', openReorder.status === 200, `status=${openReorder.status}`);
 
     const drafts = openReorder.data?.drafts || [];
     const items = drafts.flatMap(d => d.items || []);
@@ -171,53 +211,77 @@ const main = async () => {
     // Another store's products must never leak into these suggestions.
     check('every suggested item belongs to this store',
         items.every(i => [LOW_ID, OK_ID].includes(i.productId)), `items=${items.length}`);
+    await setPlan('plan_basic');
 
-    // -------------------------------------------------- launch catalogue ---
+    // ---------------------------------------------------- whatsapp ----------
+    // WhatsApp ships included rather than sold: connecting the inbox needs Meta
+    // dashboard work a one-till shop cannot do alone. So it must NOT be on the
+    // price list, and must keep working on the cheapest tier with no grants.
+    await setModules([]);
+    check('WhatsApp stays usable with no grants at all',
+        (await req('GET', '/whatsapp/status', null, H)).status === 200);
+    check('the WhatsApp connection screen still opens',
+        (await req('GET', '/whatsapp/config', null, H)).status === 200);
+    check('WhatsApp campaigns stay usable',
+        (await req('GET', '/whatsapp/campaigns', null, H)).status === 200);
+
+    // -------------------------------------------------- the catalogue -------
     const modulesRes = await req('GET', '/subscriptions/addons', null, H);
     const addons = Array.isArray(modulesRes.data) ? modulesRes.data : (modulesRes.data?.modules || modulesRes.data?.addons || []);
     const ids = addons.map(m => m.id);
-    // MODEL CHANGE: nothing is sold per-feature any more. This used to assert
-    // which add-ons were on sale and which had been withdrawn; the whole
-    // catalogue is now withdrawn, because a tier buys every feature at once.
     check('nothing is sold à la carte', ids.length === 0, ids.join(',') || 'none');
 
-    // ---------------------------------------------------- whatsapp ---------
-    // WhatsApp ships included rather than sold: connecting the inbox needs Meta
-    // dashboard work a one-till shop cannot do alone. So it must NOT be on the
-    // price list, and must keep working for a store with no modules at all.
-    check('WhatsApp is not on the price list', !ids.includes('whatsapp_messaging'), ids.join(','));
+    // The retired add-ons must stop locking a launcher tile: a capability
+    // nobody can buy any more cannot be allowed to hide a core app.
+    const pageMapRes = await req('GET', '/subscriptions/page-modules', null, H);
+    const pageMap = (pageMapRes.data && typeof pageMapRes.data === 'object' && !Array.isArray(pageMapRes.data))
+        ? (pageMapRes.data.pageModules || pageMapRes.data) : {};
+    const lockedByRetired = Object.entries(pageMap).filter(([, mod]) => CORE_IDS.includes(mod));
+    check('no page is locked behind a retired capability', lockedByRetired.length === 0,
+        JSON.stringify(lockedByRetired));
+    check('Ask SalePilot locks no tile — it is metered, not gated',
+        pageMap['quick-view'] === undefined, JSON.stringify(pageMap));
+    check('the Books app is locked behind the books capability', pageMap.books === 'books',
+        JSON.stringify(pageMap));
+    check('Quotes & Invoices is locked behind receivables', pageMap['sales-docs'] === 'receivables',
+        JSON.stringify(pageMap));
 
-    await setModules([]);
-    const waStatus = await req('GET', '/whatsapp/status', null, H);
-    check('WhatsApp stays usable with no modules granted', waStatus.status === 200, `status=${waStatus.status}`);
-    const waConfig = await req('GET', '/whatsapp/config', null, H);
-    check('the WhatsApp connection screen still opens', waConfig.status === 200, `status=${waConfig.status}`);
-    const waCampaigns = await req('GET', '/whatsapp/campaigns', null, H);
-    check('WhatsApp campaigns stay usable', waCampaigns.status === 200, `status=${waCampaigns.status}`);
-
-    // And the database rows themselves say the same, for an already-seeded
-    // catalogue that the one-time corrections had to repair.
+    // And the catalogue rows themselves say the same, for an already-seeded
+    // database that the one-time `value_tiers_v1` correction had to repair.
     const rows = await db.query(
-        `SELECT id, active, is_core, price FROM catalog_modules WHERE id = ANY($1::text[])`,
-        [['quick_import', 'social_marketing', 'public_tracking', 'whatsapp_messaging']],
+        `SELECT id, active, is_core, price, pages FROM catalog_modules WHERE id = ANY($1::text[])`,
+        [[...CORE_IDS, 'social_marketing', 'public_tracking', 'books', 'receivables']],
     );
     const byId = Object.fromEntries(rows.rows.map(r => [r.id, r]));
-    check('quick_import is marked core and free', byId.quick_import?.is_core === true && Number(byId.quick_import?.price) === 0,
-        JSON.stringify(byId.quick_import));
-    check('social_marketing is inactive', byId.social_marketing?.active === false);
-    check('public_tracking is gone from the catalogue', byId.public_tracking === undefined, JSON.stringify(byId.public_tracking));
-    check('whatsapp_messaging is included, not sold',
-        byId.whatsapp_messaging?.active === false && byId.whatsapp_messaging?.is_core === true
-        && Number(byId.whatsapp_messaging?.price) === 0, JSON.stringify(byId.whatsapp_messaging));
+    for (const id of CORE_IDS) {
+        if (!byId[id]) continue; // never seeded on this database — nothing to repair
+        check(`${id} is marked core, free and off sale`,
+            byId[id].is_core === true && Number(byId[id].price) === 0 && byId[id].active === false,
+            JSON.stringify(byId[id]));
+    }
+    check('social_marketing is off sale and not core (its app is not shipped)',
+        !byId.social_marketing || (byId.social_marketing.active === false && byId.social_marketing.is_core === false),
+        JSON.stringify(byId.social_marketing));
+    check('public_tracking is gone from the catalogue', byId.public_tracking === undefined,
+        JSON.stringify(byId.public_tracking));
+    check('the books capability has a row', !!byId.books, JSON.stringify(byId.books));
+    check('nothing in the catalogue is purchasable on its own',
+        (await db.query('SELECT COUNT(*)::int AS n FROM catalog_modules WHERE independently_purchasable = TRUE')).rows[0].n === 0);
 
-    // MODEL CHANGE: the opposite of what this used to assert. Every tier now
-    // bundles every module deliberately — a plan is the only thing on sale, so
-    // a tier that granted less than the full set would be selling a crippled
-    // product. `tests/paid-only-plans` owns the detail.
-    const plans = await db.query('SELECT id, module_ids FROM catalog_plans');
-    check('every plan bundles the full set',
-        plans.rowCount > 0 && plans.rows.every(p => (p.module_ids || []).length >= 10),
-        plans.rows.map(p => `${p.id}:${(p.module_ids || []).length}`).join(' '));
+    // The tiers are a ladder: the entry tier must NOT bundle everything (that
+    // was the old capacity-only model) and the top tier must not bundle nothing.
+    const plans = await db.query('SELECT id, module_ids FROM catalog_plans WHERE id = ANY($1::text[])',
+        [['plan_basic', 'plan_pro', 'plan_enterprise']]);
+    const planById = Object.fromEntries(plans.rows.map(p => [p.id, (p.module_ids || [])]));
+    check('the entry tier does not bundle the paid capabilities',
+        !planById.plan_basic?.includes('books') && !planById.plan_basic?.includes('receivables'),
+        (planById.plan_basic || []).join(','));
+    check('Shop bundles the books and receivables',
+        planById.plan_pro?.includes('books') && planById.plan_pro?.includes('receivables'),
+        (planById.plan_pro || []).join(','));
+    check('Branches bundles everything Shop does',
+        (planById.plan_pro || []).every(m => planById.plan_enterprise?.includes(m)),
+        (planById.plan_enterprise || []).join(','));
 
     await db.query('DELETE FROM purchase_order_items WHERE store_id = $1', [STORE_ID]).catch(() => {});
     await db.query('DELETE FROM purchase_orders WHERE store_id = $1', [STORE_ID]).catch(() => {});

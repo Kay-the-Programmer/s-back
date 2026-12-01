@@ -1,8 +1,11 @@
 import express from 'express';
 import { getDashboardData, getDailySalesWithProducts, getProductSales, getPersonalUseAdjustments } from '../controllers/reports.controller';
 import { protect, canManageInventory, canPerformSales } from '../middleware/auth.middleware';
-import { requireModule } from '../middleware/entitlements.middleware';
-import { MODULES } from '../services/entitlements.service';
+// No entitlement gate here on purpose. Product sales and personal-use
+// adjustments used to sit behind the `advanced_reports` add-on; they are how a
+// shopkeeper sees their true margin, which is how the product proves it is
+// worth paying for at all. Gating that made the trial dishonest, so every
+// report in this file is on every tier — see `salepilot/PRICING.md`.
 
 const router = express.Router();
 
@@ -81,7 +84,7 @@ router.get('/daily-sales', protect, canPerformSales, getDailySalesWithProducts);
  *       200:
  *         description: Per-product units sold, revenue, cost and profit
  */
-router.get('/product-sales', protect, canPerformSales, requireModule(MODULES.ADVANCED_REPORTS), getProductSales);
+router.get('/product-sales', protect, canPerformSales, getProductSales);
 
 /**
  * @openapi
@@ -95,6 +98,6 @@ router.get('/product-sales', protect, canPerformSales, requireModule(MODULES.ADV
  *       200:
  *         description: Personal use adjustment records
  */
-router.get('/personal-use', protect, canManageInventory, requireModule(MODULES.ADVANCED_REPORTS), getPersonalUseAdjustments);
+router.get('/personal-use', protect, canManageInventory, getPersonalUseAdjustments);
 
 export default router;

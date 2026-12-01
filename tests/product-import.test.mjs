@@ -207,26 +207,35 @@ const run = async () => {
     const noAuth = await req('POST', '/products/import', { rows: goodRows });
     check('an unauthenticated import is refused', noAuth.status === 401, `status ${noAuth.status}`);
 
-    // The catalogue ceiling is a PLAN capacity now, not an add-on: every tier
-    // has every feature, and Basic simply holds fewer products (500). Put the
-    // store on Basic and import past that in one file.
+    // PRICING CHANGE: the catalogue ceiling is gone. It used to cap the entry
+    // tier at 500 products, which meant the gate fired here — during catalogue
+    // import, the first thing a new shop does and the moment before it has felt
+    // any value at all — and it punished the shape of a business (a hardware
+    // shop has thousands of SKUs and may turn over less than a grocery with
+    // three hundred) rather than its size. Products are uncapped on every tier
+    // now; see `salepilot/PRICING.md`.
+    //
+    // So a big file must go in on the cheapest tier, in one go.
     await db.query(`UPDATE stores SET subscription_plan = 'plan_basic' WHERE id = $1`, [STORE_ID]);
-    const capped = await req('POST', '/products/import', {
+    const countBeforeBigImport = await countProducts();
+    const bigOnEntryTier = await req('POST', '/products/import', {
         rows: Array.from({ length: 600 }, (_, i) => ({ name: `Capped ${RUN} ${i}`, price: '5' })),
     }, admin);
-    check('the plan product ceiling applies to the whole batch', capped.status === 402, `status ${capped.status}`);
-    check('it refuses as a plan ceiling, not a locked feature', capped.data?.code === 'PLAN_LIMIT',
-        JSON.stringify(capped.data).slice(0, 120));
-    check('nothing was imported when the ceiling blocked it', (await countProducts()) === 5, `count=${await countProducts()}`);
+    check('a 600-row catalogue imports on the entry tier', bigOnEntryTier.status === 200,
+        `status ${bigOnEntryTier.status}`);
+    check('every row landed — no plan ceiling cut the file short',
+        (await countProducts()) === countBeforeBigImport + 600, `count=${await countProducts()}`);
+    check('no refusal mentions a plan ceiling', bigOnEntryTier.data?.code !== 'PLAN_LIMIT',
+        JSON.stringify(bigOnEntryTier.data).slice(0, 120));
 
-    // Pro has no ceiling, so the same file goes in. This is the shape of the
-    // whole pricing model: a bigger plan raises a limit, it does not unlock a
-    // feature the smaller plan lacked.
+    // And a larger tier changes nothing about it: the tiers differ on jobs the
+    // shopkeeper can name (the books, money owed, what to reorder), not on how
+    // many things they are allowed to sell.
     await db.query(`UPDATE stores SET subscription_plan = 'plan_pro' WHERE id = $1`, [STORE_ID]);
     const uncapped = await req('POST', '/products/import', {
         rows: Array.from({ length: 600 }, (_, i) => ({ name: `Uncapped ${RUN} ${i}`, price: '5' })),
     }, admin);
-    check('a larger plan lifts the ceiling', uncapped.status === 200, `status ${uncapped.status}`);
+    check('a larger plan imports the same way', uncapped.status === 200, `status ${uncapped.status}`);
 };
 
 run()

@@ -367,6 +367,74 @@ export interface RecurringExpense {
 }
 
 
+// --- Lodge Types ---
+
+/**
+ * A sellable room. `productId` is the room-night item it charges as, so a stay
+ * settles through the ordinary sale path; `rate` is this room's nightly price.
+ */
+export interface Room {
+  id: string;
+  storeId?: string;
+  name: string;
+  roomType: string;
+  productId: string;
+  rate: number;
+  capacity?: number | null;
+  note?: string | null;
+  status: 'active' | 'out_of_service' | 'archived';
+  createdAt: string;
+  updatedAt: string;
+  // Present on the rooms list: the booking holding this room on the asked-for
+  // date, so a receptionist sees who is in it without a second call.
+  currentBookingId?: string | null;
+  currentGuestName?: string | null;
+  currentGuestPhone?: string | null;
+  currentCheckIn?: string | null;
+  currentCheckOut?: string | null;
+  currentStatus?: RoomBooking['status'] | null;
+  currentSaleId?: string | null;
+}
+
+/**
+ * A stay. `checkOut` is EXCLUSIVE — the day the guest leaves, which is a day
+ * the room can be let to somebody else.
+ *
+ * `roomName`, `productId` and `rate` are snapshots taken when the booking was
+ * made, so renaming a room or repricing a type never rewrites history.
+ * `saleId` is the sale that settled it, and the only link to the ledger.
+ */
+export interface RoomBooking {
+  id: string;
+  storeId?: string;
+  roomId: string;
+  productId: string;
+  roomName: string;
+  guestName: string;
+  guestPhone?: string | null;
+  customerId?: string | null;
+  /** 'YYYY-MM-DD' */
+  checkIn: string;
+  /** 'YYYY-MM-DD', exclusive */
+  checkOut: string;
+  rate: number;
+  status: 'reserved' | 'checked_in' | 'checked_out' | 'cancelled' | 'no_show';
+  saleId?: string | null;
+  note?: string | null;
+  cancelReason?: string | null;
+  createdBy?: string | null;
+  createdByName?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  checkedInAt?: string | null;
+  checkedOutAt?: string | null;
+  cancelledAt?: string | null;
+  /** Derived, not stored: nights between checkIn and checkOut. */
+  nights?: number;
+  /** Derived: rate × nights, before tax and before any discount. */
+  amount?: number;
+}
+
 // --- System Types ---
 
 export interface AuditLog {

@@ -1,47 +1,28 @@
 import db from '../db_client';
 import { getEffectivePlan } from './subscription.service';
+import { PLANS, DEFAULT_PLAN, planById, PlanLimits } from './plans';
 
 /**
- * Packaging model: **paid-only, every feature in every tier**.
+ * How much of the product each tier holds. Derived from the one tier table in
+ * `plans.ts` — do not add numbers here.
  *
- * SalePilot used to be free core plus à-la-carte add-ons. It is now a paid
- * product with a 7-day trial, and the three tiers no longer differ on
- * *features* — a Basic store can do everything an Enterprise store can. They
- * differ on **capacity**: how many shops, how many staff logins, how many
- * products, how much AI. That is the only honest way to keep a ladder once
- * every feature is included, and it is the dimension a growing shop actually
- * notices.
- *
- * `-1` means unlimited. These are defaults; the Super Admin catalogue can
- * override any of them per plan (see `catalog_plans.limits`), so pricing can
- * move without a deploy.
+ * The ladder is built out of jobs, not caps (see `salepilot/PRICING.md`), so
+ * only one dial is actually in use: **staff logins**, the one capacity that
+ * genuinely tracks how big a shop is. Products and shops are uncapped (`-1`):
+ * the product cap punished SKU-heavy trades and fired during onboarding, and
+ * the shops cap was double-charging, since every shop is already its own
+ * subscription. Both fields are kept so a Super Admin can reinstate a ceiling
+ * per plan through `catalog_plans.limits` without a deploy.
  */
-export interface PlanLimits {
-    /** Shops one owner may run on this tier. */
-    stores: number;
-    /** User logins in a shop, the owner included — so 2 means owner + cashier. */
-    seats: number;
-    /** Products in a shop's catalogue. */
-    products: number;
-    /** AI requests per month (mirrors catalog_plans.ai_requests_limit). */
-    aiRequests: number;
-}
+export type { PlanLimits } from './plans';
 
-/** Capacity per tier. Features are identical across all three. */
-export const PLAN_LIMITS: Record<string, PlanLimits> = {
-    // One shop, owner + one cashier. The cashier is deliberately included:
-    // a single till with one member of staff is the typical customer, and
-    // charging extra for the second login made the receipt's "attended by",
-    // till sessions and manager overrides unusable for exactly those shops.
-    plan_basic: { stores: 1, seats: 2, products: 500, aiRequests: 50 },
-    // One shop, a full shift of staff, no catalogue ceiling.
-    plan_pro: { stores: 1, seats: 6, products: -1, aiRequests: 500 },
-    // Several shops, no ceilings anywhere.
-    plan_enterprise: { stores: -1, seats: -1, products: -1, aiRequests: -1 },
-};
+/** Capacity per tier, keyed by plan id. */
+export const PLAN_LIMITS: Record<string, PlanLimits> = Object.fromEntries(
+    PLANS.map(p => [p.id, { ...p.limits }]),
+);
 
 /** What an unknown or missing plan gets: the entry tier's capacity. */
-export const DEFAULT_LIMITS: PlanLimits = PLAN_LIMITS.plan_basic;
+export const DEFAULT_LIMITS: PlanLimits = { ...DEFAULT_PLAN.limits };
 
 /** Whether a limit allows one more of something. */
 export const withinLimit = (used: number, limit: number): boolean =>
@@ -52,10 +33,11 @@ export const describeLimit = (limit: number): string => (limit === -1 ? 'unlimit
 
 /**
  * Capacity for a plan id. The catalogue is consulted first so a Super Admin
- * can retune a tier without a deploy; the constants above are the fallback.
+ * can retune a tier without a deploy; the tier table is the fallback.
  */
 export const limitsForPlan = async (planId?: string | null): Promise<PlanLimits> => {
-    const base = (planId && PLAN_LIMITS[planId]) ? { ...PLAN_LIMITS[planId] } : { ...DEFAULT_LIMITS };
+    const known = planById(planId);
+    const base: PlanLimits = known ? { ...known.limits } : { ...DEFAULT_LIMITS };
     if (!planId) return base;
     try {
         const plan: any = await getEffectivePlan(planId);
@@ -69,7 +51,7 @@ export const limitsForPlan = async (planId?: string | null): Promise<PlanLimits>
             }
         }
     } catch {
-        // Catalogue unreachable — the constants are a safe floor.
+        // Catalogue unreachable — the tier table is a safe floor.
     }
     return base;
 };
@@ -85,13 +67,18 @@ export const limitsForStore = async (storeId?: string | null): Promise<PlanLimit
     }
 };
 
-/** Capacity for the plan a store owner's portfolio sits on (for the store cap). */
+/**
+ * Capacity for a store owner's whole portfolio.
+ *
+ * Shops are uncapped on every tier now, so this no longer decides whether a
+ * second shop may be opened. It is kept because the rule it encodes is still
+ * the right one if a ceiling is ever reinstated through the catalogue: the most
+ * generous plan the owner holds wins, so paying for the top tier on one shop is
+ * not undone by an older entry-tier shop sitting alongside it.
+ */
 export const limitsForOwner = async (ownerId?: string | null): Promise<PlanLimits> => {
     if (!ownerId) return { ...DEFAULT_LIMITS };
     try {
-        // The most generous plan the owner holds decides how many shops they
-        // may run, so paying for Enterprise on one shop is not undone by an
-        // older Basic shop sitting alongside it.
         const res = await db.query(
             `SELECT subscription_plan FROM stores
               WHERE owner_id = $1 AND subscription_status IN ('trial', 'active')`,
