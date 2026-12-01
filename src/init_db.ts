@@ -2,6 +2,8 @@ import db from './db_client';
 import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
 
+import { isDemoSeedEnabled } from './utils/seed-gate';
+
 function genId(prefix: string): string {
     return `${prefix}_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36)}`;
 }
@@ -1299,83 +1301,94 @@ async function initializeDatabase() {
         // Seeding of settings is skipped here to avoid coupling to a specific store_id.
         // If needed, settings seeding can be performed in seed.ts where a store_id context may be available.
 
-        // Seed accounts (Chart of Accounts)
-        const accounts = [
-            { number: '1010', name: 'Cash on Hand', type: 'asset', sub: 'cash', debit: true, desc: 'Physical cash and cash equivalents in the register.' },
-            { number: '1100', name: 'Accounts Receivable', type: 'asset', sub: 'accounts_receivable', debit: true, desc: 'Money owed to the business by customers.' },
-            { number: '1200', name: 'Inventory', type: 'asset', sub: 'inventory', debit: true, desc: 'Value of all products available for sale.' },
-            { number: '2010', name: 'Accounts Payable', type: 'liability', sub: 'accounts_payable', debit: false, desc: 'Money owed to suppliers for inventory.' },
-            { number: '2200', name: 'Sales Tax Payable', type: 'liability', sub: 'sales_tax_payable', debit: false, desc: 'Sales tax collected, to be remitted to the government.' },
-            { number: '2300', name: 'Store Credit Payable', type: 'liability', sub: 'store_credit_payable', debit: false, desc: 'Total outstanding store credit owed to customers.' },
-            { number: '3010', name: "Owner's Equity", type: 'equity', sub: null, debit: false, desc: 'Initial investment and retained earnings.' },
-            { number: '4010', name: 'Sales Revenue', type: 'revenue', sub: 'sales_revenue', debit: false, desc: 'Default account for revenue from sales.' },
-            { number: '5010', name: 'Cost of Goods Sold', type: 'expense', sub: 'cogs', debit: true, desc: 'Default account for the cost of goods sold.' },
-            { number: '6010', name: 'Rent Expense', type: 'expense', sub: null, debit: true, desc: 'Monthly rent for the store premises.' },
-            { number: '6020', name: 'Inventory Adjustment Expense', type: 'expense', sub: 'inventory_adjustment', debit: true, desc: 'Expense from inventory shrinkage, damage, or adjustments.' }
-        ];
-        const accCount = await client.query('SELECT COUNT(*)::int AS count FROM accounts');
-        if ((accCount.rows?.[0]?.count ?? 0) === 0) {
-            for (const a of accounts) {
-                await client.query(
-                    'INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8) ON CONFLICT (store_id, number) DO NOTHING',
-                    [genId('acc'), a.name, a.number, a.type, a.sub, a.debit, a.desc, null]
-                );
-            }
-        }
-
-        // Seed suppliers
-        const supplierDefs = [
-            { name: 'World Coffee Importers', contact: 'John Bean', email: 'sales@wcoffee.com', terms: 'Net 30' },
-            { name: 'Green Leaf Teas', contact: 'Jane Steep', email: 'contact@greenleaf.com', terms: 'Net 15' },
-            { name: 'Local Mill & Co.', contact: 'Bob Miller', email: 'orders@localmill.com', terms: 'COD' }
-        ];
-        const supplierIds: Record<string, string> = {};
-        for (const s of supplierDefs) {
-            const found = await client.query('SELECT id FROM suppliers WHERE name = $1', [s.name]);
-            if (found.rowCount && found.rows[0]) {
-                supplierIds[s.name] = found.rows[0].id;
-            } else {
-                const id = genId('sup');
-                await client.query('INSERT INTO suppliers (id, name, contact_person, email, payment_terms) VALUES ($1,$2,$3,$4,$5)', [id, s.name, s.contact, s.email, s.terms]);
-                supplierIds[s.name] = id;
-            }
-        }
-
-        // Seed categories
-        const categoryDefs = ['Beverages', 'Bakery'];
-        const categoryIds: Record<string, string> = {};
-        for (const cname of categoryDefs) {
-            const found = await client.query('SELECT id FROM categories WHERE name = $1 AND parent_id IS NULL', [cname]);
-            if (found.rowCount && found.rows[0]) {
-                categoryIds[cname] = found.rows[0].id;
-            } else {
-                const id = genId('cat');
-                await client.query('INSERT INTO categories (id, name, parent_id, attributes) VALUES ($1,$2,$3,$4)', [id, cname, null, '[]']);
-                categoryIds[cname] = id;
-            }
-        }
-
-        // Seed a few sample products if table is empty
-        const existingProducts = await client.query('SELECT 1 FROM products LIMIT 1');
-        if (existingProducts.rowCount === 0) {
-            // Find a store id to seed products (prefer a real one)
-            const storeRes = await client.query('SELECT current_store_id FROM users WHERE current_store_id IS NOT NULL LIMIT 1');
-            const chosenStore = storeRes.rows?.[0]?.current_store_id || null;
-
-            const samples = [
-                { name: 'Premium Blend Coffee', description: 'A rich, full-bodied blend of Arabica beans from South America.', sku: 'SP-84321', barcode: '888000011122', category: 'Beverages', price: 18.99, cost: 12.50, stock: 50, supplier: 'World Coffee Importers', brand: 'Global Roast', status: 'active' },
-                { name: 'Organic Green Tea', description: 'Delicate and refreshing green tea, sourced from the finest gardens.', sku: 'SP-19874', barcode: '888000011133', category: 'Beverages', price: 12.49, cost: 8.00, stock: 75, supplier: 'Green Leaf Teas', brand: 'Zen Garden', status: 'active' },
-                { name: 'Artisan Sourdough Bread', description: 'Naturally leavened sourdough with a crispy crust and chewy interior.', sku: 'SP-33215', barcode: '888000011144', category: 'Bakery', price: 6.99, cost: 3.50, stock: 25, supplier: 'Local Mill & Co.', brand: 'The Bakehouse', status: 'active' },
-                { name: 'Gourmet Chocolate Bar', description: '70% dark chocolate with hints of sea salt.', sku: 'SP-54321', barcode: null, category: 'Bakery', price: 5.99, cost: 2.50, stock: 100, supplier: null, brand: null, status: 'active' }
+        // This block is the original single-tenant demo seed, and it is unsafe
+        // against a database holding real shops: the supplier and category
+        // lookups below match on name with no store_id filter, and insert with
+        // no store_id at all, so on a multi-tenant box they reach across tenants
+        // and create rows belonging to nobody. The accounts and products inserts
+        // are guarded only by whether those tables are globally empty, and pick
+        // their store with an unordered LIMIT 1. Development only.
+        if (isDemoSeedEnabled()) {
+            // Seed accounts (Chart of Accounts)
+            const accounts = [
+                { number: '1010', name: 'Cash on Hand', type: 'asset', sub: 'cash', debit: true, desc: 'Physical cash and cash equivalents in the register.' },
+                { number: '1100', name: 'Accounts Receivable', type: 'asset', sub: 'accounts_receivable', debit: true, desc: 'Money owed to the business by customers.' },
+                { number: '1200', name: 'Inventory', type: 'asset', sub: 'inventory', debit: true, desc: 'Value of all products available for sale.' },
+                { number: '2010', name: 'Accounts Payable', type: 'liability', sub: 'accounts_payable', debit: false, desc: 'Money owed to suppliers for inventory.' },
+                { number: '2200', name: 'Sales Tax Payable', type: 'liability', sub: 'sales_tax_payable', debit: false, desc: 'Sales tax collected, to be remitted to the government.' },
+                { number: '2300', name: 'Store Credit Payable', type: 'liability', sub: 'store_credit_payable', debit: false, desc: 'Total outstanding store credit owed to customers.' },
+                { number: '3010', name: "Owner's Equity", type: 'equity', sub: null, debit: false, desc: 'Initial investment and retained earnings.' },
+                { number: '4010', name: 'Sales Revenue', type: 'revenue', sub: 'sales_revenue', debit: false, desc: 'Default account for revenue from sales.' },
+                { number: '5010', name: 'Cost of Goods Sold', type: 'expense', sub: 'cogs', debit: true, desc: 'Default account for the cost of goods sold.' },
+                { number: '6010', name: 'Rent Expense', type: 'expense', sub: null, debit: true, desc: 'Monthly rent for the store premises.' },
+                { number: '6020', name: 'Inventory Adjustment Expense', type: 'expense', sub: 'inventory_adjustment', debit: true, desc: 'Expense from inventory shrinkage, damage, or adjustments.' }
             ];
-            for (const p of samples) {
-                await client.query(
-                    `INSERT INTO products (id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, image_urls, brand, status, store_id)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-                     ON CONFLICT (store_id, sku) DO NOTHING`,
-                    [genId('prod'), p.name, p.description, p.sku, p.barcode, p.category ? categoryIds[p.category] : null, p.supplier ? supplierIds[p.supplier!] : null, p.price, p.cost, p.stock, [], p.brand, p.status, chosenStore]
-                );
+            const accCount = await client.query('SELECT COUNT(*)::int AS count FROM accounts');
+            if ((accCount.rows?.[0]?.count ?? 0) === 0) {
+                for (const a of accounts) {
+                    await client.query(
+                        'INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8) ON CONFLICT (store_id, number) DO NOTHING',
+                        [genId('acc'), a.name, a.number, a.type, a.sub, a.debit, a.desc, null]
+                    );
+                }
             }
+
+            // Seed suppliers
+            const supplierDefs = [
+                { name: 'World Coffee Importers', contact: 'John Bean', email: 'sales@wcoffee.com', terms: 'Net 30' },
+                { name: 'Green Leaf Teas', contact: 'Jane Steep', email: 'contact@greenleaf.com', terms: 'Net 15' },
+                { name: 'Local Mill & Co.', contact: 'Bob Miller', email: 'orders@localmill.com', terms: 'COD' }
+            ];
+            const supplierIds: Record<string, string> = {};
+            for (const s of supplierDefs) {
+                const found = await client.query('SELECT id FROM suppliers WHERE name = $1', [s.name]);
+                if (found.rowCount && found.rows[0]) {
+                    supplierIds[s.name] = found.rows[0].id;
+                } else {
+                    const id = genId('sup');
+                    await client.query('INSERT INTO suppliers (id, name, contact_person, email, payment_terms) VALUES ($1,$2,$3,$4,$5)', [id, s.name, s.contact, s.email, s.terms]);
+                    supplierIds[s.name] = id;
+                }
+            }
+
+            // Seed categories
+            const categoryDefs = ['Beverages', 'Bakery'];
+            const categoryIds: Record<string, string> = {};
+            for (const cname of categoryDefs) {
+                const found = await client.query('SELECT id FROM categories WHERE name = $1 AND parent_id IS NULL', [cname]);
+                if (found.rowCount && found.rows[0]) {
+                    categoryIds[cname] = found.rows[0].id;
+                } else {
+                    const id = genId('cat');
+                    await client.query('INSERT INTO categories (id, name, parent_id, attributes) VALUES ($1,$2,$3,$4)', [id, cname, null, '[]']);
+                    categoryIds[cname] = id;
+                }
+            }
+
+            // Seed a few sample products if table is empty
+            const existingProducts = await client.query('SELECT 1 FROM products LIMIT 1');
+            if (existingProducts.rowCount === 0) {
+                // Find a store id to seed products (prefer a real one)
+                const storeRes = await client.query('SELECT current_store_id FROM users WHERE current_store_id IS NOT NULL LIMIT 1');
+                const chosenStore = storeRes.rows?.[0]?.current_store_id || null;
+
+                const samples = [
+                    { name: 'Premium Blend Coffee', description: 'A rich, full-bodied blend of Arabica beans from South America.', sku: 'SP-84321', barcode: '888000011122', category: 'Beverages', price: 18.99, cost: 12.50, stock: 50, supplier: 'World Coffee Importers', brand: 'Global Roast', status: 'active' },
+                    { name: 'Organic Green Tea', description: 'Delicate and refreshing green tea, sourced from the finest gardens.', sku: 'SP-19874', barcode: '888000011133', category: 'Beverages', price: 12.49, cost: 8.00, stock: 75, supplier: 'Green Leaf Teas', brand: 'Zen Garden', status: 'active' },
+                    { name: 'Artisan Sourdough Bread', description: 'Naturally leavened sourdough with a crispy crust and chewy interior.', sku: 'SP-33215', barcode: '888000011144', category: 'Bakery', price: 6.99, cost: 3.50, stock: 25, supplier: 'Local Mill & Co.', brand: 'The Bakehouse', status: 'active' },
+                    { name: 'Gourmet Chocolate Bar', description: '70% dark chocolate with hints of sea salt.', sku: 'SP-54321', barcode: null, category: 'Bakery', price: 5.99, cost: 2.50, stock: 100, supplier: null, brand: null, status: 'active' }
+                ];
+                for (const p of samples) {
+                    await client.query(
+                        `INSERT INTO products (id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, image_urls, brand, status, store_id)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                         ON CONFLICT (store_id, sku) DO NOTHING`,
+                        [genId('prod'), p.name, p.description, p.sku, p.barcode, p.category ? categoryIds[p.category] : null, p.supplier ? supplierIds[p.supplier!] : null, p.price, p.cost, p.stock, [], p.brand, p.status, chosenStore]
+                    );
+                }
+            }
+        } else {
+            console.log('Skipping legacy demo data seed (production).');
         }
 
         // Phase B: Best-effort optional migrations; guard against missing tables

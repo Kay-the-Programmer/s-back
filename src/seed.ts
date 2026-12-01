@@ -4,6 +4,7 @@ import { generateId } from './utils/helpers';
 import { Pool } from 'pg';
 import { StoreSettings, Account, Supplier, Category, Product } from './types';
 import { categoryHierarchy, initialAccountsData } from './utils/initial-data';
+import { isDemoSeedEnabled } from './utils/seed-gate';
 
 // --- Seed Data ---
 
@@ -214,9 +215,18 @@ async function seedDatabase() {
     try {
         await client.query('BEGIN'); // Start transaction
         await seedAdminUser(client);
-        await seedSettings(client);
-        await seedAccounts(client);
-        await seedInitialData(client);
+        // seedSettings/seedAccounts/seedInitialData all pick their store with an
+        // unordered `LIMIT 1`, so on a multi-tenant database they write into an
+        // arbitrary real shop. Production stores are initialized per store by
+        // StoreInitService at registration and need none of this. See
+        // ./utils/seed-gate for the full reasoning.
+        if (isDemoSeedEnabled()) {
+            await seedSettings(client);
+            await seedAccounts(client);
+            await seedInitialData(client);
+        } else {
+            console.log('Skipping demo store seed (production). Set SEED_DEMO_DATA=true to override.');
+        }
         await client.query('COMMIT'); // Commit transaction
         console.log('--- Database Seeding Complete ---');
     } catch (error) {
