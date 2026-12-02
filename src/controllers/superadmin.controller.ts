@@ -483,6 +483,18 @@ export const recordSubscriptionPayment = async (req: express.Request, res: expre
   const days = Number.isFinite(Number(periodDays)) && Number(periodDays) > 0 ? Math.floor(Number(periodDays)) : 30;
   const payMethod = method || paymentMethod || 'manual';
 
+  // A recorded payment has to put the shop ON the plan it paid for, not merely
+  // mark it active. Storing the plan only on the payment row left the store at
+  // subscription_plan = NULL, and the billing screen reads that column: the
+  // shop showed "Active plan" next to "You are not on a paid plan yet" with a
+  // blank amount, because the client resolves the price by plan id.
+  const paidPlanId: string | null = planId ? String(planId) : null;
+  if (paidPlanId) {
+    const plans = await getPlans().catch(() => SUBSCRIPTION_PLANS);
+    const known = plans.some(p => p.id === paidPlanId) || SUBSCRIPTION_PLANS.some(p => p.id === paidPlanId);
+    if (!known) return res.status(400).json({ message: `Unknown plan: ${paidPlanId}` });
+  }
+
   const client = await db._pool.connect();
   try {
     // Idempotency: if this reference was already recorded, return it unchanged.
@@ -523,12 +535,19 @@ export const recordSubscriptionPayment = async (req: express.Request, res: expre
       `INSERT INTO subscription_payments
         (id, store_id, amount, currency, plan_id, period_start, period_end, paid_at, method, reference, notes, status, created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12)`,
-      [id, storeId, numericAmount, currency, planId || null, periodStart, periodEnd, paidAtDate, payMethod, reference || null, notes || null, createdAt]
+      [id, storeId, numericAmount, currency, paidPlanId, periodStart, periodEnd, paidAtDate, payMethod, reference || null, notes || null, createdAt]
     );
 
+    // COALESCE, so a payment recorded without a plan (a top-up on a shop that
+    // already has one) extends the period without wiping the plan it is on.
     await client.query(
-      `UPDATE stores SET subscription_status = 'active', subscription_ends_at = $1, updated_at = $2 WHERE id = $3`,
-      [periodEnd, createdAt, storeId]
+      `UPDATE stores
+          SET subscription_status = 'active',
+              subscription_ends_at = $1,
+              subscription_plan = COALESCE($4, subscription_plan),
+              updated_at = $2
+        WHERE id = $3`,
+      [periodEnd, createdAt, storeId, paidPlanId]
     );
 
     await client.query('COMMIT');
