@@ -406,9 +406,22 @@ export const getSubscriptionHistory = async (storeId: string) => {
         const planName = isAddon
             ? (row.module_ids.length > 1 ? `Add-ons (${row.module_ids.length})` : 'Add-on')
             : `${plan.name}${row.billing_cycle === 'annual' ? ' (yearly)' : ''}`;
-        const startDate = new Date(row.created_at);
-        const endDate = new Date(startDate);
+        // A payment recorded by hand carries no reference and, on older rows, no
+        // created_at. Both used to reach `null.substring(...)` / an Invalid Date
+        // and throw, and the throw took the WHOLE history endpoint down with a
+        // 500 — which the billing screen renders as "No invoices yet". Payments
+        // that really happened simply vanished from the shop's own history.
+        const paidAtRaw = row.created_at || row.paid_at || row.period_start;
+        const startDate = paidAtRaw ? new Date(paidAtRaw) : new Date();
+        const safeStart = isNaN(startDate.getTime()) ? new Date() : startDate;
+        const endDate = new Date(safeStart);
         endDate.setMonth(endDate.getMonth() + 1); // Approximation
+
+        // Keep the old shape (8 characters out of the reference) where there is
+        // one, and fall back to the payment's own id so every row still gets a
+        // stable, unique-looking invoice number.
+        const invoiceSeed = String(row.reference || row.transaction_id || row.id || '');
+        const invoiceSuffix = (invoiceSeed.length > 7 ? invoiceSeed.substring(7, 15) : invoiceSeed.slice(-8)) || String(row.id);
 
         return {
             id: row.id,
@@ -416,12 +429,12 @@ export const getSubscriptionHistory = async (storeId: string) => {
             amount: parseFloat(row.amount),
             currency: row.currency,
             status: row.status === 'completed' ? 'succeeded' : row.status,
-            startDate: startDate.toISOString(),
+            startDate: safeStart.toISOString(),
             endDate: endDate.toISOString(),
             paymentMethod: row.method,
             reference: row.reference,
             createdAt: row.created_at,
-            invoiceId: `INV-${row.reference.substring(7, 15)}`, // Generate a pseudo invoice ID
+            invoiceId: `INV-${invoiceSuffix}`, // Generate a pseudo invoice ID
             invoiceUrl: '#' // We handle generation on frontend
         };
     });
