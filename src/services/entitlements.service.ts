@@ -1,47 +1,70 @@
 import db from '../db_client';
 import {
-    MODULES as PAID_MODULES,
-    isCoreModule,
-    planById,
-    DEFAULT_PLAN,
+    ALL_KNOWN_MODULES,
+    isCoreModule as isSeedCoreModule,
 } from './plans';
+import {
+    effectivePlan,
+    effectivePlans,
+    isCatalogCoreModule,
+    modulesForPlan as catalogModulesForPlan,
+} from './catalog.service';
 
 /**
  * What a store may use.
  *
- * The tier table in `plans.ts` decides which paid capabilities each tier
- * includes; `store_settings.enabled_modules` is a Super Admin grant layered on
- * top, never the source of truth. The reasoning for every gate is in
+ * The **catalogue** decides which paid capabilities each tier includes, which
+ * is what makes a Super Admin's packaging change real: move `books` down to
+ * the entry tier in the console and this gate opens for every shop on it, with
+ * no deploy. The tier table in `plans.ts` seeds that catalogue and is the
+ * fallback when it cannot be read, so a database outage lands on the packaging
+ * somebody wrote down rather than on nothing.
+ *
+ * `store_settings.enabled_modules` is a per-store grant layered on top, never
+ * the source of truth. The reasoning for every gate is in
  * `salepilot/PRICING.md`.
  */
 
 /**
- * Capability ids, paid and legacy.
+ * Capability ids, paid and legacy — straight off the tier table.
  *
- * The paid ones come from the tier table. The legacy ones below were sold as
- * à-la-carte add-ons under a retired model and are now **included on every
- * tier** (see `plans.CORE_MODULES`): a shopkeeper cannot buy or lose them. They
- * are kept as named constants so old `enabled_modules` rows, old client builds
- * and the existing call sites keep resolving — to "yes, included".
+ * The legacy ones were sold as à-la-carte add-ons under a retired model and
+ * are now **included on every tier** (see `plans.CORE_MODULES`): a shopkeeper
+ * cannot buy or lose them. They are kept as named constants so old
+ * `enabled_modules` rows, old client builds and the existing call sites keep
+ * resolving — to "yes, included".
  *
  * `social_marketing` is the exception: it is neither paid nor core, it is **off
  * sale**, because the Marketing Suite is not in the launcher. It stays locked
  * unless a Super Admin grants it explicitly.
  */
-export const MODULES = {
-    ...PAID_MODULES,
-    ADVANCED_REPORTS: 'advanced_reports',
-    UNLIMITED_PRODUCTS: 'unlimited_products',
-    TEAM_MEMBERS: 'team_members',
-    QUICK_IMPORT: 'quick_import',
-    WHATSAPP_MESSAGING: 'whatsapp_messaging',
-    PAYMENT_GATEWAY: 'payment_gateway',
-    HOSPITALITY: 'hospitality',
-    SOCIAL_MARKETING: 'social_marketing',
-} as const;
+export const MODULES = ALL_KNOWN_MODULES;
 
 export type { ModuleId } from './plans';
-export { CORE_MODULES, isCoreModule, cheapestPlanWith } from './plans';
+export { CORE_MODULES } from './plans';
+
+/**
+ * Whether a capability is included on every tier.
+ *
+ * The seed list in `plans.ts` is the floor — those ids can never become
+ * gated — and the catalogue is layered on top, so a Super Admin who ticks
+ * "included on every tier" against a capability ungates it everywhere without
+ * a deploy.
+ */
+export const isCoreModule = async (moduleId: string): Promise<boolean> =>
+    isSeedCoreModule(moduleId) || (await isCatalogCoreModule(moduleId));
+
+/**
+ * The cheapest tier that includes a capability, as the catalogue has it — so a
+ * 402 names the tier a shopkeeper actually has to buy, at the price the
+ * Super Admin set, rather than a tier the code was shipped believing in.
+ */
+export const cheapestPlanWith = async (moduleId: string) => {
+    const plans = await effectivePlans();
+    return [...plans]
+        .sort((a, b) => a.price - b.price)
+        .find(p => (p.modules as readonly string[]).includes(moduleId));
+};
 
 /** All capabilities granted to a store by hand (empty when none / unknown). */
 export const getEnabledModules = async (storeId?: string | null): Promise<string[]> => {
@@ -118,17 +141,19 @@ export const isModuleEnabled = async (storeId: string | null | undefined, module
     if (!(await isCurrent(sub))) return false;
 
     // Included on every tier — nothing to check against the plan.
-    if (isCoreModule(moduleId)) return true;
+    if (await isCoreModule(moduleId)) return true;
 
     // On trial the whole product is open, so the shop can taste what it would
     // be paying for before it has chosen a tier.
     if (sub.status === 'trial') return true;
 
-    const plan = planById(sub.plan);
-    // An unrecognised plan id (a Super Admin's own tier, or a stale row) grants
-    // everything rather than nothing: refusing a paying store is the worse bug.
-    if (!plan) return true;
-    return (plan.modules as readonly string[]).includes(moduleId);
+    // The catalogue answers this, so moving a capability between tiers in the
+    // console takes effect here. An unrecognised plan id (a stale row) resolves
+    // to the whole set rather than nothing: refusing a paying store is the
+    // worse bug. A tier a Super Admin added themselves is answered from its own
+    // row, so the capabilities they ticked are exactly what it grants.
+    const tierModules = await catalogModulesForPlan(sub.plan);
+    return tierModules.includes(moduleId);
 };
 
 /**
@@ -146,11 +171,14 @@ export const isStoreSubscribed = async (storeId?: string | null): Promise<boolea
     return isCurrent(sub);
 };
 
-/** The tier a store is on, for a 402 that can name what to upgrade from. */
+/**
+ * The tier a store is on, as the catalogue has it — so copy that names the
+ * current plan uses the Super Admin's name and price, not the shipped one.
+ */
 export const planForStore = async (storeId?: string | null) => {
-    if (!storeId) return DEFAULT_PLAN;
+    if (!storeId) return effectivePlan(null);
     const sub = await readSubscription(storeId);
-    return planById(sub?.plan) || DEFAULT_PLAN;
+    return effectivePlan(sub?.plan);
 };
 
 /** Replace a store's granted modules (superadmin-controlled "unlock at a fee"). */

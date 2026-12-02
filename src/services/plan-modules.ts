@@ -1,4 +1,4 @@
-import { PLANS, ALL_MODULES as PAID_MODULES, ModuleId, planById } from './plans';
+import { PLANS, ALL_MODULES as PAID_MODULES, ModuleId } from './plans';
 
 /**
  * Which paid capabilities each tier includes. Derived from the one tier table
@@ -38,15 +38,10 @@ export const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '14', 10);
  */
 export const GRACE_DAYS = parseInt(process.env.SUBSCRIPTION_GRACE_DAYS || '3', 10);
 
-/**
- * Capabilities granted by a plan.
- *
- * An unrecognised plan id gets the full set rather than nothing: a store that
- * has paid for something should never be left half-working because its plan
- * row is stale or because a Super Admin invented a tier.
+/*
+ * A synchronous `modulesForPlan` used to live here, reading the shipped tier
+ * table. It is gone: what a tier grants is a Super Admin decision now, so the
+ * only answer is the catalogue's — `catalog.service.modulesForPlan`, which the
+ * entitlement gate asks. Keeping a shipped-table copy beside it is exactly how
+ * a console edit ends up changing nothing.
  */
-export const modulesForPlan = (planId?: string | null): ModuleId[] => {
-    if (!planId) return [];
-    const plan = planById(planId);
-    return plan ? [...plan.modules] : [...ALL_MODULES];
-};

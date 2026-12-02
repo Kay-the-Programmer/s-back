@@ -1,6 +1,5 @@
 import express from 'express';
-import { isModuleEnabled } from '../services/entitlements.service';
-import { cheapestPlanWith, planById } from '../services/plans';
+import { cheapestPlanWith, isModuleEnabled } from '../services/entitlements.service';
 
 /**
  * Server-side gate for the capabilities a tier includes.
@@ -16,17 +15,24 @@ import { cheapestPlanWith, planById } from '../services/plans';
  * rather than a full-screen lock. See `salepilot/PRICING.md`.
  */
 
-/** The 402 body: says what is locked and which tier includes it. */
-const refusal = (moduleId: string) => {
-    const plan = cheapestPlanWith(moduleId);
+/**
+ * The 402 body: says what is locked, which tier includes it and what that tier
+ * costs — all read from the Super Admin catalogue, so the nudge quotes the tier
+ * and the price a shopkeeper will actually be asked to pay. A tier renamed or
+ * repriced in the console changes this sentence on the next request.
+ */
+const refusal = async (moduleId: string) => {
+    const plan = await cheapestPlanWith(moduleId);
     return {
         message: plan
-            ? `This is included on ${plan.name}. Upgrade to unlock it.`
+            ? `This is included on ${plan.name} (${plan.currency} ${plan.price}/${plan.interval}). Upgrade to unlock it.`
             : 'This feature is not included in your plan. Upgrade to unlock it.',
         code: 'FEATURE_NOT_IN_PLAN',
         module: moduleId,
         requiredPlan: plan?.id,
         requiredPlanName: plan?.name,
+        requiredPlanPrice: plan?.price,
+        requiredPlanCurrency: plan?.currency,
         action: 'upgrade',
     };
 };
@@ -39,7 +45,7 @@ export const requireModule = (moduleId: string) =>
         const storeId = req.user?.currentStoreId;
         if (await isModuleEnabled(storeId, moduleId)) return next();
 
-        return res.status(402).json(refusal(moduleId));
+        return res.status(402).json(await refusal(moduleId));
     };
 
 /**
@@ -54,9 +60,17 @@ export const ensureModule = async (
 ): Promise<boolean> => {
     if (req.user?.role === 'superadmin') return true;
     if (await isModuleEnabled(req.user?.currentStoreId, moduleId)) return true;
-    res.status(402).json(refusal(moduleId));
+    res.status(402).json(await refusal(moduleId));
     return false;
 };
 
-/** The display name of a tier, for copy that has to say which plan is meant. */
-export const planName = (planId?: string | null): string | undefined => planById(planId)?.name;
+/**
+ * The display name of a tier, for copy that has to say which plan is meant.
+ * Read from the catalogue, so a tier renamed in the console reads correctly
+ * everywhere; `undefined` for an id the catalogue has never heard of.
+ */
+export const planName = async (planId?: string | null): Promise<string | undefined> => {
+    if (!planId) return undefined;
+    const { effectivePlans } = await import('../services/catalog.service');
+    return (await effectivePlans(true)).find(p => p.id === planId)?.name;
+};

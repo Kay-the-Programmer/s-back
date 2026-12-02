@@ -8,13 +8,12 @@ import LencoService from './lenco.service';
 import { notifyStoreOwner } from './email-template.service';
 import { setEnabledModules } from './entitlements.service';
 import {
-    getPlans as getCatalogPlans,
-    getPlan as getCatalogPlan,
     modulesForPlan as catalogModulesForPlan,
-    CatalogPlan,
+    effectivePlans,
+    EffectivePlan,
 } from './catalog.service';
 import { processSuccessfulModulePayment } from './module-purchase.service';
-import { PLANS } from './plans';
+import { PLANS, PlanDef, PlanLimits } from './plans';
 
 dotenv.config();
 
@@ -23,6 +22,16 @@ const getLencoConfig = () => ({
     baseUrl: (process.env.LENCO_API_BASE_URL || 'https://api.lenco.co/access/v2').replace(/\/+$/, '')
 });
 
+/**
+ * A tier as everything outside the catalogue sees it: what it is called, what
+ * it costs, what it promises, how much of the product it holds and which paid
+ * capabilities it includes.
+ *
+ * `limits` and `moduleIds` are carried here deliberately. Without them a
+ * Super Admin could set a seat ceiling or move a capability between tiers and
+ * nothing downstream would ever see it — the capacity check and the clients
+ * both read a tier through this shape.
+ */
 export interface SubscriptionPlan {
     id: string;
     name: string;
@@ -32,14 +41,31 @@ export interface SubscriptionPlan {
     description: string;
     features: string[];
     aiRequestsLimit: number; // Monthly limit, -1 for unlimited
+    /** Capacity: shops / seats / products / AI requests. `-1` = unlimited. */
+    limits: PlanLimits;
+    /** Paid capabilities this tier includes (core ones are implicit). */
+    moduleIds: string[];
+    isPopular: boolean;
+    sortOrder: number;
+    /**
+     * The yearly discount, as a percentage. It is one global setting
+     * (`ANNUAL_DISCOUNT_PERCENT`), repeated on every tier so the pricing API
+     * stays a plain array — without it the clients were printing "save 20%"
+     * from a constant of their own while the server charged something else.
+     */
+    annualDiscountPercent: number;
 }
 
 /**
- * Fallback tiers for when the Super-Admin catalogue cannot be read. Derived
- * from the one tier table in `services/plans.ts` — never edit prices or copy
- * here. The reasoning behind them is in `salepilot/PRICING.md`.
+ * The shipped tier table, in this shape: the fallback for when the Super Admin
+ * catalogue cannot be read. Derived from the one tier table in
+ * `services/plans.ts` — never edit prices or copy here. The reasoning behind
+ * them is in `salepilot/PRICING.md`.
  */
-export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = PLANS.map(p => ({
+/** Annual discount, e.g. 20 = pay 12 months at 20% off (≈ 9.6 months). */
+export const ANNUAL_DISCOUNT_PERCENT = parseInt(process.env.ANNUAL_DISCOUNT_PERCENT || '20', 10);
+
+const toSubscriptionPlan = (p: PlanDef | EffectivePlan): SubscriptionPlan => ({
     id: p.id,
     name: p.name,
     price: p.price,
@@ -48,48 +74,51 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = PLANS.map(p => ({
     description: p.description,
     features: [...p.features],
     aiRequestsLimit: p.limits.aiRequests,
-}));
-
-const catalogToSubscriptionPlan = (p: CatalogPlan): SubscriptionPlan => ({
-    id: p.id,
-    name: p.name,
-    price: p.price,
-    currency: p.currency,
-    interval: p.interval,
-    description: p.description,
-    features: p.features,
-    aiRequestsLimit: p.aiRequestsLimit,
+    limits: { ...p.limits },
+    moduleIds: [...p.modules],
+    isPopular: p.isPopular,
+    sortOrder: p.sortOrder,
+    annualDiscountPercent: ANNUAL_DISCOUNT_PERCENT,
 });
 
-/** Live plans for the pricing UI — Super-Admin-edited catalog, falling back to constants. */
+export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = PLANS.map(toSubscriptionPlan);
+
+/**
+ * The tiers on sale, as configured. This is what `GET /subscriptions/plans`
+ * answers, so a price, a name, a bullet, a capacity or a capability edited in
+ * the Super Admin console is what every pricing screen — web, Windows,
+ * Android — then shows, and what the clients gate on.
+ */
 export const getPlans = async (): Promise<SubscriptionPlan[]> => {
     try {
-        const plans = await getCatalogPlans(false);
-        if (plans.length) return plans.map(catalogToSubscriptionPlan);
+        const plans = await effectivePlans(false);
+        if (plans.length) return plans.map(toSubscriptionPlan);
     } catch (e: any) {
         console.warn('[subscription] catalog plans unavailable, using constants:', e.message);
     }
     return SUBSCRIPTION_PLANS;
 };
 
-/** Static lookup (constants only) — kept for back-compat callers that need it sync. */
+/** Static lookup (shipped table only) — for the few callers that must be sync. */
 export const getPlanById = (planId: string) => {
     return SUBSCRIPTION_PLANS.find(p => p.id === planId);
 };
 
-/** Effective plan (price/features) from the catalog, falling back to constants. */
+/**
+ * One tier as configured — the price that gets charged, the capacity that gets
+ * enforced, the capabilities that get granted. Withdrawn tiers are included: a
+ * store already sitting on one still has to be able to renew.
+ */
 export const getEffectivePlan = async (planId: string): Promise<SubscriptionPlan | undefined> => {
     try {
-        const p = await getCatalogPlan(planId);
-        if (p) return catalogToSubscriptionPlan(p);
-    } catch { /* fall through to constants */ }
+        const found = (await effectivePlans(true)).find(p => p.id === planId);
+        if (found) return toSubscriptionPlan(found);
+    } catch { /* fall through to the shipped table */ }
     return SUBSCRIPTION_PLANS.find(p => p.id === planId);
 };
 
 export type BillingCycle = 'monthly' | 'annual';
 
-/** Annual discount, e.g. 20 = pay 12 months at 20% off (≈ 9.6 months). */
-export const ANNUAL_DISCOUNT_PERCENT = parseInt(process.env.ANNUAL_DISCOUNT_PERCENT || '20', 10);
 
 const normalizeCycle = (c?: string): BillingCycle => (c === 'annual' || c === 'year' || c === 'yearly' ? 'annual' : 'monthly');
 
@@ -312,7 +341,9 @@ const processSuccessfulPayment = async (reference: string, lencoDetails: any) =>
         if (userIds.length > 0) {
             await pushService.sendToUsers(userIds, {
                 title: 'Subscription Active! ✨',
-                body: `Your store is now on the ${payment.plan_id || 'Pro'} plan. Thank you for your support!`,
+                // The tier's configured NAME, not its frozen id: nobody bought
+                // "plan_pro", they bought whatever the pricing page calls it.
+                body: `Your store is now on the ${(await getEffectivePlan(payment.plan_id))?.name || 'new'} plan. Thank you for your support!`,
                 url: '/settings/subscription'
             });
         }
@@ -400,12 +431,24 @@ export const getSubscriptionHistory = async (storeId: string) => {
         [storeId]
     );
 
+    // Names off the configured catalogue, withdrawn tiers included, so an
+    // invoice says what the shop believes it bought — a tier renamed in the
+    // console reads by its new name, and a tier a Super Admin created reads by
+    // its own name instead of being mislabelled as one of the shipped three.
+    const plans = await effectivePlans(true).catch(() => SUBSCRIPTION_PLANS as any[]);
+
     return result.rows.map(row => {
         const isAddon = Array.isArray(row.module_ids) && row.module_ids.length > 0;
-        const plan = SUBSCRIPTION_PLANS.find(p => p.id === row.plan_id) || SUBSCRIPTION_PLANS[1];
+        // An id in no catalogue and no shipped tier prints as itself. It used to
+        // print as SUBSCRIPTION_PLANS[1] — every unknown plan showed up on the
+        // shop's own invoice list as "Shop", whatever it had actually paid for.
+        const planLabel = plans.find((p: any) => p.id === row.plan_id)?.name
+            || SUBSCRIPTION_PLANS.find(p => p.id === row.plan_id)?.name
+            || row.plan_id
+            || 'Subscription';
         const planName = isAddon
             ? (row.module_ids.length > 1 ? `Add-ons (${row.module_ids.length})` : 'Add-on')
-            : `${plan.name}${row.billing_cycle === 'annual' ? ' (yearly)' : ''}`;
+            : `${planLabel}${row.billing_cycle === 'annual' ? ' (yearly)' : ''}`;
         // A payment recorded by hand carries no reference and, on older rows, no
         // created_at. Both used to reach `null.substring(...)` / an Invalid Date
         // and throw, and the throw took the WHOLE history endpoint down with a

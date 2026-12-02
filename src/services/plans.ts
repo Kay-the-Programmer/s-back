@@ -52,6 +52,29 @@ export const MODULES = {
 export type ModuleId = typeof MODULES[keyof typeof MODULES];
 
 /**
+ * Capability ids retired by the move to value tiers. Each was once sold as an
+ * a-la-carte add-on; all but `social_marketing` are now included on every tier
+ * (see CORE_MODULES below), and that one is off sale because the Marketing
+ * Suite is not in the launcher.
+ *
+ * They live here, beside the paid ids, so that the catalogue and the
+ * entitlement service can both name them without importing each other.
+ */
+export const LEGACY_MODULES = {
+    ADVANCED_REPORTS: 'advanced_reports',
+    UNLIMITED_PRODUCTS: 'unlimited_products',
+    TEAM_MEMBERS: 'team_members',
+    QUICK_IMPORT: 'quick_import',
+    WHATSAPP_MESSAGING: 'whatsapp_messaging',
+    PAYMENT_GATEWAY: 'payment_gateway',
+    HOSPITALITY: 'hospitality',
+    SOCIAL_MARKETING: 'social_marketing',
+} as const;
+
+/** Every capability id this codebase knows, paid and legacy. */
+export const ALL_KNOWN_MODULES = { ...MODULES, ...LEGACY_MODULES } as const;
+
+/**
  * Capabilities nobody can buy or lose: they are included on every tier because
  * gating them would break ringing up a sale, or knowing what the sale was
  * worth. `isModuleEnabled` short-circuits to true for these, so a stale row or
