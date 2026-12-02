@@ -46,7 +46,7 @@ const TIERS = [
     },
     {
         id: 'plan_enterprise', name: 'Branches', price: 549, seats: -1, ai: 5000,
-        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging', 'multi_shop'],
+        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging', 'multi_shop', 'lodge'],
     },
 ];
 

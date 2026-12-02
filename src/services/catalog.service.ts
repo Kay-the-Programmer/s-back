@@ -1,18 +1,22 @@
 import db from '../db_client';
-import { MODULES } from './entitlements.service';
 import { ALL_MODULES } from './plan-modules';
-import { PLANS, PlanLimits } from './plans';
+import { ALL_KNOWN_MODULES as MODULES, PLANS, PlanDef, PlanLimits } from './plans';
 
 /**
  * The catalogue the Super Admin console edits: tier prices and copy, the
  * capabilities each tier includes, the pages a capability unlocks, and each
  * tier's capacity. Persisted in `catalog_plans` / `catalog_modules`.
  *
- * It is a *tunable copy*, not the origin: the tier table in `plans.ts` is the
- * single source of truth and seeds this, so prices and packaging can be
- * retuned without a deploy but never drift away from something nobody wrote
- * down. Everything falls back to the seed if the tables are empty or
- * unavailable.
+ * **This is what the running system bills, gates and shows.** The tier table
+ * in `plans.ts` seeds it and is the fallback when these tables are empty or
+ * unreachable, so packaging can be retuned without a deploy and a database
+ * outage still lands on something somebody wrote down.
+ *
+ * Everything a Super Admin edits here reaches the rest of the system through
+ * {@link effectivePlans} — the catalogue row laid over the seed, field by
+ * field — which is what the entitlement gate, the paywall copy, the capacity
+ * ceilings, the AI allowance, the pricing API and the MRR figure all read.
+ * The clients fetch the same thing from `GET /api/subscriptions/plans`.
  */
 
 export interface CatalogModule {
@@ -346,34 +350,165 @@ const toPlan = (r: any): CatalogPlan => ({
     sortOrder: r.sort_order ?? 0,
 });
 
-// --- Tiny cache (invalidated on every write) ---------------------------------
+// --- Cache (invalidated on every write, and expired on a timer) --------------
+
+/**
+ * How long a cached catalogue read is trusted.
+ *
+ * A write through this process clears the cache outright, so the Super Admin
+ * who saved a price sees it immediately. The timer is for every OTHER reader:
+ * a second API instance, the renewal job in its own tick, a client that asked
+ * a moment later. Without it, a process that had read the catalogue once would
+ * keep billing and gating on the old packaging until it restarted — exactly
+ * the "configured it but nothing changed" failure this is meant to end.
+ *
+ * `CATALOG_CACHE_TTL_MS=0` disables caching (every read hits the database).
+ */
+const CACHE_TTL_MS = parseInt(process.env.CATALOG_CACHE_TTL_MS || '30000', 10);
 
 let moduleCache: CatalogModule[] | null = null;
 let planCache: CatalogPlan[] | null = null;
-const invalidateCache = () => { moduleCache = null; planCache = null; };
+let moduleCachedAt = 0;
+let planCachedAt = 0;
+
+const fresh = (at: number) => CACHE_TTL_MS > 0 && Date.now() - at < CACHE_TTL_MS;
+
+const invalidateCache = () => {
+    moduleCache = null;
+    planCache = null;
+    moduleCachedAt = 0;
+    planCachedAt = 0;
+};
+
+/** Drop the cached catalogue so the next read goes to the database. */
+export const refreshCatalog = (): void => invalidateCache();
 
 const loadModules = async (): Promise<CatalogModule[]> => {
-    if (moduleCache) return moduleCache;
+    if (moduleCache && fresh(moduleCachedAt)) return moduleCache;
     try {
         const res = await db.query('SELECT * FROM catalog_modules ORDER BY sort_order, name');
         moduleCache = res.rows.map(toModule);
+        moduleCachedAt = Date.now();
     } catch (e: any) {
         console.warn('[catalog] module read failed, using seed fallback:', e.message);
-        return MODULE_SEED;
+        return moduleCache || MODULE_SEED;
     }
     return moduleCache.length ? moduleCache : MODULE_SEED;
 };
 
 const loadPlans = async (): Promise<CatalogPlan[]> => {
-    if (planCache) return planCache;
+    if (planCache && fresh(planCachedAt)) return planCache;
     try {
         const res = await db.query('SELECT * FROM catalog_plans ORDER BY sort_order, price');
         planCache = res.rows.map(toPlan);
+        planCachedAt = Date.now();
     } catch (e: any) {
         console.warn('[catalog] plan read failed, using seed fallback:', e.message);
-        return PLAN_SEED;
+        return planCache || PLAN_SEED;
     }
     return planCache.length ? planCache : PLAN_SEED;
+};
+
+// --- The effective tier table ------------------------------------------------
+
+/**
+ * A tier as the running system sees it: the Super Admin's catalogue row laid
+ * over the seed from `plans.ts`, field by field.
+ *
+ * Same shape as `PlanDef`, so a call site can move from the shipped table to
+ * the configured one without changing what it reads.
+ */
+export type EffectivePlan = PlanDef & { active: boolean };
+
+const seedById = new Map(PLANS.map(p => [p.id, p]));
+
+/**
+ * One catalogue row merged onto its seed.
+ *
+ * A tier a Super Admin invented has no seed, so it stands on its own row, with
+ * the entry tier's capacity as the floor for any ceiling they left blank (that
+ * floor is applied in `toLimits`). A tier that IS in the seed keeps the seed's
+ * copy for anything the row does not carry — an empty feature list means "the
+ * shipped bullets", never "a pricing card with no bullets on it".
+ */
+const merge = (row: CatalogPlan): EffectivePlan => {
+    const seed = seedById.get(row.id);
+    return {
+        id: row.id,
+        name: row.name || seed?.name || row.id,
+        price: row.price,
+        currency: row.currency || seed?.currency || 'ZMW',
+        interval: row.interval,
+        description: row.description || seed?.description || '',
+        features: row.features.length ? [...row.features] : [...(seed?.features ?? [])],
+        limits: { ...row.limits, aiRequests: row.aiRequestsLimit },
+        modules: [...row.moduleIds] as EffectivePlan['modules'],
+        isPopular: row.isPopular,
+        sortOrder: row.sortOrder,
+        active: row.active,
+    };
+};
+
+/** The seed as an effective tier, for when the catalogue cannot be read. */
+const seedAsEffective = (p: PlanDef): EffectivePlan => ({
+    ...p,
+    features: [...p.features],
+    limits: { ...p.limits },
+    modules: [...p.modules],
+    active: true,
+});
+
+/**
+ * **The tier table the whole system runs on.** Prices, names, copy, bullets,
+ * capacity, the capabilities each tier includes — all as configured, with the
+ * shipped table underneath.
+ *
+ * Inactive tiers are left out by default: a tier a Super Admin switched off is
+ * not on sale. Pass `true` to see them too, which is what a store already
+ * sitting on a withdrawn tier needs — it must keep the capabilities it pays
+ * for until it moves.
+ */
+export const effectivePlans = async (includeInactive = false): Promise<EffectivePlan[]> => {
+    let plans: EffectivePlan[];
+    try {
+        const rows = await loadPlans();
+        plans = rows.length ? rows.map(merge) : PLANS.map(seedAsEffective);
+    } catch {
+        plans = PLANS.map(seedAsEffective);
+    }
+    const visible = includeInactive ? plans : plans.filter(p => p.active);
+    return (visible.length ? visible : PLANS.map(seedAsEffective))
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.price - b.price);
+};
+
+/**
+ * One tier as configured. Withdrawn tiers are included, because a store on one
+ * still has to be told what it is on and still has to be charged for it.
+ *
+ * An unknown or missing id resolves to the cheapest tier on sale, which is
+ * what `DEFAULT_PLAN` meant before the packaging became configurable.
+ */
+export const effectivePlan = async (planId?: string | null): Promise<EffectivePlan> => {
+    const all = await effectivePlans(true);
+    const found = planId ? all.find(p => p.id === planId) : undefined;
+    if (found) return found;
+    const onSale = all.filter(p => p.active).sort((a, b) => a.price - b.price);
+    return onSale[0] || seedAsEffective(PLANS[0]);
+};
+
+/**
+ * Whether the catalogue marks a capability as included on every tier.
+ *
+ * This is the Super Admin's "included on every tier" tick. The seed's
+ * `CORE_MODULES` is the floor and is checked separately, in
+ * `entitlements.service.isCoreModule`.
+ */
+export const isCatalogCoreModule = async (moduleId: string): Promise<boolean> => {
+    try {
+        return (await loadModules()).some(m => m.id === moduleId && m.isCore);
+    } catch {
+        return false;
+    }
 };
 
 // --- Reads -------------------------------------------------------------------
@@ -391,6 +526,11 @@ export const getPlans = async (includeInactive = false): Promise<CatalogPlan[]> 
     return includeInactive ? all : all.filter(p => p.active);
 };
 
+/**
+ * One catalogue row by id, withdrawn tiers included: a store already sitting on
+ * a tier switched off in the console still has to be charged for it and still
+ * has to keep what it pays for until somebody moves it.
+ */
 export const getPlan = async (id: string): Promise<CatalogPlan | undefined> =>
     (await loadPlans()).find(p => p.id === id);
 
@@ -398,16 +538,21 @@ export const getPlan = async (id: string): Promise<CatalogPlan | undefined> =>
  * Capabilities a tier grants, as the catalogue has it — so a Super Admin can
  * move a capability between tiers without a deploy.
  *
- * A tier whose row grants nothing gets the whole set rather than nothing:
- * paying for something must never leave a store half-working because a row is
- * empty. The entitlement check in `entitlements.service` reads the tier table
- * directly and is what actually guards a route; this is for the console and
- * for what a store is granted at checkout.
+ * This is what the entitlement gate asks, so it decides what a route answers:
+ * untick `books` on the entry tier in the console and that tier's shops get a
+ * 402 from the books routes on their next request.
+ *
+ * A tier the catalogue has never heard of — a stale `stores.subscription_plan`,
+ * a row deleted from under a paying store — gets the whole set rather than
+ * nothing, because refusing a store that has paid is the worse bug. A tier
+ * that IS in the catalogue is answered from its own row, empty included: a
+ * Super Admin who unticks everything on a tier means it, and silently handing
+ * that tier the full product would make the console a decoration.
  */
 export const modulesForPlan = async (planId?: string | null): Promise<string[]> => {
     if (!planId) return [];
     const plan = await getPlan(planId);
-    if (plan && plan.moduleIds.length > 0) return [...plan.moduleIds];
+    if (plan) return [...plan.moduleIds];
     return [...ALL_MODULES];
 };
 
@@ -499,7 +644,13 @@ export const upsertPlan = async (input: Partial<CatalogPlan> & { name: string })
         moduleIds: input.moduleIds ?? existing?.moduleIds ?? [],
         features: input.features ?? existing?.features ?? [],
         limits: { ...(existing?.limits ?? PLANS[0].limits), ...(input.limits ?? {}) },
-        aiRequestsLimit: input.aiRequestsLimit ?? existing?.aiRequestsLimit ?? 0,
+        // One number for the AI allowance. It lives in its own column (which
+        // `effectivePlans` treats as authoritative) but the console edits it
+        // alongside the other ceilings, so a capacity form that sets
+        // `limits.aiRequests` must move the column too or the two disagree.
+        aiRequestsLimit: input.aiRequestsLimit
+            ?? (Number.isFinite(Number(input.limits?.aiRequests)) ? Number(input.limits!.aiRequests) : undefined)
+            ?? existing?.aiRequestsLimit ?? 0,
         isPopular: input.isPopular ?? existing?.isPopular ?? false,
         active: input.active ?? existing?.active ?? true,
         sortOrder: input.sortOrder ?? existing?.sortOrder ?? 0,

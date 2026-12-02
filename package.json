@@ -42,7 +42,8 @@
     "test:hospitality": "node tests/hospitality.test.mjs",
     "test:lodge": "node tests/lodge.test.mjs",
     "test:seed-gate": "npm run build && node tests/seed-gate.test.mjs",
-    "test:sub-payment": "node tests/subscription-payment-plan.test.mjs"
+    "test:sub-payment": "node tests/subscription-payment-plan.test.mjs",
+    "test:plan-config": "node tests/plan-config-propagation.test.mjs"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

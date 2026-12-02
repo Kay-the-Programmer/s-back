@@ -18,6 +18,24 @@ const num = (v: any, fallback = 0) => {
 const strArr = (v: any): string[] =>
     Array.isArray(v) ? v.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()) : [];
 
+/**
+ * A tier's capacity off the request body: whole numbers, `-1` for unlimited,
+ * and nothing else written. Only the ceilings actually sent are returned, so
+ * one left out of the form keeps whatever the tier already had rather than
+ * silently dropping to zero and locking a shop out of its own staff logins.
+ */
+const capacity = (v: any): Record<string, number> | undefined => {
+    if (!v || typeof v !== 'object') return undefined;
+    const out: Record<string, number> = {};
+    for (const key of ['stores', 'seats', 'products', 'aiRequests'] as const) {
+        if (v[key] == null || v[key] === '') continue;
+        const n = Math.trunc(num(v[key], NaN));
+        if (!Number.isFinite(n)) continue;
+        out[key] = n < 0 ? -1 : n;
+    }
+    return Object.keys(out).length ? out : undefined;
+};
+
 // --- Modules -----------------------------------------------------------------
 
 export const listCatalogModules = async (_req: express.Request, res: express.Response) => {
@@ -93,6 +111,9 @@ export const saveCatalogPlan = async (req: express.Request, res: express.Respons
             interval: b.interval === 'year' ? 'year' : (b.interval === 'month' ? 'month' : undefined),
             moduleIds: b.moduleIds != null ? strArr(b.moduleIds) : undefined,
             features: b.features != null ? strArr(b.features) : undefined,
+            // Capacity per tier: the console's own fields, plus the AI allowance
+            // kept in step with them so the two can never disagree.
+            limits: capacity(b.limits) as any,
             aiRequestsLimit: b.aiRequestsLimit != null ? Math.trunc(num(b.aiRequestsLimit)) : undefined,
             isPopular: b.isPopular != null ? !!b.isPopular : undefined,
             active: b.active != null ? !!b.active : undefined,

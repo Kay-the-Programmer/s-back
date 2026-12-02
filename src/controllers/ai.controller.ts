@@ -3,7 +3,7 @@ import express from 'express';
 import axios from 'axios';
 import db from '../db_client';
 import { logAiUsage } from '../middleware/ai-limit.middleware';
-import { SUBSCRIPTION_PLANS } from '../services/subscription.service';
+import { SUBSCRIPTION_PLANS, getEffectivePlan } from '../services/subscription.service';
 import { MODULES, isModuleEnabled } from '../services/entitlements.service';
 
 
@@ -1692,7 +1692,10 @@ export const getAiUsage = async (req: express.Request, res: express.Response) =>
     try {
         const storeRes = await db.query('SELECT subscription_plan FROM stores WHERE id = $1', [storeId]);
         const planId = storeRes.rows[0]?.subscription_plan || 'plan_basic';
-        const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId) || SUBSCRIPTION_PLANS[0];
+        // The Super-Admin-configured allowance, which is also what
+        // `ai-limit.middleware` enforces. Reading the shipped constant here
+        // meant the meter promised one number while the gate used another.
+        const plan = (await getEffectivePlan(planId)) || SUBSCRIPTION_PLANS[0];
 
         const monthStart = new Date();
         monthStart.setDate(1);

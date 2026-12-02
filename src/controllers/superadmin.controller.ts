@@ -9,10 +9,23 @@ import { storageService } from '../services/storage.service';
 import { sanitizeSenderId } from '../services/sms-branding';
 import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
 
-// Monthly price per plan id (all current plans bill monthly), for MRR.
-const PLAN_MONTHLY_PRICE: Record<string, number> = Object.fromEntries(
-  SUBSCRIPTION_PLANS.map(p => [p.id, p.interval === 'year' ? p.price / 12 : p.price])
-);
+/**
+ * Monthly price per plan id, for MRR — read from the configured catalogue at
+ * request time, with the shipped table underneath.
+ *
+ * This used to be a module-level constant off `SUBSCRIPTION_PLANS`, so the
+ * revenue figure on the Super Admin dashboard was computed from the prices the
+ * code shipped with: repricing a tier in the console moved what shops were
+ * charged but not what the dashboard said they were worth.
+ */
+const planMonthlyPrices = async (): Promise<Record<string, number>> => {
+  const plans = await getPlans().catch(() => SUBSCRIPTION_PLANS);
+  const byId: Record<string, number> = Object.fromEntries(
+    SUBSCRIPTION_PLANS.map(p => [p.id, p.interval === 'year' ? p.price / 12 : p.price])
+  );
+  for (const p of plans) byId[p.id] = p.interval === 'year' ? p.price / 12 : p.price;
+  return byId;
+};
 
 /**
  * Grant or revoke premium add-on modules for a store (the controlled "unlock at
@@ -392,6 +405,7 @@ export const listRevenueSummary = async (req: express.Request, res: express.Resp
       db.query(`SELECT subscription_status, subscription_plan, COUNT(*) as count FROM stores GROUP BY subscription_status, subscription_plan`),
     ]);
 
+    const monthlyPrice = await planMonthlyPrices();
     let mrr = 0;
     let activeSubscriptions = 0;
     let activeWithoutPlan = 0;
@@ -404,7 +418,7 @@ export const listRevenueSummary = async (req: express.Request, res: express.Resp
       switch (row.subscription_status) {
         case 'active': {
           activeSubscriptions += n;
-          const price = PLAN_MONTHLY_PRICE[row.subscription_plan];
+          const price = monthlyPrice[row.subscription_plan];
           if (price) mrr += price * n; else activeWithoutPlan += n;
           break;
         }
