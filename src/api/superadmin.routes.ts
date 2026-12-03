@@ -1,5 +1,5 @@
 import express from 'express';
-import { listStores, updateStore, createNotification, listSystemNotifications, getNotificationStatus, listRevenueSummary, listSubscriptionPayments, recordSubscriptionPayment, getStoreDetails, sendStoreNotification, setStoreModules, getStoreModules, getStoreSmsSender, setStoreSmsSender, previewStoreDeletion, deleteStore, listStoreArchives, removeStoreArchive } from '../controllers/superadmin.controller';
+import { listStores, updateStore, createNotification, listSystemNotifications, getNotificationStatus, listRevenueSummary, listSubscriptionPayments, recordSubscriptionPayment, getStoreDetails, sendStoreNotification, setStoreModules, getStoreModules, updateStoreCapabilities, getStoreSmsSender, setStoreSmsSender, previewStoreDeletion, deleteStore, listStoreArchives, removeStoreArchive } from '../controllers/superadmin.controller';
 import { handleSuperAdminChat } from '../controllers/ai.controller';
 import {
     listCatalogModules, saveCatalogModule, removeCatalogModule,
@@ -54,6 +54,9 @@ router.get('/stores', protect, superAdminOnly, listStores);
  */
 router.get('/stores/:id', protect, superAdminOnly, getStoreDetails);
 router.patch('/stores/:id', protect, superAdminOnly, updateStore);
+// Which optional apps a store runs (menu till / Rooms). Separate from the
+// subscription PATCH above: this is what the shop can DO, not what it owes.
+router.patch('/stores/:id/capabilities', protect, superAdminOnly, updateStoreCapabilities);
 
 /**
  * @openapi

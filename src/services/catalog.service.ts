@@ -271,6 +271,28 @@ export const ensureCatalogSeeded = async (): Promise<void> => {
     //
     // Recorded in catalog_meta so a Super Admin who later moves it to another
     // tier, or takes it off one, does not have that undone on the next boot.
+    // --- One AI allowance per tier (one-time) -------------------------------
+    // Rows written before the pair was reconciled can hold two different
+    // numbers: a tier advertising 5,000 questions a month while the meter cuts
+    // the shop off at 50. The JSON wins (see `aiAllowanceOf`), so the column is
+    // brought to it. Recorded, so a Super Admin's later edit is not undone.
+    const AI_ALLOWANCE_KEY = 'ai_allowance_single_source_v1';
+    const aiReconciled = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [AI_ALLOWANCE_KEY]);
+    if (aiReconciled.rowCount === 0) {
+        const fixed = await db.query(
+            `UPDATE catalog_plans
+                SET ai_requests_limit = (limits->>'aiRequests')::int, updated_at = NOW()
+              WHERE limits ? 'aiRequests'
+                AND (limits->>'aiRequests') ~ '^-?[0-9]+$'
+                AND ai_requests_limit IS DISTINCT FROM (limits->>'aiRequests')::int
+              RETURNING id`,
+        );
+        if (fixed.rowCount) {
+            console.log(`[catalog] AI allowance reconciled on ${fixed.rowCount} tier(s): ${fixed.rows.map(r => r.id).join(', ')}`);
+        }
+        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [AI_ALLOWANCE_KEY]);
+    }
+
     const LODGE_MODULE_KEY = 'lodge_module_v1';
     const lodgeApplied = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [LODGE_MODULE_KEY]);
     if (lodgeApplied.rowCount === 0) {
@@ -334,21 +356,53 @@ const toLimits = (raw: any, planId?: string): PlanLimits => {
     return base;
 };
 
-const toPlan = (r: any): CatalogPlan => ({
-    id: r.id,
-    name: r.name,
-    description: r.description ?? '',
-    price: parseFloat(r.price) || 0,
-    currency: r.currency || 'ZMW',
-    interval: (r.interval === 'year' ? 'year' : 'month'),
-    moduleIds: Array.isArray(r.module_ids) ? r.module_ids : [],
-    features: Array.isArray(r.features) ? r.features : [],
-    limits: toLimits(r.limits, r.id),
-    aiRequestsLimit: typeof r.ai_requests_limit === 'number' ? r.ai_requests_limit : parseInt(r.ai_requests_limit ?? '0', 10),
-    isPopular: !!r.is_popular,
-    active: !!r.active,
-    sortOrder: r.sort_order ?? 0,
-});
+/**
+ * The tier's AI allowance, as ONE number.
+ *
+ * A tier row carries it twice — `limits.aiRequests` in the JSON and the
+ * `ai_requests_limit` column — and nothing ever forced the two to agree. They
+ * are read by different code: the pricing payload and the console's capacity
+ * form take the JSON, while the meter and the "you have reached your monthly
+ * AI request limit" refusal take the column. A row where they had drifted
+ * therefore advertised one allowance and cut the shop off at another, which is
+ * exactly the "configured it but nothing changed" failure this service exists
+ * to end.
+ *
+ * `limits.aiRequests` wins, because it is what the tier table in `plans.ts`
+ * holds and what a Super Admin edits beside the other ceilings. The column is
+ * a mirror: read only when the JSON does not carry the key at all (an older
+ * row), and written from the same number on every save, so the pair cannot
+ * drift again from here.
+ */
+const aiAllowanceOf = (r: any, planId?: string): number => {
+    const fromJson = Number(r?.limits?.aiRequests);
+    if (Number.isFinite(fromJson)) return fromJson;
+    const fromColumn = typeof r?.ai_requests_limit === 'number'
+        ? r.ai_requests_limit
+        : parseInt(r?.ai_requests_limit ?? '', 10);
+    if (Number.isFinite(fromColumn) && fromColumn !== 0) return fromColumn;
+    return (PLANS.find(p => p.id === planId)?.limits ?? PLANS[0].limits).aiRequests;
+};
+
+const toPlan = (r: any): CatalogPlan => {
+    const aiRequests = aiAllowanceOf(r, r.id);
+    return {
+        id: r.id,
+        name: r.name,
+        description: r.description ?? '',
+        price: parseFloat(r.price) || 0,
+        currency: r.currency || 'ZMW',
+        interval: (r.interval === 'year' ? 'year' : 'month'),
+        moduleIds: Array.isArray(r.module_ids) ? r.module_ids : [],
+        features: Array.isArray(r.features) ? r.features : [],
+        // Both fields carry the same number, whatever the row says.
+        limits: { ...toLimits(r.limits, r.id), aiRequests },
+        aiRequestsLimit: aiRequests,
+        isPopular: !!r.is_popular,
+        active: !!r.active,
+        sortOrder: r.sort_order ?? 0,
+    };
+};
 
 // --- Cache (invalidated on every write, and expired on a timer) --------------
 
@@ -644,17 +698,28 @@ export const upsertPlan = async (input: Partial<CatalogPlan> & { name: string })
         moduleIds: input.moduleIds ?? existing?.moduleIds ?? [],
         features: input.features ?? existing?.features ?? [],
         limits: { ...(existing?.limits ?? PLANS[0].limits), ...(input.limits ?? {}) },
-        // One number for the AI allowance. It lives in its own column (which
-        // `effectivePlans` treats as authoritative) but the console edits it
-        // alongside the other ceilings, so a capacity form that sets
-        // `limits.aiRequests` must move the column too or the two disagree.
-        aiRequestsLimit: input.aiRequestsLimit
-            ?? (Number.isFinite(Number(input.limits?.aiRequests)) ? Number(input.limits!.aiRequests) : undefined)
-            ?? existing?.aiRequestsLimit ?? 0,
+        // Placeholder: both this and `limits.aiRequests` are set to the single
+        // allowance just below, so a save can never store two of them.
+        aiRequestsLimit: 0,
         isPopular: input.isPopular ?? existing?.isPopular ?? false,
         active: input.active ?? existing?.active ?? true,
         sortOrder: input.sortOrder ?? existing?.sortOrder ?? 0,
     };
+
+    // The AI allowance, settled once and written to both places. The console
+    // sends it as `aiRequestsLimit`, as `limits.aiRequests`, or (editing a
+    // price, say) as neither; whichever arrives, the row ends up holding one
+    // number. See `aiAllowanceOf`.
+    const ai = [
+        input.aiRequestsLimit,
+        input.limits?.aiRequests,
+        existing?.limits?.aiRequests,
+        existing?.aiRequestsLimit,
+    ].map(Number).find(n => Number.isFinite(n) && n !== 0)
+        ?? (PLANS.find(p => p.id === plan.id)?.limits ?? PLANS[0].limits).aiRequests;
+    plan.limits = { ...plan.limits, aiRequests: ai };
+    plan.aiRequestsLimit = ai;
+
     await writePlan(plan);
     invalidateCache();
     return plan;

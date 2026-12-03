@@ -39,6 +39,8 @@ import feedbackRoutes from './feedback.routes';
 import releaseRoutes from './releases.routes';
 import hospitalityRoutes from './hospitality.routes';
 import lodgeRoutes from './lodge.routes';
+import qrOrderingRoutes from './qr-ordering.routes';
+import qrMenuRoutes from './qr-menu.routes';
 
 const router = express.Router();
 
@@ -80,6 +82,10 @@ router.use('/feedback', feedbackRoutes);
 router.use('/releases', releaseRoutes);
 router.use('/hospitality', hospitalityRoutes);
 router.use('/lodge', lodgeRoutes);
+router.use('/qr-ordering', qrOrderingRoutes);
+// The customer-facing menu. PUBLIC: no protect, because whoever scanned the
+// code is a customer at a table, not a user of the system.
+router.use('/order', qrMenuRoutes);
 
 
 // A simple health check endpoint

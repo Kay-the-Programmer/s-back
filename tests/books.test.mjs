@@ -47,9 +47,22 @@ const seed = async () => {
     const hash = bcrypt.hashSync(PASSWORD, 10);
     await db.query(`INSERT INTO stores (id, name, status, subscription_status) VALUES ($1, $2, 'active', 'active')`, [STORE_ID, `Books ${RUN}`]);
     await db.query(`INSERT INTO users (id, name, email, password_hash, role, current_store_id, is_verified) VALUES ($1, 'Books Owner', $2, $3, 'admin', $4, true)`, [USER_ID, EMAIL, hash, STORE_ID]);
+    // The shop is on a tier that includes what this suite exercises.
+    //
+    // Before the paid-only pivot every capability was open to a store that was
+    // simply 'active', so these fixtures named no plan. Now a shop with no plan
+    // and no grant is entitled to nothing beyond the core till, and the gated
+    // routes below answered 402 — which read as a dozen accounting failures
+    // rather than as what it was: a fixture that had never been told what the
+    // shop was paying for.
+    //
+    // Granted explicitly rather than by naming a tier, because what a tier
+    // includes is a Super Admin decision that can change in the catalogue, and
+    // a correctness suite should not start failing because somebody repriced a
+    // plan. The list states exactly which capabilities the suite depends on.
     await db.query(
         `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit, is_online_store_enabled, enabled_modules)
-         VALUES ($1, 'Books', 16, '{"symbol":"K","code":"ZMW","position":"before"}', 5, true, false, '{}')`, [STORE_ID]);
+         VALUES ($1, 'Books', 16, '{"symbol":"K","code":"ZMW","position":"before"}', 5, true, false, ARRAY['books'])`, [STORE_ID]);
     await db.query(`INSERT INTO suppliers (id, name, store_id) VALUES ($1, 'Ndola Distributors', $2)`, [SUPPLIER_ID, STORE_ID]);
 };
 

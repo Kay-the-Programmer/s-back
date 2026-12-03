@@ -1,6 +1,7 @@
 import db from './db_client';
 import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
+import initializeQrOrderingSchema from './init_qr_ordering';
 
 import { isDemoSeedEnabled } from './utils/seed-gate';
 
@@ -2528,6 +2529,26 @@ async function initializeDatabase() {
         await client.query(`CREATE INDEX IF NOT EXISTS idx_open_tab_items_store ON open_tab_items(store_id);`);
         console.log('✅ Hospitality (menu / open bills) tables verified/created');
 
+        // 5. Which optional apps this shop has switched ON.
+        //
+        //    The business type picked at registration is a one-off answer to a
+        //    question the owner had no way of revisiting: there is no screen
+        //    that takes them back to it, so a shop that opened a kitchen or let
+        //    out a room was stuck with the apps it was given on day one. These
+        //    are the switches that unstick it — editable by the owner in
+        //    Settings and by a Super Admin per store.
+        //
+        //    `business_mode` above is the hospitality switch (menu till, open
+        //    bills, the Menu app). This is its counterpart for Rooms, which is
+        //    a capability rather than a shape (see the lodge block below), so
+        //    it needs a flag of its own rather than a second mode value.
+        //
+        //    Default FALSE: a hardware shop is not shown a Rooms tile. Lodges
+        //    that said so at registration are switched on just below, so
+        //    nothing a store already uses disappears when this ships.
+        await client.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS lodge_enabled BOOLEAN NOT NULL DEFAULT FALSE;`);
+        // The backfill waits until the lodge tables exist — see below.
+
         // --- Lodge: rooms, bookings and room revenue -------------------------
         //
         // A lodge sells NIGHTS. That is a different unit from a bottle of beer
@@ -2547,6 +2568,31 @@ async function initializeDatabase() {
         // part of the same single boot-time pass and follows the same rules
         // (idempotent, additive, every constraint guarded).
         await initializeLodgeSchema(client);
+
+        // Switch Rooms ON for the shops that are already using it, so shipping
+        // the opt-in takes nothing away: a store that said "lodge" at
+        // registration, and any store that has actually entered a room.
+        await client.query(`
+            UPDATE store_settings ss
+               SET lodge_enabled = TRUE
+              FROM stores st
+             WHERE st.id = ss.store_id
+               AND ss.lodge_enabled = FALSE
+               AND 'lodge' = ANY(COALESCE(st.business_types, '{}'));
+        `);
+        await client.query(`
+            UPDATE store_settings ss
+               SET lodge_enabled = TRUE
+             WHERE ss.lodge_enabled = FALSE
+               AND EXISTS (SELECT 1 FROM rooms r WHERE r.store_id = ss.store_id);
+        `);
+
+        // --- QR ordering: table codes, members, their orders -----------------
+        //
+        // Runs after the lodge block because it adds columns to `customers` and
+        // `open_tabs`, both of which must already exist. Same rules as every
+        // other block here: additive, idempotent, every constraint guarded.
+        await initializeQrOrderingSchema(client);
 
         // Replay anything that ran before its table existed (see deferredMigrations).
         // Every CREATE TABLE has now run, so these must succeed; if one still

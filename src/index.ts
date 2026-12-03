@@ -91,7 +91,10 @@ const corsOptions: cors.CorsOptions = {
   // offline-queue replays) so the server can dedupe retried writes. It MUST be
   // allowed here or the CORS preflight fails and every cross-origin mutation
   // (including POST /auth/google sign-in) is blocked by the browser.
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', CSRF_HEADER],
+  // 'x-member-token' is how a customer's phone identifies itself on the public
+  // QR-ordering routes. It MUST be allowed here or the CORS preflight fails and
+  // every member request from the web menu is blocked by the browser.
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', CSRF_HEADER],
   credentials: true,
 };
 app.use(cors(corsOptions));

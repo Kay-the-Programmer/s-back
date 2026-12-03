@@ -74,6 +74,24 @@ const nightsBetween = (checkIn: string, checkOut: string): number => {
 
 const todayISO = (): string => new Date().toISOString().slice(0, 10);
 
+/**
+ * The photographs of a room, as the client sends them back.
+ *
+ * URLs only, and only ones this system produced: the upload endpoint returns a
+ * path under /uploads or a Cloudinary https URL, and anything else — a
+ * `javascript:` URI, a tracker on someone else's domain — has no business
+ * being rendered to a guest's phone from our page. Capped at six, because a
+ * booking page that takes a minute to load loses the booking.
+ */
+const imageUrls = (raw: unknown): string[] | null => {
+    if (!Array.isArray(raw)) return null;
+    return raw
+        .filter((u): u is string => typeof u === 'string')
+        .map(u => u.trim())
+        .filter(u => u && (u.startsWith('/uploads/') || /^https:\/\//i.test(u)))
+        .slice(0, 6);
+};
+
 const ROOM_STATUSES = ['active', 'out_of_service', 'archived'] as const;
 const BOOKING_STATUSES = ['reserved', 'checked_in', 'checked_out', 'cancelled', 'no_show'] as const;
 /** The statuses that hold a room: these are what an overlap check looks at. */
@@ -283,6 +301,9 @@ export const createRoom = async (req: express.Request, res: express.Response) =>
     const capacityRaw = Number(req.body?.capacity);
     const capacity = Number.isInteger(capacityRaw) && capacityRaw > 0 && capacityRaw <= 99 ? capacityRaw : null;
     const note = clean(req.body?.note, 280) || null;
+    // What a guest reads about the room on their phone, as opposed to `note`,
+    // which is the desk's own reminder and is never shown to anybody outside.
+    const description = clean(req.body?.description, 400) || null;
 
     if (!name) return res.status(400).json({ message: 'Give the room a name or number.' });
     if (rate === null || rate <= 0) return res.status(400).json({ message: 'Set a nightly rate for the room.' });
@@ -293,9 +314,9 @@ export const createRoom = async (req: express.Request, res: express.Response) =>
         const productId = await ensureRoomTypeProduct(storeId, roomType, rate, costPrice, client);
         const id = generateId('room');
         const result = await client.query(
-            `INSERT INTO rooms (id, store_id, name, room_type, product_id, rate, capacity, note)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-            [id, storeId, name, roomType, productId, rate, capacity, note],
+            `INSERT INTO rooms (id, store_id, name, room_type, product_id, rate, capacity, note, description, image_urls)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+            [id, storeId, name, roomType, productId, rate, capacity, note, description, imageUrls(req.body?.imageUrls) ?? []],
         );
         await client.query('COMMIT');
         auditService.log(req.user!, 'Room Added', `Room "${name}" (${roomType}) at ${rate} a night.`);
@@ -334,6 +355,14 @@ export const updateRoom = async (req: express.Request, res: express.Response) =>
         const rateIn = req.body?.rate === undefined ? Number(room.rate) : parseAmount(req.body.rate);
         const costPrice = parseAmount(req.body?.costPrice);
         const note = req.body?.note === undefined ? room.note : (clean(req.body.note, 280) || null);
+        const description = req.body?.description === undefined
+            ? room.description
+            : (clean(req.body.description, 400) || null);
+        // Undefined leaves the photographs alone: a screen that saves a rate
+        // must not wipe the pictures it never showed.
+        const images = req.body?.imageUrls === undefined
+            ? (Array.isArray(room.image_urls) ? room.image_urls : [])
+            : (imageUrls(req.body.imageUrls) ?? []);
         const status = ROOM_STATUSES.includes(req.body?.status) ? req.body.status : room.status;
         const capacityRaw = Number(req.body?.capacity);
         const capacity = req.body?.capacity === undefined
@@ -384,9 +413,9 @@ export const updateRoom = async (req: express.Request, res: express.Response) =>
         const result = await client.query(
             `UPDATE rooms
                 SET name = $1, room_type = $2, product_id = $3, rate = $4, capacity = $5,
-                    note = $6, status = $7, updated_at = NOW()
-              WHERE id = $8 AND store_id = $9 RETURNING *`,
-            [name, roomType, productId, rateIn, capacity, note, status, id, storeId],
+                    note = $6, status = $7, description = $8, image_urls = $9, updated_at = NOW()
+              WHERE id = $10 AND store_id = $11 RETURNING *`,
+            [name, roomType, productId, rateIn, capacity, note, status, description, images, id, storeId],
         );
         await client.query('COMMIT');
         auditService.log(req.user!, 'Room Updated', `Room "${name}" (${status}).`);
@@ -951,5 +980,129 @@ export const getRoomRevenue = async (req: express.Request, res: express.Response
     } catch (e: any) {
         console.error('[lodge] getRoomRevenue failed:', e.message);
         res.status(500).json({ message: 'Could not work out what the rooms earned.' });
+    }
+};
+
+/* ------------------------------ room photographs --------------------------- */
+
+/**
+ * POST /lodge/rooms/:id/photos — add pictures to a room.
+ *
+ * Multipart, field `photos`, up to four at a time, appended to whatever the
+ * room already has up to a ceiling of six. The same storage service products
+ * use, so a lodge on Cloudinary and one on a local volume both work with
+ * nothing to configure here.
+ *
+ * Appended rather than replaced: a lodge photographing a room over two
+ * sessions should not lose the first set by uploading the second.
+ */
+export const addRoomPhotos = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+
+    const files = (req as any).files as Express.Multer.File[] | undefined;
+    if (!files || files.length === 0) {
+        return res.status(400).json({ message: 'Choose a picture to add.' });
+    }
+    for (const f of files) {
+        if (!String(f.mimetype || '').startsWith('image/')) {
+            return res.status(400).json({ message: 'Only pictures can be added to a room.' });
+        }
+    }
+
+    try {
+        const room = await db.query('SELECT image_urls FROM rooms WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
+        if (room.rowCount === 0) return res.status(404).json({ message: 'That room no longer exists.' });
+
+        const existing: string[] = Array.isArray(room.rows[0].image_urls) ? room.rows[0].image_urls : [];
+        const room_for = 6 - existing.length;
+        if (room_for <= 0) {
+            return res.status(409).json({ message: 'This room already has six pictures. Remove one first.', code: 'ROOM_PHOTO_LIMIT' });
+        }
+
+        const { storageService } = await import('../services/storage.service');
+        const added: string[] = [];
+        for (const file of files.slice(0, room_for)) {
+            added.push(await storageService.uploadFile(file, 'rooms'));
+        }
+
+        const saved = await db.query(
+            'UPDATE rooms SET image_urls = $1, updated_at = NOW() WHERE id = $2 AND store_id = $3 RETURNING *',
+            [[...existing, ...added], req.params.id, storeId],
+        );
+        return res.status(200).json(presentRoom(saved.rows[0]));
+    } catch (e: any) {
+        console.error('[lodge] addRoomPhotos failed:', e?.message);
+        return res.status(500).json({ message: 'Could not add those pictures.' });
+    }
+};
+
+/**
+ * DELETE /lodge/rooms/:id/photos — drop one picture, named by its url.
+ *
+ * The file itself is left where it is. Deleting it would break any booking
+ * confirmation already sent that embeds it, and storage is cheap next to a
+ * guest opening a confirmation full of broken images.
+ */
+export const removeRoomPhoto = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+
+    const url = clean(req.query.url ?? req.body?.url, 500);
+    if (!url) return res.status(400).json({ message: 'Say which picture to remove.' });
+
+    try {
+        const room = await db.query('SELECT image_urls FROM rooms WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
+        if (room.rowCount === 0) return res.status(404).json({ message: 'That room no longer exists.' });
+        const existing: string[] = Array.isArray(room.rows[0].image_urls) ? room.rows[0].image_urls : [];
+
+        const saved = await db.query(
+            'UPDATE rooms SET image_urls = $1, updated_at = NOW() WHERE id = $2 AND store_id = $3 RETURNING *',
+            [existing.filter(u => u !== url), req.params.id, storeId],
+        );
+        return res.status(200).json(presentRoom(saved.rows[0]));
+    } catch (e: any) {
+        console.error('[lodge] removeRoomPhoto failed:', e?.message);
+        return res.status(500).json({ message: 'Could not remove that picture.' });
+    }
+};
+
+/* --------------------------- bookings sent from a phone -------------------- */
+
+/**
+ * POST /lodge/bookings/:id/confirm — the desk says yes to a QR booking.
+ *
+ * The room is already held (the booking went in as `reserved`, see
+ * `qr-menu.controller.bookRoomFromCode`), so this is not what makes it real —
+ * it is what takes it off the "new, nobody has looked at this" list and lets
+ * the desk tell the guest. Declining is `cancel`, which already exists and
+ * frees the room.
+ *
+ * Idempotent: confirming twice is the same as confirming once, because two
+ * people at one desk will both press it.
+ */
+export const confirmBooking = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+
+    try {
+        const result = await db.query(
+            `UPDATE room_bookings
+                SET confirmed_at = COALESCE(confirmed_at, NOW()),
+                    confirmed_by = COALESCE(confirmed_by, $3),
+                    updated_at = NOW()
+              WHERE id = $1 AND store_id = $2
+                AND status IN ('reserved','checked_in')
+              RETURNING *`,
+            [req.params.id, storeId, req.user?.id ?? null],
+        );
+        if (result.rowCount === 0) {
+            return res.status(404).json({ message: 'That booking is not open for confirming.' });
+        }
+        auditService.log(req.user!, 'Booking Confirmed', `${result.rows[0].guest_name} in ${result.rows[0].room_name}.`);
+        return res.json(presentBooking(result.rows[0]));
+    } catch (e: any) {
+        console.error('[lodge] confirmBooking failed:', e?.message);
+        return res.status(500).json({ message: 'Could not confirm that booking.' });
     }
 };

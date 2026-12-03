@@ -62,9 +62,22 @@ const seed = async () => {
         [USER_ID, EMAIL, hash, STORE_ID],
     );
     // 16% standard rate, prices quoted excluding tax — the default a store has.
+    // The shop is on a tier that includes what this suite exercises.
+    //
+    // Before the paid-only pivot every capability was open to a store that was
+    // simply 'active', so these fixtures named no plan. Now a shop with no plan
+    // and no grant is entitled to nothing beyond the core till, and the gated
+    // routes below answered 402 — which read as a dozen accounting failures
+    // rather than as what it was: a fixture that had never been told what the
+    // shop was paying for.
+    //
+    // Granted explicitly rather than by naming a tier, because what a tier
+    // includes is a Super Admin decision that can change in the catalogue, and
+    // a correctness suite should not start failing because somebody repriced a
+    // plan. The list states exactly which capabilities the suite depends on.
     await db.query(
-        `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit, is_online_store_enabled)
-         VALUES ($1, 'Till Test Store', 16, '{"symbol":"K","code":"ZMW","position":"before"}', 5, true, true)`,
+        `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit, is_online_store_enabled, enabled_modules)
+         VALUES ($1, 'Till Test Store', 16, '{"symbol":"K","code":"ZMW","position":"before"}', 5, true, true, ARRAY['receivables'])`,
         [STORE_ID],
     );
     await db.query(

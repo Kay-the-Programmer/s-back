@@ -3,6 +3,7 @@ import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { getEnabledModules, setEnabledModules } from '../services/entitlements.service';
+import { MODULES } from '../services/plans';
 import { SUBSCRIPTION_PLANS, getPlans } from '../services/subscription.service';
 import { planStoreDeletion, executeStoreDeletion, listArchives, deleteArchive, archiveRetentionDays } from '../services/store-deletion.service';
 import { storageService } from '../services/storage.service';
@@ -666,12 +667,124 @@ export const getStoreDetails = async (req: express.Request, res: express.Respons
       paymentsCount: Number(revenue.payments_count || 0),
       subscriptionStartedAt: revenue.first_paid_at || null,
       lastPaymentAt: revenue.last_paid_at || null,
+      // Which optional apps this shop runs, so the console can show the two
+      // switches rather than the operator guessing from the business type.
+      businessMode: settings.business_mode || 'retail',
+      lodgeEnabled: settings.lodge_enabled === true,
+      grantedModules: Array.isArray(settings.enabled_modules) ? settings.enabled_modules : [],
     };
 
     return res.status(200).json(toCamelCase({ store: detailedStore, payments: paymentsRes.rows }));
   } catch (e) {
     console.error('Error fetching store details', e);
     return res.status(500).json({ message: 'Error fetching store details' });
+  }
+};
+
+/**
+ * Which optional apps a store runs — set by the platform operator.
+ *
+ * The business type is picked once at registration and there is no screen that
+ * takes an owner back to it, so a shop that opened a kitchen or started letting
+ * a room had no way to get the app for it. The owner can now switch these on
+ * themselves in Settings; this is the same two switches for support, for the
+ * shop that phones in rather than finding the screen.
+ *
+ * Two different kinds of switch, deliberately kept apart:
+ *   - `businessMode`  what shape the till takes (menu + open bills, or a
+ *                     product grid). Free: it is a choice, not a purchase.
+ *   - `lodgeEnabled`  whether the Rooms app is on. Rooms is also a PAID
+ *                     capability, so switching it on here grants `lodge` to
+ *                     this store as well — that is what makes it an upgrade
+ *                     rather than a tile that 402s the moment it is opened.
+ *                     Switching it off withdraws the grant with it.
+ */
+export const updateStoreCapabilities = async (req: express.Request, res: express.Response) => {
+  try {
+    const { id } = req.params;
+    const { businessMode, lodgeEnabled } = req.body || {};
+    if (!id) return res.status(400).json({ message: 'Store id required' });
+
+    if (businessMode !== undefined && businessMode !== 'retail' && businessMode !== 'hospitality') {
+      return res.status(400).json({ message: "businessMode must be 'retail' or 'hospitality'" });
+    }
+    if (lodgeEnabled !== undefined && typeof lodgeEnabled !== 'boolean') {
+      return res.status(400).json({ message: 'lodgeEnabled must be a boolean' });
+    }
+    if (businessMode === undefined && lodgeEnabled === undefined) {
+      return res.status(400).json({ message: 'Nothing to change' });
+    }
+
+    const storeRes = await db.query('SELECT id, name FROM stores WHERE id = $1', [id]);
+    if (storeRes.rowCount === 0) return res.status(404).json({ message: 'Store not found' });
+    const storeName = storeRes.rows[0].name;
+
+    // A store that has never opened Settings has no settings row yet, and a
+    // capability granted into nothing would silently do nothing.
+    // The same minimum the settings screen itself creates on first open: the
+    // columns with no database default. Everything else takes its own.
+    await db.query(
+      `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit)
+       VALUES ($1, $2, 0, $3, 5, FALSE)
+       ON CONFLICT (store_id) DO NOTHING`,
+      [id, storeName || 'My Store', JSON.stringify({ symbol: 'K', code: 'ZMW', position: 'before' })],
+    );
+    const updated = await db.query(
+      `UPDATE store_settings
+          SET business_mode = COALESCE($2, business_mode),
+              lodge_enabled = COALESCE($3, lodge_enabled)
+        WHERE store_id = $1
+        RETURNING business_mode, lodge_enabled, enabled_modules`,
+      [id, businessMode ?? null, lodgeEnabled ?? null],
+    );
+
+    // The paid half of the Rooms switch. `enabled_modules` is checked before
+    // the tier (see entitlements.service), so this opens Rooms for a shop whose
+    // plan does not include it without moving the shop onto another plan.
+    if (lodgeEnabled !== undefined) {
+      const current = await getEnabledModules(id);
+      const next = lodgeEnabled
+        ? Array.from(new Set([...current, MODULES.LODGE]))
+        : current.filter(m => m !== MODULES.LODGE);
+      await setEnabledModules(id, next);
+    }
+
+    const row = updated.rows[0] || {};
+    const changes = [
+      businessMode !== undefined ? `till = ${businessMode}` : null,
+      lodgeEnabled !== undefined ? `rooms = ${lodgeEnabled ? 'on' : 'off'}` : null,
+    ].filter(Boolean).join(', ');
+    await auditService.log(req.user!, 'Store Capabilities Updated', `Store: ${id} (${changes})`);
+
+    // Tell the shop, so the new app is not a tile that appeared overnight with
+    // no explanation. Settings is where both switches live.
+    try {
+      const { pushService } = await import('../services/push.service');
+      const bits = [
+        businessMode === 'hospitality' ? 'the Menu app and table service' : null,
+        businessMode === 'retail' ? 'the shop till' : null,
+        lodgeEnabled === true ? 'Rooms and bookings' : null,
+      ].filter(Boolean);
+      if (bits.length) {
+        await pushService.sendToStore(id, {
+          title: 'New app switched on',
+          body: `${bits.join(' and ')} is now available for "${storeName}". Find it in your app list.`,
+          url: '/settings',
+        });
+      }
+    } catch (pushErr) {
+      console.error('Push failed for capability change:', pushErr);
+    }
+
+    return res.status(200).json(toCamelCase({
+      storeId: id,
+      businessMode: row.business_mode ?? 'retail',
+      lodgeEnabled: row.lodge_enabled === true,
+      grantedModules: await getEnabledModules(id),
+    }));
+  } catch (e) {
+    console.error('Error updating store capabilities', e);
+    return res.status(500).json({ message: 'Error updating store capabilities' });
   }
 };
 

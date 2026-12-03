@@ -17,9 +17,21 @@ export const getSettings = async (req: express.Request, res: express.Response) =
         // beside the settings: it is what decides whether a venue's bills are
         // called tabs, tables or orders, and the settings object is the one
         // store-shaped thing every screen already has.
+        // The tier comes with it, read-only, for a reason: the client's
+        // entitlement check (utils/entitlements.hasModule) has to resolve what
+        // the store's TIER includes, and the settings object is the only
+        // store-shaped thing every screen already holds. Without it a shop on a
+        // tier that includes Rooms was told Rooms needed a higher plan, because
+        // enabled_modules is only written at checkout and is empty for a shop
+        // whose plan was set by hand or that is still in its trial.
         const result = await db.query(
-            `SELECT s.*, (SELECT st.business_types FROM stores st WHERE st.id = s.store_id) AS business_types
-               FROM store_settings s WHERE s.store_id = $1`,
+            `SELECT s.*,
+                    st.business_types,
+                    st.subscription_plan,
+                    st.subscription_status
+               FROM store_settings s
+               LEFT JOIN stores st ON st.id = s.store_id
+              WHERE s.store_id = $1`,
             [storeId],
         );
         if (result.rowCount === 0) {
@@ -79,7 +91,19 @@ export const getSettings = async (req: express.Request, res: express.Response) =
                     registeredStoreName.trim().slice(0, 20) || 'Store'
                 ]
             );
-            return res.status(200).json(toCamelCase(insert.rows[0]));
+            // The tier comes along on the first read too, for the same reason
+            // as on the read below: without it the client locks every paid
+            // capability on a shop that has just opened Settings.
+            const firstStore = await db.query(
+                'SELECT business_types, subscription_plan, subscription_status FROM stores WHERE id = $1',
+                [storeId],
+            );
+            return res.status(200).json(toCamelCase({
+                ...insert.rows[0],
+                business_types: firstStore.rows[0]?.business_types ?? [],
+                subscription_plan: firstStore.rows[0]?.subscription_plan ?? null,
+                subscription_status: firstStore.rows[0]?.subscription_status ?? null,
+            }));
         }
 
         res.status(200).json(toCamelCase(result.rows[0]));
@@ -235,8 +259,8 @@ export const updateSettings = async (req: express.Request, res: express.Response
         }
 
         const query = `
-            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'))
+            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode, lodge_enabled)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'), COALESCE($28, FALSE))
             ON CONFLICT (store_id) DO UPDATE SET
                                            name = EXCLUDED.name,
                                            address = EXCLUDED.address,
@@ -266,6 +290,10 @@ export const updateSettings = async (req: express.Request, res: express.Response
                                            -- alone: a settings screen that predates the field must
                                            -- not knock a restaurant back to a retail till.
                                            business_mode = COALESCE($27, store_settings.business_mode),
+                                           -- Whether this shop runs the Rooms app. Undefined leaves
+                                           -- it alone, so an older settings screen cannot switch a
+                                           -- lodge's rooms off by saving its tax rate.
+                                           lodge_enabled = COALESCE($28, store_settings.lodge_enabled),
                                            -- When a manager must be asked. Undefined leaves the
                                            -- stored limits alone; a settings screen that does not
                                            -- know the field must not quietly switch the control off.
@@ -314,16 +342,29 @@ export const updateSettings = async (req: express.Request, res: express.Response
             ((newSettings as any).businessMode === 'retail' || (newSettings as any).businessMode === 'hospitality')
                 ? (newSettings as any).businessMode
                 : null,
+            // Whether the Rooms app is switched on for this shop. A boolean or
+            // nothing: anything else is "not sent", which leaves it as it is.
+            typeof (newSettings as any).lodgeEnabled === 'boolean'
+                ? (newSettings as any).lodgeEnabled
+                : null,
         ];
 
         const result = await db.query(query, values);
         // Carried back with the saved settings, as on the read: the client uses
         // it for the venue's own wording and would otherwise lose it on a save.
-        const types = await db.query('SELECT business_types FROM stores WHERE id = $1', [storeId]);
+        const store = await db.query(
+            'SELECT business_types, subscription_plan, subscription_status FROM stores WHERE id = $1',
+            [storeId],
+        );
         auditService.log(req.user!, 'Settings Updated', 'Store settings were updated.');
         res.status(200).json(toCamelCase({
             ...result.rows[0],
-            business_types: types.rows[0]?.business_types ?? [],
+            business_types: store.rows[0]?.business_types ?? [],
+            // Read-only, as on the read above: the client prices capabilities
+            // off the tier, and a save must not hand it back a settings object
+            // that has forgotten which tier the shop is on.
+            subscription_plan: store.rows[0]?.subscription_plan ?? null,
+            subscription_status: store.rows[0]?.subscription_status ?? null,
         }));
     } catch (error) {
         console.error("Error updating settings:", error);

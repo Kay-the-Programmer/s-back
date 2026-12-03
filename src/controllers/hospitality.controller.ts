@@ -29,6 +29,7 @@ import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
+import { markOrdersCancelledForTab, markOrdersFulfilledForTab } from '../services/qr-ordering.service';
 
 const storeOf = (req: express.Request): string | undefined =>
     (req as any).tenant?.storeId || req.user?.currentStoreId;
@@ -446,13 +447,31 @@ export const closeTab = async (req: express.Request, res: express.Response) => {
             return res.status(400).json({ message: 'That sale does not exist in this shop.', code: 'SALE_NOT_FOUND' });
         }
 
-        const r = await db.query(
-            `UPDATE open_tabs
-                SET status = 'closed', sale_id = $3, closed_at = NOW(), closed_by = $4, updated_at = NOW()
-              WHERE id = $1 AND store_id = $2 AND status = ANY($5::text[])
-              RETURNING *`,
-            [req.params.id, storeId, saleId, req.user?.id || null, LIVE],
-        );
+        // The bill is put away and every table order that fed it is marked
+        // sold in ONE transaction. Two statements would let a crash between
+        // them leave a paid bill whose customer is still being told on their
+        // phone that the kitchen has their order.
+        const client = await (db as any)._pool.connect();
+        let r: any;
+        try {
+            await client.query('BEGIN');
+            r = await client.query(
+                `UPDATE open_tabs
+                    SET status = 'closed', sale_id = $3, closed_at = NOW(), closed_by = $4, updated_at = NOW()
+                  WHERE id = $1 AND store_id = $2 AND status = ANY($5::text[])
+                  RETURNING *`,
+                [req.params.id, storeId, saleId, req.user?.id || null, LIVE],
+            );
+            if ((r.rowCount ?? 0) > 0) {
+                await markOrdersFulfilledForTab(client, storeId, req.params.id, saleId);
+            }
+            await client.query('COMMIT');
+        } catch (error) {
+            await client.query('ROLLBACK').catch(() => { });
+            throw error;
+        } finally {
+            client.release();
+        }
         if ((r.rowCount ?? 0) === 0) {
             const cur = await db.query('SELECT status, sale_id FROM open_tabs WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
             if (cur.rowCount === 0) return res.status(404).json({ message: 'That bill no longer exists.' });
@@ -460,6 +479,9 @@ export const closeTab = async (req: express.Request, res: express.Response) => {
             // call that actually succeeded, so treat it as done rather than
             // alarming the cashier mid-service.
             if (cur.rows[0].status === 'closed' && cur.rows[0].sale_id === saleId) {
+                // Guarded on the statuses it expects, so this cannot re-stamp
+                // an order against a second sale.
+                await markOrdersFulfilledForTab(db, storeId, req.params.id, saleId).catch(() => { });
                 const tab = await loadTab(db, storeId, req.params.id);
                 return res.status(200).json(presentTab(tab));
             }
@@ -505,6 +527,9 @@ export const voidTab = async (req: express.Request, res: express.Response) => {
         if ((r.rowCount ?? 0) === 0) {
             return res.status(409).json({ message: 'That bill is not open.', code: 'TAB_NOT_OPEN' });
         }
+        // Nobody was served and nobody paid, so any table order that fed this
+        // bill is cancelled with it — the customer's phone should say so.
+        await markOrdersCancelledForTab(db, storeId, req.params.id, `Bill written off: ${reason}`).catch(() => { });
         const tab = await loadTab(db, storeId, req.params.id);
         auditService.log(
             req.user!,

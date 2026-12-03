@@ -660,6 +660,16 @@ export const googleLogin = async (req: express.Request, res: express.Response) =
             token: token,
             is_verified: user.is_verified,
             store_status: user.store_status,
+            // The shop's billing state, exactly as the password login returns
+            // it. Omitting it here was not cosmetic: the web client persists
+            // this object as the session and the billing screen reads the plan,
+            // the amount and the expiry straight off it — so everyone who
+            // signed in with Google saw "No active plan" and a blank amount on
+            // a shop that was paid up. A brand-new Google account has no shop
+            // yet, so all three are null and the screen says so honestly.
+            subscription_status: user.subscription_status ?? null,
+            subscription_ends_at: user.subscription_ends_at ?? null,
+            subscription_plan: user.subscription_plan ?? null,
         });
         return res.json(userResponse);
 

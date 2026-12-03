@@ -24,7 +24,11 @@ import {
     checkOut,
     cancelBooking,
     getRoomRevenue,
+    addRoomPhotos,
+    removeRoomPhoto,
+    confirmBooking,
 } from '../controllers/lodge.controller';
+import upload from '../middleware/upload.middleware';
 import { protect } from '../middleware/auth.middleware';
 import { requirePermission } from '../auth/rbac';
 import { requireModule } from '../middleware/entitlements.middleware';
@@ -97,6 +101,13 @@ router.route('/rooms')
  *       409: { description: The room still has a live booking on it }
  */
 router.patch('/rooms/:id', requirePermission('rooms:manage'), updateRoom);
+
+/**
+ * Photographs of a room — what a guest is choosing between on their phone.
+ * Multipart, field `photos`, up to four per call and six per room.
+ */
+router.post('/rooms/:id/photos', requirePermission('rooms:manage'), upload.array('photos', 4), addRoomPhotos);
+router.delete('/rooms/:id/photos', requirePermission('rooms:manage'), removeRoomPhoto);
 
 /**
  * @openapi
@@ -222,6 +233,9 @@ router.route('/bookings/:id')
  *       200: { description: The booking, now checked in }
  *       409: { description: Not waiting to be checked in }
  */
+// A booking sent from a phone is already holding the room; this is the desk
+// saying it has seen it. Declining is `cancel`, below, which frees the room.
+router.post('/bookings/:id/confirm', requirePermission('bookings:operate'), confirmBooking);
 router.post('/bookings/:id/check-in', requirePermission('bookings:operate'), checkIn);
 
 /**

@@ -13,11 +13,11 @@
  * of service.
  *
  * Usage:
- *   API_URL=http://localhost:5001/api  *   DATABASE_URL=postgresql://postgres:password@localhost:5432/salepilot  *   node tests/sms-sender-approval.test.mjs
+ *   API_URL=http://localhost:5000/api \n *   DATABASE_URL=postgresql://postgres:password@localhost:5432/salepilot \n *   node tests/sms-sender-approval.test.mjs
  */
 import bcrypt from 'bcryptjs';
 import pg from 'pg';
-const API=(process.env.API_URL||'http://localhost:5001/api').replace(/\/+$/,'');
+const API=(process.env.API_URL||'http://localhost:5000/api').replace(/\/+$/,'');
 const DB=process.env.DATABASE_URL||'postgresql://postgres:password@localhost:5432/salepilot';
 const RUN=`smsv-${Date.now()}`;
 const STORE_NAME=`Kay Hardware Supplies ${Date.now()}`;

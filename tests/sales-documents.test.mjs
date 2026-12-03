@@ -55,9 +55,15 @@ const seed = async () => {
     const hash = bcrypt.hashSync(PASSWORD, 10);
     for (const [id, name] of [[STORE_ID, `Docs Store ${RUN}`], [OTHER_STORE_ID, `Other Docs Store ${RUN}`]]) {
         await db.query(`INSERT INTO stores (id, name, status, subscription_status) VALUES ($1,$2,'active','active')`, [id, name]);
+        // Quotes & Invoices is a paid capability, so the shop is granted it.
+        // Before the paid-only pivot a store that was simply 'active' could use
+        // everything and this fixture named no plan; afterwards every request
+        // in this suite came back 402 and the whole thing read as a sales-
+        // document regression. Granted by capability id rather than by naming a
+        // tier, so repricing a plan in the catalogue cannot break the suite.
         await db.query(
-            `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit)
-             VALUES ($1,$2,16,'{"symbol":"K","code":"ZMW","position":"before"}'::jsonb,5,true)`,
+            `INSERT INTO store_settings (store_id, name, tax_rate, currency, low_stock_threshold, enable_store_credit, enabled_modules)
+             VALUES ($1,$2,16,'{"symbol":"K","code":"ZMW","position":"before"}'::jsonb,5,true,ARRAY['receivables'])`,
             [id, name],
         );
     }
