@@ -537,11 +537,28 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
         for (const item of saleData.cart) {
             const product = productMap.get(item.productId);
-            const currentCostPrice = parseFloat(product?.cost_price || 0);
-            // Made-to-order items (a restaurant's food) hold no stock. The sale
-            // is still recorded line by line with its cost, so revenue, COGS
-            // and the journals are unchanged — only the counter is left alone.
             const tracksStock = product?.track_stock !== false;
+
+            /**
+             * A line that holds no stock carries NO cost of sale.
+             *
+             * Made-to-order food and a room night are sold without any stock
+             * moving, so there is no inventory to relieve: crediting the
+             * Inventory account for them drained the balance sheet by the cost
+             * of every plate served while the stock records stayed where they
+             * were, and the Accounting health check went — correctly — red.
+             *
+             * Their cost reaches the books where it is really incurred: the
+             * ingredients, the laundry and the power are bought as purchases
+             * and expenses. Charging it a second time per plate would
+             * double-count it.
+             *
+             * Zero HERE rather than only in the journal, because
+             * `cost_at_sale` is what every report, the P&L and the return
+             * reversal read. One number, so the ledger and the reports cannot
+             * disagree about what a dish cost.
+             */
+            const currentCostPrice = tracksStock ? parseFloat(product?.cost_price || 0) : 0;
 
             await client.query(
                 'INSERT INTO sale_items(sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class) VALUES ($1, $2, $3, $4, $5, $6, $7)',
@@ -549,7 +566,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             );
 
             if (!tracksStock) {
-                item.costPrice = currentCostPrice;
+                item.costPrice = 0;
                 continue;
             }
 

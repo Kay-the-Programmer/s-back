@@ -47,6 +47,7 @@
     "test:qr-ordering": "node tests/qr-ordering.test.mjs",
     "test:capabilities": "node tests/store-capabilities.test.mjs",
     "test:qr-rooms": "node tests/qr-rooms-rewards.test.mjs",
+    "test:untracked": "node tests/untracked-cost.test.mjs",
     "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs"
   },
   "dependencies": {

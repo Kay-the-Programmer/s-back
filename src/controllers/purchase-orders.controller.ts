@@ -296,10 +296,11 @@ export const receiveItems = async (req: express.Request, res: express.Response) 
             await client.query('UPDATE purchase_order_items SET received_quantity = received_quantity + $1 WHERE po_id = $2 AND product_id = $3 AND store_id = $4', [item.quantity, id, item.productId, storeId]);
 
             // 2. WAC Calculation & Stock Update
-            const productResult = await client.query('SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2', [item.productId, storeId]);
+            const productResult = await client.query('SELECT stock, cost_price, track_stock FROM products WHERE id = $1 AND store_id = $2', [item.productId, storeId]);
             if (productResult.rowCount > 0) {
                 const oldStock = parseFloat(productResult.rows[0].stock || 0);
                 const oldCost = parseFloat(productResult.rows[0].cost_price || 0);
+                const tracksStock = productResult.rows[0].track_stock !== false;
                 const incomingQty = parseFloat(String(item.quantity));
                 const incomingCost: number = poItemsMap.get(item.productId) || 0;
 
@@ -313,10 +314,29 @@ export const receiveItems = async (req: express.Request, res: express.Response) 
                     }
                 }
 
-                await client.query(
-                    'UPDATE products SET stock = stock + $1, cost_price = $2 WHERE id = $3 AND store_id = $4',
-                    [incomingQty, newCost, item.productId, storeId]
-                );
+                /**
+                 * An item that holds no stock takes the cost but not the count.
+                 *
+                 * The sale of a made-to-order item never decrements it, so
+                 * adding to it on receipt would make the number climb forever
+                 * and take the Inventory account with it. The new cost price
+                 * is still recorded — it is what the item is worth and what
+                 * the next margin is worked out from.
+                 */
+                // Two statements rather than one with a swapped text: an
+                // unreferenced $1 leaves Postgres unable to infer its type and
+                // the whole receipt 500s.
+                if (tracksStock) {
+                    await client.query(
+                        'UPDATE products SET stock = stock + $1, cost_price = $2 WHERE id = $3 AND store_id = $4',
+                        [incomingQty, newCost, item.productId, storeId]
+                    );
+                } else {
+                    await client.query(
+                        'UPDATE products SET cost_price = $1 WHERE id = $2 AND store_id = $3',
+                        [newCost, item.productId, storeId]
+                    );
+                }
             }
         }
 

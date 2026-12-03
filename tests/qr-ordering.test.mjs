@@ -33,6 +33,9 @@ const STORE_ID = `store-${RUN}`;
 const OWNER_ID = `user-${RUN}`;
 const STAFF_ID = `user-staff-${RUN}`;
 const SECTION_ID = `cat-${RUN}`;
+const FOOD_SECTION_ID = `cat-food-${RUN}`;
+const OFF_SECTION_ID = `cat-off-${RUN}`;
+const OFF_PRODUCT_ID = `prod-off-${RUN}`;
 const DRINK_ID = `prod-drink-${RUN}`;
 const FOOD_ID = `prod-food-${RUN}`;
 const EMAIL = `${RUN}@test.local`;
@@ -103,10 +106,30 @@ const seed = async () => {
          VALUES ($1, true, 10)`,
         [STORE_ID],
     );
+    // `on_menu` is what puts a section on the customer's phone. A shop's
+    // catalogue holds everything it has ever sold, so a section reaches the
+    // menu because somebody added it in the Menu app and for no other reason.
+    await db.query(
+        `INSERT INTO categories (id, name, attributes, store_id, sort_order, on_menu)
+         VALUES ($1, 'Drinks', '[]', $2, 10, TRUE)`,
+        [SECTION_ID, STORE_ID],
+    );
+    await db.query(
+        `INSERT INTO categories (id, name, attributes, store_id, sort_order, on_menu)
+         VALUES ($1, 'Mains', '[]', $2, 20, TRUE)`,
+        [FOOD_SECTION_ID, STORE_ID],
+    );
+    // A stock category the venue never put on its menu, with something filed
+    // in it. Neither may reach a customer.
     await db.query(
         `INSERT INTO categories (id, name, attributes, store_id, sort_order)
-         VALUES ($1, 'Drinks', '[]', $2, 10)`,
-        [SECTION_ID, STORE_ID],
+         VALUES ($1, 'Cleaning', '[]', $2, 30)`,
+        [OFF_SECTION_ID, STORE_ID],
+    );
+    await db.query(
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Jik Bleach 750ml', $2, 22.00, 14.00, 12, 'active', $3, '{}', 'standard', $4, true)`,
+        [OFF_PRODUCT_ID, `OFF-${RUN}`, STORE_ID, OFF_SECTION_ID],
     );
     await db.query(
         `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
@@ -115,9 +138,9 @@ const seed = async () => {
     );
     // Made to order: no stock, and the till must sell it anyway.
     await db.query(
-        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, track_stock)
-         VALUES ($1, 'Beef Stew & Nshima', $2, 95.00, 40.00, 0, 'active', $3, '{}', 'standard', false)`,
-        [FOOD_ID, `FOOD-${RUN}`, STORE_ID],
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Beef Stew & Nshima', $2, 95.00, 40.00, 0, 'active', $3, '{}', 'standard', $4, false)`,
+        [FOOD_ID, `FOOD-${RUN}`, STORE_ID, FOOD_SECTION_ID],
     );
     await db.query(
         `INSERT INTO customers (id, name, phone, created_at, store_credit, account_balance, store_id)
@@ -234,6 +257,10 @@ const main = async () => {
     const food = (menu.data?.menu || []).flatMap(s => s.items).find(i => i.id === FOOD_ID);
     check('a made-to-order dish with no stock is still available',
         food?.available === true, `available=${food?.available}`);
+    const everything = (menu.data?.menu || []).flatMap(sec => sec.items.map(i => i.id));
+    check('a stock category nobody put on the menu stays off it',
+        !(menu.data?.menu || []).some(sec => sec.name === 'Cleaning') && !everything.includes(OFF_PRODUCT_ID),
+        `sections=${(menu.data?.menu || []).map(sec => sec.name).join(',')}`);
     check('nobody is a member until they join', menu.data?.member === null, JSON.stringify(menu.data?.member));
 
     const noMember = await req('POST', `/order/${table1.token}/orders`, {
@@ -303,6 +330,10 @@ const main = async () => {
             // A price the phone names is ignored; so is an item that is not ours.
             { productId: DRINK_ID, quantity: 1, price: 0.01 },
             { productId: 'prod-not-ours', quantity: 5 },
+            // In the catalog, but in a section nobody put on the menu. The
+            // menu a customer sees and the things a customer may order have
+            // to be one list, or a phone can ask the kitchen for bleach.
+            { productId: OFF_PRODUCT_ID, quantity: 1 },
         ],
         note: 'No ice please',
     }, MEMBER);
@@ -311,6 +342,9 @@ const main = async () => {
     const order = sent.data?.order;
     check('repeat taps on one item merge into a single line',
         order?.items?.length === 2, `lines=${order?.items?.length}`);
+    check('something that is not on the menu cannot be ordered by its id',
+        !(order?.items || []).some(i => i.productId === OFF_PRODUCT_ID),
+        JSON.stringify((order?.items || []).map(i => i.productId)));
     const beerLine = (order?.items || []).find(i => i.productId === DRINK_ID);
     check('the quantities are added up', Number(beerLine?.quantity) === 4, `qty=${beerLine?.quantity}`);
     check('prices are read from the catalog, never from the phone',

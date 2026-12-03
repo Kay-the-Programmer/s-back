@@ -2454,6 +2454,17 @@ async function initializeDatabase() {
         //    is one catalog, not a second one living beside it.
         await client.query(`ALTER TABLE categories ADD COLUMN IF NOT EXISTS sort_order INT NOT NULL DEFAULT 0;`);
         await client.query(`ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE;`);
+        //    A menu is a DELIBERATE list, not the catalogue with a different
+        //    heading. A shop has categories for everything it has ever sold —
+        //    Cleaning, Packaging, Stationery — and a customer reading a menu
+        //    on their phone should see the three the kitchen cooks. So a
+        //    category is on the menu only when somebody puts it there, which
+        //    is also what makes "add a section" in the Menu app mean
+        //    something. FALSE by default, including for the categories that
+        //    already exist: an empty menu an owner fills in two taps beats a
+        //    menu that opens with the whole stock list on it.
+        await client.query(`ALTER TABLE categories ADD COLUMN IF NOT EXISTS on_menu BOOLEAN NOT NULL DEFAULT FALSE;`);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_categories_on_menu ON categories(store_id) WHERE on_menu;`);
 
         // 4. Made-to-order items. The till hard-blocks selling past stock,
         //    which is right for a bottle of beer and absurd for a steak. An

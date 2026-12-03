@@ -480,19 +480,26 @@ const NOT_A_ROOM_NIGHT = `NOT EXISTS (
         )`;
 
 export const buildMenu = async (storeId: string, client: Queryable = db): Promise<MenuSection[]> => {
+    // Only the sections the venue PUT on its menu. A shop's catalogue holds
+    // everything it has ever sold — Cleaning, Packaging, Gas refills — and
+    // none of that belongs on a phone at table four. A section reaches the
+    // menu because somebody added it in the Menu app, and for no other reason.
     const cats = await client.query(
         `SELECT id, name FROM categories
-          WHERE store_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE
+          WHERE store_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE AND on_menu
           ORDER BY COALESCE(sort_order, 999999), name`,
         [storeId],
     );
+    if (cats.rows.length === 0) return [];
+
     const prods = await client.query(
         `SELECT p.id, p.name, p.price, p.category_id, p.description, p.image_urls, p.stock, p.track_stock
            FROM products p
-           LEFT JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
+           JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.store_id = $1
             AND COALESCE(p.status, 'active') <> 'archived'
             AND COALESCE(c.is_hidden, FALSE) = FALSE
+            AND c.on_menu
             AND ${NOT_A_ROOM_NIGHT}
           ORDER BY p.name`,
         [storeId],
@@ -509,16 +516,14 @@ export const buildMenu = async (storeId: string, client: Queryable = db): Promis
         available: p.track_stock === false ? true : num(p.stock) > 0,
     }));
 
-    const sections: MenuSection[] = cats.rows.map((c: any) => ({
+    // An empty section is left out rather than printed with nothing under it.
+    // No "More" bucket either: it used to sweep up everything uncategorised,
+    // which on a real catalogue meant offering paraffin after the puddings.
+    return cats.rows.map((c: any) => ({
         id: c.id,
         name: c.name,
         items: items.filter(i => i.categoryId === c.id),
-    })).filter((s: MenuSection) => s.items.length > 0);
-
-    const loose = items.filter(i => !i.categoryId || !cats.rows.some((c: any) => c.id === i.categoryId));
-    if (loose.length > 0) sections.push({ id: 'other', name: 'More', items: loose });
-
-    return sections;
+    })).filter((section: MenuSection) => section.items.length > 0);
 };
 
 // --- Rooms, as a guest's phone sees them -------------------------------------
@@ -683,11 +688,19 @@ export const snapshotLines = async (
         .slice(0, 60);
     if (wanted.length === 0) return [];
 
+    // The join to `categories … AND c.on_menu` is the gate, not a tidy-up: the
+    // menu a customer is shown and the things a customer may order have to be
+    // the same list. Filtering only the display would leave every other
+    // product in the shop orderable by id — a phone could ask the kitchen for
+    // a bottle of bleach.
     const products = await client.query(
         `SELECT p.id, p.name, p.sku, p.price, p.cost_price, p.unit_of_measure, p.tax_class, p.track_stock
            FROM products p
+           JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.id = ANY($1::text[]) AND p.store_id = $2
             AND COALESCE(p.status, 'active') <> 'archived'
+            AND COALESCE(c.is_hidden, FALSE) = FALSE
+            AND c.on_menu
             AND ${NOT_A_ROOM_NIGHT}`,
         [wanted.map(w => w.productId), storeId],
     );

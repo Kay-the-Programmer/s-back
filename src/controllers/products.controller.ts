@@ -50,7 +50,7 @@ export const getProducts = async (req: express.Request, res: express.Response) =
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
-        const { name, sku, categoryId, supplierId, stockStatus } = req.query as any;
+        const { name, sku, categoryId, supplierId, stockStatus, excludeRoomNights } = req.query as any;
         const where: string[] = [];
         const params: any[] = [];
         // Enforce tenant boundary first
@@ -70,8 +70,42 @@ export const getProducts = async (req: express.Request, res: express.Response) =
                 where.push(`(reorder_point IS NOT NULL AND stock <= reorder_point)`);
             }
         }
+        /**
+         * `?excludeRoomNights=true` — for a client that has no Rooms app.
+         *
+         * The Windows and Android tills sync this catalogue and show it as
+         * stock. They cannot sell a stay (that needs dates, a room and a
+         * check-in), so a room night there is only a confusing line in the
+         * stock list. The web keeps them, because its till does settle stays.
+         */
+        if (String(excludeRoomNights) === 'true') {
+            where.push(`NOT EXISTS (
+                SELECT 1 FROM rooms r WHERE r.store_id = p.store_id AND r.product_id = p.id
+            )`);
+        }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-        const result = await db.query(`SELECT * FROM products ${whereSql} ORDER BY name ASC`, params);
+        // `isRoomNight` marks the products that exist only to charge a stay.
+        //
+        // They are real catalogue rows — a sale has to have something to sell,
+        // and the books need a revenue and a cost account — but they are not
+        // stock: no shelf, no reorder point, nothing to count, and the rules
+        // that govern them (which nights, which room, who is in it) live in
+        // the Rooms app. This flag is what lets every stock-facing screen
+        // leave them out without a second endpoint or a guessed category name.
+        //
+        // The filters above name columns of `products` only, and the EXISTS
+        // has its own scope, so they still resolve unqualified.
+        const result = await db.query(
+            `SELECT p.*,
+                    EXISTS (
+                        SELECT 1 FROM rooms r
+                         WHERE r.store_id = p.store_id AND r.product_id = p.id
+                    ) AS is_room_night
+               FROM products p
+             ${whereSql}
+              ORDER BY p.name ASC`,
+            params,
+        );
         res.status(200).json(toCamelCase(result.rows));
     } catch (error) {
         console.error('Error fetching products:', error);

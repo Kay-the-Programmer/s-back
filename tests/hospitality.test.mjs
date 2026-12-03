@@ -156,13 +156,22 @@ const main = async () => {
     check('a made-to-order item sells at zero stock', foodOnly.status === 201, `status=${foodOnly.status}`);
     check('selling it does not move stock', (await stockOf(FOOD_ID)) === 0, `stock=${await stockOf(FOOD_ID)}`);
 
-    // Costing still works, which is what makes the food sellable AND reportable.
+    /**
+     * A made-to-order line carries NO cost of sale.
+     *
+     * It used to carry the product's cost price, and the sale credited the
+     * Inventory account for it — draining the balance sheet by the cost of
+     * every plate served while the stock records stayed exactly where they
+     * were, so the Accounting health check went red and could not be made
+     * green again. A dish has no inventory to relieve: its ingredients were
+     * bought, and that is where the cost belongs. See tests/untracked-cost.
+     */
     const costed = await db.query(
         'SELECT cost_at_sale FROM sale_items WHERE sale_id = $1 AND product_id = $2',
         [foodOnly.data?.transactionId, FOOD_ID],
     );
-    check('cost is still recorded on an untracked line',
-        near(costed.rows[0]?.cost_at_sale, 40), `cost_at_sale=${costed.rows[0]?.cost_at_sale}`);
+    check('a made-to-order line carries no cost of sale',
+        near(costed.rows[0]?.cost_at_sale, 0), `cost_at_sale=${costed.rows[0]?.cost_at_sale}`);
 
     // ------------------------------------------------------- open bills ---
 

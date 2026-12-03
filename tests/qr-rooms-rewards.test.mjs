@@ -193,10 +193,18 @@ const run = async () => {
     // particular dates, against no particular room — and one code appears to
     // open both halves of the business.
     const DRINK = `prod-${RUN}-drink`;
+    const DRINK_SECTION = `cat-${RUN}-drink`;
+    // A section only reaches a customer's phone once somebody puts it on the
+    // menu; the Rooms category the lodge app creates never is.
     await db.query(
-        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, track_stock)
-         VALUES ($1, 'Mosi Lager 375ml', $2, 25.00, 15.00, 40, 'active', $3, '{}', 'standard', true)`,
-        [DRINK, `DRINK-${RUN}`, STORE],
+        `INSERT INTO categories (id, name, attributes, store_id, sort_order, on_menu)
+         VALUES ($1, 'Drinks', '[]', $2, 10, TRUE)`,
+        [DRINK_SECTION, STORE],
+    );
+    await db.query(
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Mosi Lager 375ml', $2, 25.00, 15.00, 40, 'active', $3, '{}', 'standard', $4, true)`,
+        [DRINK, `DRINK-${RUN}`, STORE, DRINK_SECTION],
     );
     const roomNight = (await db.query('SELECT DISTINCT product_id FROM rooms WHERE store_id = $1', [STORE]))
         .rows.map(r => r.product_id);

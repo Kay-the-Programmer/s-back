@@ -135,6 +135,16 @@ const unitCostOf = (product: any): number =>
     Number(pick(product, 'costPrice', 'cost_price')) || 0;
 
 /**
+ * Does this product's stock get counted?
+ *
+ * Rows reach here both as camelCase API objects and as raw pg rows, so both
+ * spellings are checked. Missing means yes, which every ordinary retail
+ * product is.
+ */
+const tracksStock = (product: any): boolean =>
+    product?.trackStock !== false && product?.track_stock !== false;
+
+/**
  * Which money account a payment method lands in. Notes and coins are Cash on
  * Hand; MTN / Airtel / any mobile money is Mobile Money; card and bank
  * transfer are Bank. Everything used to go to Cash on Hand, so the cash
@@ -317,7 +327,13 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
         );
         // Use the cost captured on the line at sale time so a void/return reverses
         // the exact COGS originally posted, and it matches sale_items.cost_at_sale.
-        const itemCogs = ((item as any).costPrice ?? unitCostOf(product)) * item.quantity;
+        //
+        // Falling back to the product's own cost is guarded by whether it holds
+        // stock: a line that never moved any has no inventory to relieve, so
+        // posting COGS for it credited the Inventory account for a plate of
+        // food that was never on a shelf. A line that DID record a cost still
+        // reverses exactly that, so old sales void correctly.
+        const itemCogs = ((item as any).costPrice ?? (tracksStock(product) ? unitCostOf(product) : 0)) * item.quantity;
         const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
         currentCogs.amount += itemCogs;
         cogsByAccount.set(cogsAccount.id, currentCogs);
@@ -445,7 +461,13 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
         );
         // Use the cost captured on the line at sale time so a void/return reverses
         // the exact COGS originally posted, and it matches sale_items.cost_at_sale.
-        const itemCogs = ((item as any).costPrice ?? unitCostOf(product)) * item.quantity;
+        //
+        // Falling back to the product's own cost is guarded by whether it holds
+        // stock: a line that never moved any has no inventory to relieve, so
+        // posting COGS for it credited the Inventory account for a plate of
+        // food that was never on a shelf. A line that DID record a cost still
+        // reverses exactly that, so old sales void correctly.
+        const itemCogs = ((item as any).costPrice ?? (tracksStock(product) ? unitCostOf(product) : 0)) * item.quantity;
         const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
         currentCogs.amount += itemCogs;
         cogsByAccount.set(cogsAccount.id, currentCogs);
@@ -722,8 +744,11 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
             const cogsAccount = await accountForCategory(
                 product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient,
             );
-            // Use historical cost if available
-            const cost = saleItem ? ((saleItem as any).costAtSale || (saleItem as any).costPrice || 0) : unitCostOf(product);
+            // Use historical cost if available. With no line to read, a
+            // product that holds no stock contributes nothing: see postSaleJournal.
+            const cost = saleItem
+                ? ((saleItem as any).costAtSale || (saleItem as any).costPrice || 0)
+                : (tracksStock(product) ? unitCostOf(product) : 0);
             const itemCogs = cost * item.quantity;
             const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
             currentCogs.amount += itemCogs;
@@ -789,6 +814,30 @@ const recordPurchaseOrderReception = async (poId: string, poNumber: string, rece
 
     const totalCost = receivedItems.reduce((acc, item) => acc + item.costPrice * item.quantity, 0);
 
+    /**
+     * Only what the stock counter counts becomes Inventory.
+     *
+     * Receiving something that holds no stock — a service, a made-to-order
+     * item somebody put on a purchase order — used to debit Inventory for it,
+     * and because its sale never relieves that debit the asset grew with every
+     * delivery and never came back down. Its cost is incurred on receipt, so
+     * it goes straight to cost of sales, which is also where the sale now
+     * expects to find it.
+     */
+    const untrackedIds = new Set<string>();
+    if (receivedItems.length > 0) {
+        const flags = await dbClient.query(
+            'SELECT id FROM products WHERE store_id = $1 AND id = ANY($2::text[]) AND track_stock = FALSE',
+            [storeId, receivedItems.map(i => i.productId)],
+        );
+        for (const row of flags.rows) untrackedIds.add(String(row.id));
+    }
+    const expensedCost = receivedItems
+        .filter(i => untrackedIds.has(i.productId))
+        .reduce((acc, item) => acc + item.costPrice * item.quantity, 0);
+    const inventoryCost = totalCost - expensedCost;
+    const cogsAccount = expensedCost > 0.001 ? await findAccount('cogs', storeId, dbClient) : null;
+
     if (totalCost > 0) {
         await addJournalEntry({
             date: new Date().toISOString(),
@@ -797,9 +846,18 @@ const recordPurchaseOrderReception = async (poId: string, poNumber: string, rece
             lines: [
                 // Goods received: recognize inventory now; park the payable in GR/IR until
                 // the supplier invoice moves it to Accounts Payable (prevents double-counting).
-                { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: totalCost },
+                { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: inventoryCost },
+                // Anything that holds no stock is a cost the moment it arrives.
+                // Falls back to Inventory only if the store has no cost-of-sales
+                // account at all, so the entry can never post unbalanced.
+                {
+                    accountId: (cogsAccount || inventoryAccount).id,
+                    accountName: (cogsAccount || inventoryAccount).name,
+                    type: 'debit',
+                    amount: expensedCost,
+                },
                 { accountId: grirAccount.id, accountName: grirAccount.name, type: 'credit', amount: totalCost },
-            ],
+            ].filter(line => line.amount > 0.001) as JournalEntryLine[],
         }, storeId, dbClient);
 
         // --- Trigger Email for PO Reception (configurable engine) ---

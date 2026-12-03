@@ -39,7 +39,7 @@ const nextSortOrder = async (storeId: string): Promise<number> => {
 };
 
 export const createCategory = async (req: express.Request, res: express.Response) => {
-    const { name, parentId, attributes, revenueAccountId, cogsAccountId, sortOrder, isHidden } = req.body;
+    const { name, parentId, attributes, revenueAccountId, cogsAccountId, sortOrder, isHidden, onMenu } = req.body;
     const id = generateId('cat');
 
     try {
@@ -49,8 +49,11 @@ export const createCategory = async (req: express.Request, res: express.Response
         }
         const order = Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : await nextSortOrder(storeId);
         const result = await db.query(
-            'INSERT INTO categories (id, name, parent_id, attributes, revenue_account_id, cogs_account_id, store_id, sort_order, is_hidden) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *',
-            [id, name, parentId || null, JSON.stringify(attributes || []), revenueAccountId, cogsAccountId, storeId, order, isHidden === true]
+            `INSERT INTO categories (id, name, parent_id, attributes, revenue_account_id, cogs_account_id, store_id, sort_order, is_hidden, on_menu)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+            // A section added from the Menu app says so; a category added in
+            // the Stock app stays off the menu until somebody puts it there.
+            [id, name, parentId || null, JSON.stringify(attributes || []), revenueAccountId, cogsAccountId, storeId, order, isHidden === true, onMenu === true]
         );
         const newCategory = result.rows[0];
         auditService.log(req.user!, 'Category Created', `Category: "${newCategory.name}"`);
@@ -63,7 +66,7 @@ export const createCategory = async (req: express.Request, res: express.Response
 
 export const updateCategory = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
-    const { name, parentId, attributes, revenueAccountId, cogsAccountId, sortOrder, isHidden } = req.body;
+    const { name, parentId, attributes, revenueAccountId, cogsAccountId, sortOrder, isHidden, onMenu } = req.body;
     try {
         const storeId = req.tenant?.storeId || req.user?.currentStoreId;
         if (!storeId) {
@@ -74,12 +77,14 @@ export const updateCategory = async (req: express.Request, res: express.Response
         // to zero just by saving a rename.
         const result = await db.query(
             `UPDATE categories SET name = $1, parent_id = $2, attributes = $3, revenue_account_id = $4, cogs_account_id = $5,
-                 sort_order = COALESCE($8, sort_order), is_hidden = COALESCE($9, is_hidden)
+                 sort_order = COALESCE($8, sort_order), is_hidden = COALESCE($9, is_hidden),
+                 on_menu = COALESCE($10, on_menu)
              WHERE id = $6 AND store_id = $7 RETURNING *`,
             [
                 name, parentId || null, JSON.stringify(attributes || []), revenueAccountId, cogsAccountId, id, storeId,
                 Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : null,
                 typeof isHidden === 'boolean' ? isHidden : null,
+                typeof onMenu === 'boolean' ? onMenu : null,
             ]
         );
         if ((result.rowCount ?? 0) === 0) {
