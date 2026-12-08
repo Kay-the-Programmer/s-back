@@ -154,6 +154,19 @@ const main = async () => {
     await seed();
 
     const H = await login(EMAIL);
+
+    /** A two-night room sale, the shape the charge sheet posts. */
+    const roomSale = (productId, guest, tabLabel) => req('POST', '/sales', {
+        cart: [{
+            productId, name: tabLabel, sku: '',
+            price: 450, quantity: 2, stock: 0, trackStock: false, returnedQuantity: 0,
+        }],
+        subtotal: 900, tax: 144, total: 1044, discount: 0,
+        refundStatus: 'none', paymentStatus: 'paid', amountPaid: 1044,
+        customerName: guest, tabLabel,
+        payments: [{ id: String(Date.now()), amount: 1044, method: 'CASH', date: new Date().toISOString() }],
+    }, H);
+
     const CLERK = await login(CLERK_EMAIL);
     const TILL = await login(TILL_EMAIL);
 
@@ -347,23 +360,27 @@ const main = async () => {
 
     // ----------------------------------------------- check in and settle ---
 
+    // The guest pays on ARRIVAL. Check-in is the paying moment and carries the
+    // sale; check-out takes nothing.
+
     const notIn = await req('POST', `/lodge/bookings/${first.data.id}/check-out`,
         { saleId: 'whatever' }, H);
     check('a guest who has not checked in cannot be checked out',
         notIn.status === 400 || notIn.status === 409, `status=${notIn.status}`);
 
-    const checkedIn = await req('POST', `/lodge/bookings/${first.data.id}/check-in`, {}, H);
-    check('a guest can be checked in',
-        checkedIn.status === 200 && checkedIn.data?.status === 'checked_in',
-        `${checkedIn.status} ${checkedIn.data?.status}`);
+    const noSale = await req('POST', `/lodge/bookings/${first.data.id}/check-in`, {}, H);
+    check('a guest cannot be checked in without the sale that pays for the stay',
+        noSale.status === 400, `status=${noSale.status}`);
 
-    const twice = await req('POST', `/lodge/bookings/${first.data.id}/check-in`, {}, H);
-    check('checking the same guest in twice is refused',
-        twice.status === 409 && twice.data?.code === 'BOOKING_NOT_RESERVED', `status=${twice.status}`);
+    const foreignSale = await req('POST', `/lodge/bookings/${first.data.id}/check-in`,
+        { saleId: 'not-a-sale-in-this-shop' }, H);
+    check('a check-in cannot name a sale that is not in this shop',
+        foreignSale.status === 400, `status=${foreignSale.status}`);
 
-    const moveArrival = await req('PATCH', `/lodge/bookings/${first.data.id}`, { checkIn: day(1) }, H);
-    check('a checked-in guest\'s arrival date cannot be moved',
-        moveArrival.status === 409, `status=${moveArrival.status}`);
+    const stillReserved = await req('GET', `/lodge/bookings/${first.data.id}`, undefined, H);
+    check('a refused check-in leaves the guest outside, not half in',
+        stillReserved.data?.status === 'reserved' && !stillReserved.data?.saleId,
+        `${stillReserved.data?.status} saleId=${stillReserved.data?.saleId}`);
 
     // The stay settles through the ORDINARY sale path. Two nights at 450,
     // tax exclusive at 16%: 900 net, 144 tax, 1044 to pay.
@@ -400,30 +417,56 @@ const main = async () => {
     check('the sale names the room and the guest, for the receipt',
         sale.data?.tabLabel === 'Room 101 · Jane Mwale', `tabLabel=${sale.data?.tabLabel}`);
 
-    const checkedOut = await req('POST', `/lodge/bookings/${first.data.id}/check-out`, { saleId }, H);
-    check('the stay closes against the sale that settled it',
-        checkedOut.status === 200 && checkedOut.data?.status === 'checked_out'
-        && checkedOut.data?.saleId === saleId,
-        `${checkedOut.status} ${show(checkedOut.data, 160)}`);
+    const checkedIn = await req('POST', `/lodge/bookings/${first.data.id}/check-in`, { saleId }, H);
+    check('a guest is checked in against the sale that paid for the stay',
+        checkedIn.status === 200 && checkedIn.data?.status === 'checked_in'
+        && checkedIn.data?.saleId === saleId,
+        `${checkedIn.status} ${show(checkedIn.data, 160)}`);
 
-    // The retry case: the money was taken, the close call was lost in transit.
-    const retried = await req('POST', `/lodge/bookings/${first.data.id}/check-out`, { saleId }, H);
-    check('closing the same stay against the same sale again is a yes, not an error',
-        retried.status === 200, `status=${retried.status}`);
+    // The retry case: the money was taken, the check-in call was lost in transit.
+    const inAgain = await req('POST', `/lodge/bookings/${first.data.id}/check-in`, { saleId }, H);
+    check('checking the same guest in again against the same sale is a yes, not an error',
+        inAgain.status === 200, `status=${inAgain.status}`);
 
-    const otherSale = await req('POST', `/lodge/bookings/${first.data.id}/check-out`,
+    const twice = await req('POST', `/lodge/bookings/${first.data.id}/check-in`,
         { saleId: `${saleId}-not-real` }, H);
-    check('a stay cannot be re-closed against a different sale',
-        otherSale.status === 400 || otherSale.status === 409, `status=${otherSale.status}`);
+    check('a paid stay cannot be charged a second time by checking in again',
+        twice.status === 400 || twice.status === 409,
+        `status=${twice.status} ${show(twice.data, 120)}`);
 
-    const foreign = await req('POST', `/lodge/bookings/${turnover.data.id}/check-in`, {}, H);
-    check('the next guest can be checked in to the same room after a turnover',
-        foreign.status === 200, `status=${foreign.status}`);
+    const moveArrival = await req('PATCH', `/lodge/bookings/${first.data.id}`, { checkIn: day(1) }, H);
+    check('a checked-in guest\'s arrival date cannot be moved',
+        moveArrival.status === 409, `status=${moveArrival.status}`);
 
     const amendCharged = await req('PATCH', `/lodge/bookings/${first.data.id}`, { guestName: 'Renamed' }, H);
     check('a charged stay can no longer be amended',
         amendCharged.status === 409 && amendCharged.data?.code === 'BOOKING_ALREADY_CHARGED',
         `status=${amendCharged.status}`);
+
+    // A paid stay is not cancellable: the money has to go back through a refund,
+    // which is the till's job, rather than by deleting the booking.
+    const cancelPaid = await req('POST', `/lodge/bookings/${first.data.id}/cancel`,
+        { reason: 'Changed their mind' }, H);
+    check('a stay that has been paid for cannot be cancelled, only refunded',
+        cancelPaid.status === 409, `status=${cancelPaid.status} ${show(cancelPaid.data, 140)}`);
+
+    // ----------------------------------------------------- checking out ---
+
+    // No money here at all: the body is empty and nothing is charged.
+    const checkedOut = await req('POST', `/lodge/bookings/${first.data.id}/check-out`, {}, H);
+    check('checking out takes no money and keeps the sale that paid on arrival',
+        checkedOut.status === 200 && checkedOut.data?.status === 'checked_out'
+        && checkedOut.data?.saleId === saleId,
+        `${checkedOut.status} ${show(checkedOut.data, 160)}`);
+
+    const retried = await req('POST', `/lodge/bookings/${first.data.id}/check-out`, {}, H);
+    check('checking out a stay that is already out is a yes, not an error',
+        retried.status === 200, `status=${retried.status}`);
+
+    const otherSale = await req('POST', `/lodge/bookings/${first.data.id}/check-out`,
+        { saleId: `${saleId}-not-real` }, H);
+    check('a closed stay cannot be re-pointed at a different sale',
+        otherSale.status === 400 || otherSale.status === 409, `status=${otherSale.status}`);
 
     // ------------------------------------------- a room night moves no stock ---
 
@@ -516,6 +559,62 @@ const main = async () => {
         `UPDATE sales SET fulfillment_status = $3 WHERE transaction_id = $1 AND store_id = $2`,
         [saleId, STORE_ID, originalFulfillment],
     );
+
+    // --------------------------------------- the next guest, paying on arrival ---
+
+    // Everything from here posts real sales, so it comes AFTER the figures
+    // above: a sale in the period would move the numbers they pin.
+
+    // 101 is free again, so the next guest can be let in — paying on arrival
+    // like anybody else.
+    const turnSale = await roomSale(roomA.data.productId, 'Next Guest', 'Room 101 · Next Guest');
+    const turnSaleId = turnSale.data?.transactionId;
+    const foreign = await req('POST', `/lodge/bookings/${turnover.data.id}/check-in`,
+        { saleId: turnSaleId }, H);
+    check('the next guest can be checked in to the same room after a turnover',
+        foreign.status === 200 && foreign.data?.saleId === turnSaleId,
+        `status=${foreign.status} ${show(foreign.data, 120)}`);
+
+    // The real second-charge case: a genuine sale, pointed at a stay that
+    // another sale has already paid for.
+    const reCharge = await req('POST', `/lodge/bookings/${first.data.id}/check-in`,
+        { saleId: turnSaleId }, H);
+    check('a stay already paid for cannot be re-pointed at another sale',
+        reCharge.status === 409 && reCharge.data?.code === 'BOOKING_ALREADY_CHARGED',
+        `${reCharge.status} ${show(reCharge.data, 140)}`);
+
+    // ------------------------------- a stay from before paying on arrival ---
+
+    // Such a stay is checked in with no sale against it. It must not be able
+    // to walk out unpaid, and the desk must be able to take the money at the
+    // door rather than refund and rebook. Checked in through the API and then
+    // stripped of its sale in the database, because the API can no longer
+    // create one.
+    const legacy = await req('POST', '/lodge/bookings', {
+        roomId: roomB.data.id, guestName: 'Old Ways', checkIn: day(50), checkOut: day(51),
+    }, H);
+    const legacySale = await roomSale(roomB.data.productId, 'Old Ways', 'Room 102 · Old Ways');
+    const legacySaleId = legacySale.data?.transactionId;
+    const legacyIn = await req('POST', `/lodge/bookings/${legacy.data.id}/check-in`,
+        { saleId: legacySaleId }, H);
+    check('the stay used for the old-ways case is in the room',
+        legacyIn.status === 200, `status=${legacyIn.status} ${show(legacyIn.data, 120)}`);
+    await db.query(
+        'UPDATE room_bookings SET sale_id = NULL WHERE id = $1 AND store_id = $2',
+        [legacy.data.id, STORE_ID],
+    );
+
+    const unpaidOut = await req('POST', `/lodge/bookings/${legacy.data.id}/check-out`, {}, H);
+    check('a stay that was never paid for cannot be checked out for nothing',
+        unpaidOut.status === 400 && unpaidOut.data?.code === 'BOOKING_NOT_PAID',
+        `${unpaidOut.status} ${show(unpaidOut.data, 140)}`);
+
+    const settledLate = await req('POST', `/lodge/bookings/${legacy.data.id}/check-out`,
+        { saleId: legacySaleId }, H);
+    check('an unpaid stay can still be settled at the door, the old way',
+        settledLate.status === 200 && settledLate.data?.status === 'checked_out'
+        && settledLate.data?.saleId === legacySaleId,
+        `${settledLate.status} ${show(settledLate.data, 160)}`);
 
     // --------------------------------------------------------- the gate ---
 

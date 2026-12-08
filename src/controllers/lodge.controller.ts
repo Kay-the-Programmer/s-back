@@ -6,6 +6,10 @@
  * totals, tax classes, COGS, journal entries, till stamping and loyalty; this
  * controller only records which sale settled which stay.
  *
+ * The guest pays on ARRIVAL: `check-in` is the paying moment and carries the
+ * sale id, while `check-out` is a status flip. So a lodge holds the money for
+ * the nights its rooms are occupied, and a guest leaving owes nothing.
+ *
  * What it does own is the one invariant a lodge cannot lose: a room is never let
  * twice over the same night. Every write that could create an overlap locks the
  * room row and re-checks inside the transaction; the exclusion constraint in
@@ -742,56 +746,24 @@ export const updateBooking = async (req: express.Request, res: express.Response)
 };
 
 /**
- * Check a guest in.
+ * Check a guest in — and take the money.
+ *
+ * The stay is paid for on ARRIVAL, not on departure. The client posts the sale
+ * FIRST and brings its id here, exactly as settling an open bill does:
+ * `POST /sales` is the one authority on totals, tax, COGS, the journal, the
+ * till stamp and loyalty, and a check-in that failed to be recorded can be
+ * retried, whereas a sale posted twice has charged a guest twice.
  *
  * A conditional UPDATE guarded on the expected status, so two receptionists
- * tapping at once cannot both think they were the one who did it.
+ * tapping at once cannot both think they were the one who did it. Idempotent
+ * against the same sale, for that retry.
  */
 export const checkIn = async (req: express.Request, res: express.Response) => {
     const storeId = storeOf(req);
     if (!storeId) return noStore(res);
-    try {
-        const result = await db.query(
-            `UPDATE room_bookings
-                SET status = 'checked_in', checked_in_at = NOW(), updated_at = NOW()
-              WHERE id = $1 AND store_id = $2 AND status = 'reserved' RETURNING *`,
-            [req.params.id, storeId],
-        );
-        if (result.rowCount === 0) {
-            const exists = await db.query('SELECT status FROM room_bookings WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
-            if (exists.rowCount === 0) return res.status(404).json({ message: 'That booking no longer exists.' });
-            return res.status(409).json({
-                message: exists.rows[0].status === 'checked_in'
-                    ? 'This guest is already checked in.'
-                    : 'This booking is no longer waiting to be checked in.',
-                code: 'BOOKING_NOT_RESERVED',
-            });
-        }
-        const booking = result.rows[0];
-        auditService.log(req.user!, 'Guest Checked In', `${booking.guest_name} into ${booking.room_name}.`);
-        res.json(presentBooking(booking));
-    } catch (e: any) {
-        console.error('[lodge] checkIn failed:', e.message);
-        res.status(500).json({ message: 'Could not check the guest in.' });
-    }
-};
-
-/**
- * Close the stay against the sale that paid for it.
- *
- * The client posts the sale FIRST and brings its id here, exactly as settling an
- * open bill does: `POST /sales` is the one authority on money, and a stay that
- * failed to be closed can be closed again, whereas a sale posted twice has
- * charged a guest twice.
- *
- * Idempotent against the same sale, for that retry.
- */
-export const checkOut = async (req: express.Request, res: express.Response) => {
-    const storeId = storeOf(req);
-    if (!storeId) return noStore(res);
     const { id } = req.params;
     const saleId = clean(req.body?.saleId, 120);
-    if (!saleId) return res.status(400).json({ message: 'The sale that settled this stay is missing.' });
+    if (!saleId) return res.status(400).json({ message: 'The sale that paid for this stay is missing.' });
 
     try {
         // The sale must exist IN THIS STORE: an id taken on trust is how a
@@ -801,27 +773,123 @@ export const checkOut = async (req: express.Request, res: express.Response) => {
 
         const result = await db.query(
             `UPDATE room_bookings
-                SET status = 'checked_out', sale_id = $3, checked_out_at = NOW(), updated_at = NOW()
-              WHERE id = $1 AND store_id = $2 AND status = 'checked_in' RETURNING *`,
+                SET status = 'checked_in', sale_id = $3, checked_in_at = NOW(), updated_at = NOW()
+              WHERE id = $1 AND store_id = $2 AND status = 'reserved' AND sale_id IS NULL RETURNING *`,
             [id, storeId, saleId],
         );
         if (result.rowCount === 0) {
-            const existing = await db.query('SELECT * FROM room_bookings WHERE id = $1 AND store_id = $2', [id, storeId]);
-            if (existing.rowCount === 0) return res.status(404).json({ message: 'That booking no longer exists.' });
-            // Already closed against this same sale: the retry succeeded the
-            // first time and the client never heard back. Say yes.
-            if (existing.rows[0].status === 'checked_out' && existing.rows[0].sale_id === saleId) {
-                return res.json(presentBooking(existing.rows[0]));
+            const found = await db.query('SELECT * FROM room_bookings WHERE id = $1 AND store_id = $2', [id, storeId]);
+            if (found.rowCount === 0) return res.status(404).json({ message: 'That booking no longer exists.' });
+            const existing = found.rows[0];
+            // In already, against this same sale: the first call landed and the
+            // client never heard back. Say yes.
+            if (existing.status === 'checked_in' && existing.sale_id === saleId) {
+                return res.json(presentBooking(existing));
+            }
+            if (existing.sale_id && existing.sale_id !== saleId) {
+                return res.status(409).json({
+                    message: 'This stay has already been paid for by another sale.',
+                    code: 'BOOKING_ALREADY_CHARGED',
+                });
             }
             return res.status(409).json({
-                message: existing.rows[0].status === 'checked_out'
-                    ? 'This stay has already been checked out.'
-                    : 'This guest is not checked in, so they cannot be checked out.',
+                message: existing.status === 'checked_in'
+                    ? 'This guest is already checked in.'
+                    : 'This booking is no longer waiting to be checked in.',
+                code: 'BOOKING_NOT_RESERVED',
+            });
+        }
+        const booking = result.rows[0];
+        auditService.log(req.user!, 'Guest Checked In',
+            `${booking.guest_name} into ${booking.room_name}, paid by sale ${saleId}.`);
+        res.json(presentBooking(booking));
+    } catch (e: any) {
+        console.error('[lodge] checkIn failed:', e.message);
+        res.status(500).json({ message: 'Could not check the guest in.' });
+    }
+};
+
+/**
+ * Check a guest out.
+ *
+ * The money moved at check-in, so by the time a guest reaches the desk to leave
+ * they owe nothing: this is a status flip and no sale is posted here.
+ *
+ * `saleId` is still accepted, for the one case that needs it — a stay that was
+ * checked in BEFORE the lodge charged on arrival, and so is in the room with
+ * nothing paid. Such a stay still cannot leave unpaid: the client posts the sale
+ * and brings its id here, just as it used to.
+ *
+ * Idempotent: checking out a stay that is already out is a yes.
+ */
+export const checkOut = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+    const { id } = req.params;
+    const saleId = clean(req.body?.saleId, 120);
+
+    try {
+        const found = await db.query('SELECT * FROM room_bookings WHERE id = $1 AND store_id = $2', [id, storeId]);
+        if (found.rowCount === 0) return res.status(404).json({ message: 'That booking no longer exists.' });
+        const existing = found.rows[0];
+
+        if (existing.status === 'checked_out') {
+            // A different sale arriving against a closed stay is a mix-up, not
+            // a correction.
+            if (saleId && existing.sale_id && saleId !== existing.sale_id) {
+                return res.status(409).json({
+                    message: 'This stay was paid for by another sale.',
+                    code: 'BOOKING_ALREADY_CHARGED',
+                });
+            }
+            return res.json(presentBooking(existing));
+        }
+        if (existing.status !== 'checked_in') {
+            return res.status(409).json({
+                message: 'This guest is not checked in, so they cannot be checked out.',
+                code: 'BOOKING_NOT_CHECKED_IN',
+            });
+        }
+        // A stay never leaves unpaid. One of two things is true: it was paid on
+        // arrival, or the sale that pays for it comes with this call.
+        if (!existing.sale_id && !saleId) {
+            return res.status(400).json({
+                message: 'This stay has not been paid for. Charge it before checking the guest out.',
+                code: 'BOOKING_NOT_PAID',
+            });
+        }
+        if (existing.sale_id && saleId && saleId !== existing.sale_id) {
+            return res.status(409).json({
+                message: 'This stay was already paid for by another sale.',
+                code: 'BOOKING_ALREADY_CHARGED',
+            });
+        }
+        if (!existing.sale_id) {
+            const sale = await db.query('SELECT transaction_id FROM sales WHERE transaction_id = $1 AND store_id = $2', [saleId, storeId]);
+            if (sale.rowCount === 0) return res.status(400).json({ message: 'That sale could not be found in this shop.' });
+        }
+
+        const result = await db.query(
+            `UPDATE room_bookings
+                SET status = 'checked_out',
+                    sale_id = COALESCE(sale_id, $3),
+                    checked_out_at = NOW(), updated_at = NOW()
+              WHERE id = $1 AND store_id = $2 AND status = 'checked_in' RETURNING *`,
+            [id, storeId, saleId || null],
+        );
+        if (result.rowCount === 0) {
+            // Somebody else checked them out between the read and the write.
+            const after = await db.query('SELECT * FROM room_bookings WHERE id = $1 AND store_id = $2', [id, storeId]);
+            if (after.rowCount === 0) return res.status(404).json({ message: 'That booking no longer exists.' });
+            if (after.rows[0].status === 'checked_out') return res.json(presentBooking(after.rows[0]));
+            return res.status(409).json({
+                message: 'This guest is not checked in, so they cannot be checked out.',
                 code: 'BOOKING_NOT_CHECKED_IN',
             });
         }
         const booking = result.rows[0];
-        auditService.log(req.user!, 'Guest Checked Out', `${booking.guest_name} out of ${booking.room_name}, settled by sale ${saleId}.`);
+        auditService.log(req.user!, 'Guest Checked Out',
+            `${booking.guest_name} out of ${booking.room_name}, paid by sale ${booking.sale_id}.`);
         res.json(presentBooking(booking));
     } catch (e: any) {
         console.error('[lodge] checkOut failed:', e.message);

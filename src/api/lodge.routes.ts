@@ -221,33 +221,11 @@ router.route('/bookings/:id')
  * /lodge/bookings/{id}/check-in:
  *   post:
  *     tags: [Lodge]
- *     summary: Check the guest in
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200: { description: The booking, now checked in }
- *       409: { description: Not waiting to be checked in }
- */
-// A booking sent from a phone is already holding the room; this is the desk
-// saying it has seen it. Declining is `cancel`, below, which frees the room.
-router.post('/bookings/:id/confirm', requirePermission('bookings:operate'), confirmBooking);
-router.post('/bookings/:id/check-in', requirePermission('bookings:operate'), checkIn);
-
-/**
- * @openapi
- * /lodge/bookings/{id}/check-out:
- *   post:
- *     tags: [Lodge]
- *     summary: Close the stay against the sale that settled it
+ *     summary: Check the guest in, against the sale that paid for the stay
  *     description: >
- *       The client posts the sale through POST /sales FIRST and brings its id
- *       here, exactly as settling an open bill does. Idempotent against the same
- *       sale id, so the call can be retried safely.
+ *       The guest pays on arrival. The client posts the sale through POST /sales
+ *       FIRST and brings its id here, exactly as settling an open bill does.
+ *       Idempotent against the same sale id, so the call can be retried safely.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -265,8 +243,44 @@ router.post('/bookings/:id/check-in', requirePermission('bookings:operate'), che
  *             properties:
  *               saleId: { type: string }
  *     responses:
+ *       200: { description: The booking, now checked in and paid }
+ *       400: { description: The sale is missing or not in this shop }
+ *       409: { description: Not waiting to be checked in, or already paid by another sale }
+ */
+// A booking sent from a phone is already holding the room; this is the desk
+// saying it has seen it. Declining is `cancel`, below, which frees the room.
+router.post('/bookings/:id/confirm', requirePermission('bookings:operate'), confirmBooking);
+router.post('/bookings/:id/check-in', requirePermission('bookings:operate'), checkIn);
+
+/**
+ * @openapi
+ * /lodge/bookings/{id}/check-out:
+ *   post:
+ *     tags: [Lodge]
+ *     summary: Check the guest out
+ *     description: >
+ *       The money moved at check-in, so this is a status flip and no sale is
+ *       posted. saleId is only needed for a stay that was checked in before the
+ *       lodge charged on arrival and so is in the room unpaid. Idempotent.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               saleId:
+ *                 type: string
+ *                 description: Only for a stay that is still unpaid.
+ *     responses:
  *       200: { description: The booking, now checked out }
- *       400: { description: The sale is not in this shop }
+ *       400: { description: The stay is unpaid, or the sale is not in this shop }
  *       409: { description: The guest is not checked in }
  */
 router.post('/bookings/:id/check-out', requirePermission('bookings:operate'), checkOut);
