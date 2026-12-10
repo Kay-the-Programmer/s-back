@@ -775,6 +775,32 @@ async function initializeDatabase() {
             'store_settings.override_thresholds',
         );
 
+        // Which report cards each role is shown, chosen by the OWNER.
+        //   { "staff": { "my_sales": true, "store_takings": false }, ... }
+        // NULL, and any key the owner has not touched, means "the catalogue
+        // default" (src/auth/reportCards.ts) — so every existing shop keeps
+        // behaving exactly as it did before this column existed, and a shop
+        // that never opens the screen never needs a row written.
+        await migrate(
+            `ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS role_report_cards JSONB;`,
+            'store_settings.role_report_cards',
+        );
+
+        // Who took the refund. The returns row recorded the till session but
+        // never the person, so "returns I processed" could not be answered and
+        // an owner could not see refunds by cashier — the audit log knew, but a
+        // report cannot be built out of parsed log prose. NULL on every existing
+        // row; for those, `cash_session_id` still attributes any refund taken at
+        // an open till (on 2026-12-10 that was 1 of 3 in production).
+        await migrate(
+            `ALTER TABLE returns ADD COLUMN IF NOT EXISTS processed_by_id TEXT;`,
+            'returns.processed_by_id',
+        );
+        await migrate(
+            `CREATE INDEX IF NOT EXISTS idx_returns_processed_by ON returns(store_id, processed_by_id);`,
+            'idx_returns_processed_by',
+        );
+
         // A document freezes the tax mode it was issued under alongside its rate,
         // so editing an old invoice cannot reprice it against a setting the store
         // has changed since.

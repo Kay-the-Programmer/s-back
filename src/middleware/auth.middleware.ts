@@ -3,6 +3,7 @@ import db from '../db_client';
 import express from 'express';
 import { User } from '../types';
 import { authorize, requirePermission, roleHasPermission, Role } from '../auth/rbac';
+import { deriveIsStoreOwner } from '../auth/ownership';
 import { tokenFromRequest } from '../auth/session-cookie';
 import { GRACE_DAYS } from '../services/plan-modules';
 
@@ -31,6 +32,7 @@ export const invalidateUserCache = (userId: string) => {
     userCache.delete(userId);
 };
 
+
 export const protect = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     // Either credential is accepted: the Authorization header (native clients,
     // tests, and web sessions signed in before cookies existed) or the httpOnly
@@ -58,7 +60,11 @@ export const protect = async (req: express.Request, res: express.Response, next:
                     SELECT u.id, u.name, u.email, u.role, u.phone, u.current_store_id, u.is_verified,
                            u.token_version,
                            s.status AS store_status,
-                           s.subscription_status, s.subscription_ends_at, s.subscription_plan
+                           s.subscription_status, s.subscription_ends_at, s.subscription_plan,
+                           -- Who owns the shop this person is standing in. The join
+                           -- is already here for the subscription fields, so knowing
+                           -- the owner costs nothing extra.
+                           s.owner_id
                     FROM users u
                     LEFT JOIN stores s ON u.current_store_id = s.id
                     WHERE u.id = $1
@@ -115,6 +121,7 @@ export const protect = async (req: express.Request, res: express.Response, next:
                 subscriptionStatus: dbUser.subscription_status,
                 subscriptionEndsAt: dbUser.subscription_ends_at,
                 subscriptionPlan: dbUser.subscription_plan,
+                isStoreOwner: deriveIsStoreOwner(dbUser),
             };
             req.user = user;
 
@@ -246,7 +253,8 @@ export const optionalProtect = async (req: express.Request, res: express.Respons
             const result = await db.query(`
                 SELECT u.id, u.name, u.email, u.role, u.phone, u.current_store_id, u.is_verified,
                        u.token_version,
-                       s.subscription_status, s.subscription_ends_at, s.subscription_plan
+                       s.subscription_status, s.subscription_ends_at, s.subscription_plan,
+                       s.owner_id
                 FROM users u
                 LEFT JOIN stores s ON u.current_store_id = s.id
                 WHERE u.id = $1
@@ -275,7 +283,8 @@ export const optionalProtect = async (req: express.Request, res: express.Respons
                     isVerified: dbUser.is_verified,
                     subscriptionStatus: dbUser.subscription_status,
                     subscriptionEndsAt: dbUser.subscription_ends_at,
-                    subscriptionPlan: dbUser.subscription_plan
+                    subscriptionPlan: dbUser.subscription_plan,
+                    isStoreOwner: deriveIsStoreOwner(dbUser)
                 } as any;
             }
         } catch (error) {

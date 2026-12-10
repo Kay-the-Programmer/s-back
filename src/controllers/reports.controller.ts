@@ -2,6 +2,20 @@ import express from 'express';
 import db from '../db_client';
 import { toCamelCase } from '../utils/helpers';
 import { LINE_REVENUE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
+import { roleHasPermission, Role } from '../auth/rbac';
+
+/**
+ * May this caller be shown cost, profit and margin?
+ *
+ * `reports:dashboard` is the permission that marks someone as entitled to the
+ * shop's money — an admin, an inventory manager or the platform operator. A
+ * cashier holds `sales:perform`, which is what gates the routes in this file,
+ * so WITHOUT this check a staff token could read per-product cost and margin
+ * for any date range. Nothing staff-facing asked for it, which is exactly why
+ * it went unnoticed: the line was drawn in the UI and not in the API.
+ */
+const canSeeMoney = (req: express.Request): boolean =>
+    roleHasPermission(req.user?.role as Role | undefined, 'reports:dashboard');
 
 export const getDashboardData = async (req: express.Request, res: express.Response) => {
     const { startDate, endDate, channel } = req.query as { startDate: string, endDate: string, channel?: string };
@@ -581,7 +595,12 @@ export const getProductSales = async (req: express.Request, res: express.Respons
         transactions: 'transaction_count',
         profit: 'profit',
     };
-    const sortBy = SORTS[req.query.sortBy as string] || SORTS.quantity;
+    // Sorting by profit is itself a disclosure: the ORDER of the rows reveals
+    // the ranking even when the numbers are withheld. A caller who may not see
+    // the figure is sorted by quantity instead.
+    const requestedSort = String(req.query.sortBy || '');
+    const sortKey = (requestedSort === 'profit' && !canSeeMoney(req)) ? 'quantity' : requestedSort;
+    const sortBy = SORTS[sortKey] || SORTS.quantity;
     const sortOrder = String(req.query.sortOrder).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
 
     try {
@@ -712,6 +731,15 @@ export const getProductSales = async (req: express.Request, res: express.Respons
             revenue: a.revenue + i.revenue,
             profit: a.profit + i.profit,
         }), { products: 0, quantity: 0, returnedQuantity: 0, revenue: 0, profit: 0 });
+
+        // The money columns are REMOVED from the response, not blanked to zero:
+        // a zero is a figure a client would render and a reader would believe.
+        // An absent key renders as nothing.
+        if (!canSeeMoney(req)) {
+            const { profit: _p, ...safeTotals } = totals;
+            const safeItems = items.map(({ cost: _c, profit: _pr, ...rest }) => rest);
+            return res.status(200).json({ items: safeItems, totals: safeTotals, startDate, endDate });
+        }
 
         res.status(200).json({ items, totals, startDate, endDate });
     } catch (error) {

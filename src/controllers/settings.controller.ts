@@ -6,6 +6,91 @@ import { toCamelCase } from '../utils/helpers';
 import { isModuleEnabled, MODULES } from '../services/entitlements.service';
 import { resolveSenderIdRequest, sanitizeDisplayName } from '../services/sms-branding';
 
+/**
+ * `role_report_cards` is served by GET /settings/role-reports, never here.
+ *
+ * Every role holds `settings:read`, so leaving it in this payload would show a
+ * cashier the owner's whole per-role configuration; and a client that read it
+ * here could echo it back into PUT /settings, which does not understand the
+ * field. See role-reports.controller.ts.
+ */
+const withoutRoleReportCards = <T extends Record<string, any>>(row: T) => {
+    const { role_report_cards: _withheld, ...rest } = row;
+    return rest;
+};
+
+/**
+ * Create this store's settings row with the product defaults, if it has none,
+ * and return it either way.
+ *
+ * The ONE place that knows which `store_settings` columns are NOT NULL. It was
+ * inline in `getSettings`, so the first other caller that needed a row to exist
+ * hand-rolled a shorter INSERT and died on `tax_rate`. Anything that needs to
+ * write a single setting on a shop that has never opened Settings should call
+ * this first.
+ */
+export const ensureStoreSettingsRow = async (storeId: string): Promise<any> => {
+    const existing = await db.query('SELECT * FROM store_settings WHERE store_id = $1', [storeId]);
+    if (existing.rowCount) return existing.rows[0];
+    // Pull the store name from the stores table so Settings reflects the name
+    // the shop registered under.
+    const storeRes = await db.query('SELECT name FROM stores WHERE id = $1', [storeId]);
+    const registeredStoreName: string = storeRes.rows?.[0]?.name || 'My Store';
+
+        const defaults: Partial<StoreSettings> = {
+        name: registeredStoreName,
+        address: '',
+        phone: '',
+        email: '',
+        website: '',
+        taxRate: 0,
+        currency: { symbol: '$', code: 'USD', position: 'before' },
+        receiptMessage: '',
+        lowStockThreshold: 5,
+        skuPrefix: 'SKU-',
+        enableStoreCredit: false,
+        paymentMethods: [
+        { id: 'cash', name: 'CASH' },
+        { id: 'airtel', name: 'AIRTEL' },
+        { id: 'mtn', name: 'MTN' }
+        ],
+        supplierPaymentMethods: [
+        { id: 'cash', name: 'CASH' },
+        { id: 'airtel', name: 'AIRTEL' },
+        { id: 'mtn', name: 'MTN' }
+        ],
+        lencoPublicKey: '',
+        lencoSecretKey: ''
+        };
+        const insert = await db.query(
+        `INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, sms_display_name)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         RETURNING *;`,
+        [
+        storeId,
+        defaults.name,
+        defaults.address,
+        defaults.phone,
+        defaults.email,
+        defaults.website,
+        defaults.taxRate,
+        JSON.stringify(defaults.currency),
+        defaults.receiptMessage,
+        defaults.lowStockThreshold,
+        defaults.skuPrefix,
+        defaults.enableStoreCredit,
+        JSON.stringify(defaults.paymentMethods),
+        JSON.stringify(defaults.supplierPaymentMethods),
+        defaults.lencoPublicKey,
+        defaults.lencoSecretKey,
+        // So a store's very first SMS already says who it is from,
+        // rather than waiting for the next server boot to backfill.
+        registeredStoreName.trim().slice(0, 20) || 'Store'
+        ]
+        );
+    return insert.rows[0];
+};
+
 export const getSettings = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = (req as any).tenant?.storeId;
@@ -35,62 +120,7 @@ export const getSettings = async (req: express.Request, res: express.Response) =
             [storeId],
         );
         if (result.rowCount === 0) {
-            // Create default settings for this store on first access
-            // Pull store name from the stores table so the Settings module reflects the registered store name
-            const storeRes = await db.query('SELECT name FROM stores WHERE id = $1', [storeId]);
-            const registeredStoreName: string = storeRes.rows?.[0]?.name || 'My Store';
-
-            const defaults: Partial<StoreSettings> = {
-                name: registeredStoreName,
-                address: '',
-                phone: '',
-                email: '',
-                website: '',
-                taxRate: 0,
-                currency: { symbol: '$', code: 'USD', position: 'before' },
-                receiptMessage: '',
-                lowStockThreshold: 5,
-                skuPrefix: 'SKU-',
-                enableStoreCredit: false,
-                paymentMethods: [
-                    { id: 'cash', name: 'CASH' },
-                    { id: 'airtel', name: 'AIRTEL' },
-                    { id: 'mtn', name: 'MTN' }
-                ],
-                supplierPaymentMethods: [
-                    { id: 'cash', name: 'CASH' },
-                    { id: 'airtel', name: 'AIRTEL' },
-                    { id: 'mtn', name: 'MTN' }
-                ],
-                lencoPublicKey: '',
-                lencoSecretKey: ''
-            };
-            const insert = await db.query(
-                `INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, sms_display_name)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-                 RETURNING *;`,
-                [
-                    storeId,
-                    defaults.name,
-                    defaults.address,
-                    defaults.phone,
-                    defaults.email,
-                    defaults.website,
-                    defaults.taxRate,
-                    JSON.stringify(defaults.currency),
-                    defaults.receiptMessage,
-                    defaults.lowStockThreshold,
-                    defaults.skuPrefix,
-                    defaults.enableStoreCredit,
-                    JSON.stringify(defaults.paymentMethods),
-                    JSON.stringify(defaults.supplierPaymentMethods),
-                    defaults.lencoPublicKey,
-                    defaults.lencoSecretKey,
-                    // So a store's very first SMS already says who it is from,
-                    // rather than waiting for the next server boot to backfill.
-                    registeredStoreName.trim().slice(0, 20) || 'Store'
-                ]
-            );
+            const created = await ensureStoreSettingsRow(storeId);
             // The tier comes along on the first read too, for the same reason
             // as on the read below: without it the client locks every paid
             // capability on a shop that has just opened Settings.
@@ -98,15 +128,15 @@ export const getSettings = async (req: express.Request, res: express.Response) =
                 'SELECT business_types, subscription_plan, subscription_status FROM stores WHERE id = $1',
                 [storeId],
             );
-            return res.status(200).json(toCamelCase({
-                ...insert.rows[0],
+            return res.status(200).json(toCamelCase(withoutRoleReportCards({
+                ...created,
                 business_types: firstStore.rows[0]?.business_types ?? [],
                 subscription_plan: firstStore.rows[0]?.subscription_plan ?? null,
                 subscription_status: firstStore.rows[0]?.subscription_status ?? null,
-            }));
+            })));
         }
 
-        res.status(200).json(toCamelCase(result.rows[0]));
+        res.status(200).json(toCamelCase(withoutRoleReportCards(result.rows[0])));
     } catch (error) {
         console.error("Error fetching settings:", error);
         res.status(500).json({ message: "Error fetching settings" });

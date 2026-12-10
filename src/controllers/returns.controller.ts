@@ -184,8 +184,13 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         const cashSessionId = await findOpenSessionId(storeId, req.user?.id);
 
         const returnResult = await client.query(
-            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
-            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, Number(refundAmount) || 0), storeId, cashSessionId]
+            // `processed_by_id` records WHO took the refund, the way
+            // `sales.attended_by_id` records who took the sale. Without it a
+            // cashier's own refunds, and an owner's refunds-by-cashier, could
+            // only be guessed from the till session the refund happened to be
+            // part of.
+            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id, processed_by_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *',
+            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, Number(refundAmount) || 0), storeId, cashSessionId, req.user?.id || null]
         );
         const newReturn = toCamelCase(returnResult.rows[0]);
 

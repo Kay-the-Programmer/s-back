@@ -251,6 +251,33 @@ export const requireAnyPermission = (...permissions: Permission[]) =>
     };
 
 /**
+ * Gate a route on OWNING the current shop, not merely holding `admin` in it.
+ *
+ * For the handful of decisions that are the proprietor's alone — today, which
+ * report cards each role is shown. `req.user.isStoreOwner` is derived per
+ * request in `protect` from `stores.owner_id`; it is never read from a client,
+ * so this cannot be spoofed by sending a flag.
+ *
+ * Deliberately narrow. Billing, store deletion and team management remain
+ * `adminOnly`, because widening those is a separate decision with its own
+ * migration of expectations — see `salepilot/ROLE_REPORTS_PLAN.md` Part 2.5.
+ */
+export const requireStoreOwner = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+) => {
+    if (!req.user) return unauthenticated(res);
+    if (!req.user.isStoreOwner) {
+        return forbidden(
+            res,
+            'Only the shop owner can change this.',
+        );
+    }
+    next();
+};
+
+/**
  * Gate a route on identity (role membership). Prefer `requirePermission` for
  * capability checks; use this only for genuinely role-scoped surfaces.
  */

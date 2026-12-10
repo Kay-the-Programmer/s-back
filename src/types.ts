@@ -61,6 +61,17 @@ export interface User {
   subscriptionStatus?: 'trial' | 'active' | 'past_due' | 'canceled';
   subscriptionEndsAt?: string;
   subscriptionPlan?: string;
+  /**
+   * Does this person OWN the shop they are currently in, as opposed to merely
+   * holding `admin` in it? Derived per request from `stores.owner_id`; never
+   * stored on the user and never accepted from a client.
+   *
+   * The distinction did not exist anywhere outside one guard before this: a
+   * second admin was indistinguishable from the owner in every client and in
+   * every API check but store switching. Production has shops where a shop
+   * assistant was given an admin account, so it is not hypothetical.
+   */
+  isStoreOwner?: boolean;
 }
 
 export interface CartItem {

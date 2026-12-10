@@ -48,7 +48,8 @@
     "test:capabilities": "node tests/store-capabilities.test.mjs",
     "test:qr-rooms": "node tests/qr-rooms-rewards.test.mjs",
     "test:untracked": "node tests/untracked-cost.test.mjs",
-    "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs"
+    "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs",
+    "test:scorecard": "node tests/scorecard.test.mjs"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

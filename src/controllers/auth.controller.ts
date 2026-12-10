@@ -5,6 +5,7 @@ import { User } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import express from 'express';
 import { invalidateUserCache } from '../middleware/auth.middleware';
+import { deriveIsStoreOwner } from '../auth/ownership';
 import { revokeUserSessions } from '../services/session.service';
 import { setSessionCookies, clearSessionCookies } from '../auth/session-cookie';
 import { signInWithEmailAndPassword, signInWithPhoneNumber } from "firebase/auth";
@@ -60,7 +61,10 @@ export const loginUser = async (req: express.Request, res: express.Response) => 
         }
         const normEmail = String(email).toLowerCase();
         const result = await db.query(`
-            SELECT u.*, s.status AS store_status, s.subscription_status, s.subscription_ends_at, s.subscription_plan
+            SELECT u.*, s.status AS store_status, s.subscription_status, s.subscription_ends_at, s.subscription_plan,
+                   -- Who owns this shop. u.* is the users row, so the owner has
+                   -- to be selected explicitly off the join.
+                   s.owner_id
             FROM users u
             LEFT JOIN stores s ON u.current_store_id = s.id 
             WHERE u.email = $1
@@ -105,6 +109,9 @@ export const loginUser = async (req: express.Request, res: express.Response) => 
                 subscription_status: user.subscription_status,
                 subscription_ends_at: user.subscription_ends_at,
                 subscription_plan: user.subscription_plan,
+                // Whether this person owns the shop or merely holds admin in it.
+                // Clients render the owner-only switches read-only without it.
+                is_store_owner: deriveIsStoreOwner(user),
                 // Still in the body: the Flutter till, the mobile apps and the
                 // test suites all read it from here, and a browser client is
                 // free to ignore it now that the cookie carries the session.
@@ -595,7 +602,10 @@ export const googleLogin = async (req: express.Request, res: express.Response) =
 
         // Check if user exists
         const result = await db.query(`
-            SELECT u.*, s.status AS store_status, s.subscription_status, s.subscription_ends_at, s.subscription_plan
+            SELECT u.*, s.status AS store_status, s.subscription_status, s.subscription_ends_at, s.subscription_plan,
+                   -- Who owns this shop. u.* is the users row, so the owner has
+                   -- to be selected explicitly off the join.
+                   s.owner_id
             FROM users u
             LEFT JOIN stores s ON u.current_store_id = s.id 
             WHERE u.email = $1
@@ -670,6 +680,9 @@ export const googleLogin = async (req: express.Request, res: express.Response) =
             subscription_status: user.subscription_status ?? null,
             subscription_ends_at: user.subscription_ends_at ?? null,
             subscription_plan: user.subscription_plan ?? null,
+            // Same as the password login returns. A brand-new Google account has
+            // no shop yet, so this is false until they register one.
+            is_store_owner: deriveIsStoreOwner(user),
         });
         return res.json(userResponse);
 

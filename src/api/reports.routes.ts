@@ -1,6 +1,8 @@
 import express from 'express';
 import { getDashboardData, getDailySalesWithProducts, getProductSales, getPersonalUseAdjustments } from '../controllers/reports.controller';
 import { protect, canManageInventory, canPerformSales } from '../middleware/auth.middleware';
+import { requirePermission, requireAnyPermission } from '../auth/rbac';
+import { getScorecard, getByCashier } from '../controllers/scorecard.controller';
 // No entitlement gate here on purpose. Product sales and personal-use
 // adjustments used to sit behind the `advanced_reports` add-on; they are how a
 // shopkeeper sees their true margin, which is how the product proves it is
@@ -99,5 +101,72 @@ router.get('/product-sales', protect, canPerformSales, getProductSales);
  *         description: Personal use adjustment records
  */
 router.get('/personal-use', protect, canManageInventory, getPersonalUseAdjustments);
+
+/**
+ * @openapi
+ * /reports/scorecard:
+ *   get:
+ *     tags: [Reports]
+ *     summary: The figures the signed-in role is allowed to see
+ *     description: >
+ *       The narrow counterpart to /reports/dashboard. Returns only the metric
+ *       keys the caller's role permits and the shop owner has switched on, so a
+ *       cashier gets their own shift and never cost, profit or margin.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: startDate
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: endDate
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: The resolved card list and the metrics for those cards
+ */
+// `reports:sales` (staff) OR `reports:dashboard` (admin, inventory manager):
+// anyone who may read a report at all gets a 200 here. What they actually
+// receive is decided inside, per card. A 403 was the bug this fixes.
+router.get(
+    '/scorecard',
+    protect,
+    requireAnyPermission('reports:sales', 'reports:dashboard'),
+    getScorecard,
+);
+
+/**
+ * @openapi
+ * /reports/by-cashier:
+ *   get:
+ *     tags: [Reports]
+ *     summary: Takings, baskets, discounts and refunds per person
+ *     description: >
+ *       The owner's half of the scorecard aggregation. Carries no profit or
+ *       margin by design. Requires reports:dashboard, so a cashier cannot read
+ *       their colleagues' figures.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: startDate
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: endDate
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: One row per person who rang up a sale in the period
+ */
+router.get(
+    '/by-cashier',
+    protect,
+    requirePermission('reports:dashboard'),
+    getByCashier,
+);
 
 export default router;
