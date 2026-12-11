@@ -1,6 +1,6 @@
 
 import express from 'express';
-import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact } from '../controllers/whatsapp.controller';
+import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact, getPublicSupportContact } from '../controllers/whatsapp.controller';
 import { getCampaigns, postCampaign, patchCampaignStatus, removeCampaign, runCampaign } from '../controllers/whatsapp-campaign.controller';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 
@@ -35,6 +35,22 @@ const router = express.Router();
  */
 router.get('/webhook', verifyWebhook);
 router.post('/webhook', handleWebhook);
+
+/**
+ * @openapi
+ * /whatsapp/support-contact/public:
+ *   get:
+ *     tags: [WhatsApp]
+ *     summary: The support number, for people who cannot log in
+ *     description: >
+ *       Deliberately unauthenticated and deliberately narrow — it answers with
+ *       the support phone and greeting and nothing else. Someone locked out of
+ *       their shop still has to be able to reach us.
+ *     responses:
+ *       200: { description: The support phone and greeting }
+ *       404: { description: No support contact configured }
+ */
+router.get('/support-contact/public', getPublicSupportContact);
 
 // All routes below require authentication
 router.use(protect);

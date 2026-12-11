@@ -415,6 +415,33 @@ export const getMessageHistory = async (req: express.Request, res: express.Respo
     }
 };
 
+/**
+ * GET /api/whatsapp/support-contact/public  — no authentication.
+ *
+ * The person who most needs to reach support is the one who cannot get in:
+ * locked out, unverified, or not yet a customer. The authenticated version of
+ * this endpoint cannot serve them, and it also returns `phone_number_id` and
+ * `webhook_verify_token`, which must never reach an anonymous browser — hence
+ * a separate handler that can only ever answer with the two things a person
+ * needs in order to ask us for help.
+ */
+export const getPublicSupportContact = async (_req: express.Request, res: express.Response) => {
+    try {
+        const result = await db.query(
+            'SELECT display_phone_number, greeting_message FROM whatsapp_config WHERE store_id = $1',
+            ['system'],
+        );
+        const config = result.rows[0];
+        if (!config?.display_phone_number) {
+            return res.status(404).json({ message: 'Support contact not configured' });
+        }
+        res.json({ phone: config.display_phone_number, message: config.greeting_message });
+    } catch (error) {
+        console.error('Error fetching public support contact:', error);
+        res.status(500).json({ message: 'Failed to load support contact' });
+    }
+};
+
 export const getSupportContact = async (req: express.Request, res: express.Response) => {
     try {
         // Fetch config for the SYSTEM store (superadmin support)
