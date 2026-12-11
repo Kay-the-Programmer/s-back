@@ -7,8 +7,9 @@ on:
 
 jobs:
   test:
-    name: Typecheck + financial invariants
+    name: Typecheck + full backend suite
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -30,6 +31,11 @@ jobs:
       JWT_SECRET: ci-only-secret
       DB_SSL: 'false'
       PORT: '5000'
+      API_URL: http://localhost:5000/api
+      # The suites sign in as the superadmin for the platform-level checks.
+      # Throwaway values for a throwaway database - not secrets.
+      SUPERADMIN_EMAIL: ci-superadmin@example.test
+      SUPERADMIN_PASSWORD: ci-only-password
 
     steps:
       - uses: actions/checkout@v4
@@ -48,23 +54,43 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Boot backend against the service database
+      # No new critical advisory may land without somebody deciding to accept
+      # it. Deliberately only `critical`: the current tree carries highs that
+      # need semver-major bumps, so gating on high would be red from day one
+      # and would train everyone to ignore this job.
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=critical
+
+      # Boot and test in ONE step. A server started in an earlier step is not
+      # guaranteed to still be running in a later one, and the whole suite
+      # depends on it being up.
+      #
+      # The database starts empty, which is the point: a guarded migration
+      # that only runs when a table already exists is invisible on a
+      # long-lived dev database and breaks every fresh deployment. That is
+      # exactly how payments.webhook_processed_at went missing.
+      - name: Boot backend and run every suite
         run: |
           node dist/index.js > server.log 2>&1 &
+          echo $! > server.pid
           for i in $(seq 1 45); do
             if curl -sf http://localhost:5000/api/health > /dev/null 2>&1; then
               echo "backend up after ~$((i*2))s"
-              exit 0
+              break
+            fi
+            if [ "$i" = "45" ]; then
+              echo "backend failed to start"
+              tail -80 server.log
+              exit 1
             fi
             sleep 2
           done
-          echo "backend failed to start"
-          tail -80 server.log
-          exit 1
-
-      - name: Financial invariants
-        run: npm run test:financial
+          # Steps run under `bash -e`, so a bare failing command would abort
+          # here and skip the cleanup. Capture the status instead.
+          npm run test:all && status=0 || status=$?
+          kill "$(cat server.pid)" 2>/dev/null || true
+          exit $status
 
       - name: Server log (on failure)
         if: failure()
-        run: tail -120 server.log || true
+        run: tail -200 server.log || true

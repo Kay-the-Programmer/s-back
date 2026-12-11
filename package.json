@@ -54,7 +54,8 @@
     "test:agent-e2e": "node tests/agent-e2e.test.mjs",
     "test:zra": "node tests/zra-bridge.test.mjs",
     "test:lenco-webhook": "npm run build && node tests/lenco-webhook.test.mjs",
-    "test:errors": "npm run build && node tests/error-reporting.test.mjs"
+    "test:errors": "npm run build && node tests/error-reporting.test.mjs",
+    "test:all": "node scripts/run-all-tests.mjs"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

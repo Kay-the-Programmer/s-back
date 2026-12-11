@@ -654,11 +654,17 @@ async function initializeDatabase() {
                 amount DECIMAL(10,2) NOT NULL,
                 method TEXT NOT NULL,
                 reference TEXT,
-                store_id TEXT
+                store_id TEXT,
+                -- Must be declared here as well as in the Phase A migration
+                -- above: that one is guarded on the payments table already
+                -- existing, so on a brand-new database it is skipped and the
+                -- column would never be created at all.
+                webhook_processed_at TIMESTAMPTZ
             );
         `);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_payments_store_id ON payments(store_id);`);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_payments_store_id_date ON payments(store_id, date);`);
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_payments_reference ON payments(reference);`);
         // Configurable transactional email templates (platform-wide, superadmin-owned).
         // Drives the automated email engine — see services/email-template.service.ts.
         await client.query(`
