@@ -58,12 +58,25 @@ const sendViaBrevo = async (to: string, subject: string, html: string, text?: st
 // ─── Transport 2: SMTP (nodemailer) ────────────────────────────────────────────
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Say this once at boot. Finding out that mail is unconfigured only when the
-// first real customer tries to register is finding out too late.
-if (isProduction && !process.env.BREVO_API_KEY
+// Say this once at boot, in EVERY environment, and name NODE_ENV while doing
+// it. Two reasons it is not gated on production:
+//
+//   - Finding out that mail is unconfigured when the first real customer tries
+//     to register is finding out too late.
+//   - Whether this process considers itself production decides whether
+//     sendEmail reports failure honestly or keeps the console fallback, and
+//     the compose file that actually runs on the server is NOT the one in this
+//     repo (see deploy/pull-and-rebuild.sh), so that value cannot be confirmed
+//     by reading the source. Printing it means one line of the boot log
+//     answers both questions.
+if (!process.env.BREVO_API_KEY
     && (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS)) {
-    console.error('[email] No email transport is configured (BREVO_API_KEY, or SMTP_HOST/USER/PASS). '
-        + 'Registration, email verification and password resets will all fail until one is set.');
+    const consequence = isProduction
+        ? 'Registration, email verification and password resets will ALL FAIL until one is set'
+        : 'Emails will be printed to this console instead of being sent';
+    const line = `[email] No transport configured (BREVO_API_KEY, or SMTP_HOST/USER/PASS). `
+        + `NODE_ENV=${process.env.NODE_ENV ?? 'unset'}. ${consequence}.`;
+    if (isProduction) console.error(line); else console.warn(line);
 }
 
 const getTransporter = () => {

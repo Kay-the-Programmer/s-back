@@ -219,18 +219,45 @@ and an opaque user id. That is enforced in `src/observability/sentry.ts` and
 Phase 6 says how to set these up. This phase is about confirming they actually
 happened, because every one of them fails silently. Run these **on the VM**.
 
+> **Read these off the LIVE container, not off this repo.** The
+> `docker-compose.prod.yml` in `s-back/` is **not** what runs on the server —
+> the live stack is in the parent directory, its backend service is called
+> `backend`, and it reads `~/salepilot/.env.production`. The repo's copy
+> declares `s-back` and nothing uses it. It is easy to "verify" a setting in
+> the wrong file, so start here:
+>
+> ```bash
+> sudo docker inspect salepilot-backend \
+>   --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+> sudo docker inspect salepilot-backend --format '{{json .Config.Env}}' | tr ',' '\n' | grep -E "NODE_ENV|DB_SSL"
+> ```
+>
+> `NODE_ENV=production` is load-bearing: it decides whether demo data is
+> seeded, whether `sendEmail` reports a failure honestly instead of printing
+> the message, and (with `DB_SSL=false`) whether the database connects at all.
+> The boot log now prints the value it sees — see check 1.
+
 **1. Email must work, or nobody can sign up.** Verification is enforced at
 registration, so with no transport configured a new shop registers, is told to
 check its inbox, and waits forever. The server now says so at boot and the
 registration response says `emailSent: false`, but the cure is configuration:
 
 ```bash
-docker compose -f docker-compose.prod.yml logs s-back | grep -i "no email transport"
+sudo docker logs salepilot-backend 2>&1 | grep -i "No transport configured"
 ```
-Any output means mail is NOT configured — set `BREVO_API_KEY` (preferred: works
-where outbound SMTP is blocked) or `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`, then
-redeploy. The real test is to register a throwaway account on the live site and
-watch for the code.
+That line prints in every environment and names the `NODE_ENV` it saw, so it
+answers both questions at once:
+
+- `NODE_ENV=production` + the line present → mail is NOT configured and
+  **registration cannot complete**. Set `BREVO_API_KEY` (preferred: it works
+  where outbound SMTP is blocked) or `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`.
+- `NODE_ENV=unset` (or anything but `production`) → a second, separate
+  problem: the container does not think it is production, so it will seed demo
+  data and print verification codes to the log instead of reporting failure.
+- No line at all → a transport is configured. Good.
+
+The real test is to register a throwaway account on the live site and watch for
+the code to arrive.
 
 **2. Backups must be running, and be somewhere other than this VM.**
 ```bash
@@ -268,7 +295,7 @@ a phone call.
 **5. Error tracking only works once `SENTRY_DSN` is set.** The code is wired and
 scrubs PII at source, but it reports nothing while the variable is empty:
 ```bash
-docker compose -f docker-compose.prod.yml logs s-back | grep -i "SENTRY_DSN not set"
+sudo docker logs salepilot-backend 2>&1 | grep -i "SENTRY_DSN not set"
 ```
 
 ## Redeploys after go-live (git-based)
