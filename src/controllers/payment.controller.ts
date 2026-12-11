@@ -1,9 +1,7 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import LencoService from '../services/lenco.service';
 import db from '../db_client';
-import { toCamelCase } from '../utils/helpers';
-import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
 
 /**
  * Helper to fetch store's Lenco secret key
@@ -109,85 +107,215 @@ export const getBanks = async (req: Request, res: Response, next: NextFunction) 
 };
 
 /**
+ * Is this webhook body really from Lenco?
+ *
+ * An HMAC over the exact bytes we received (`rawBody`, captured in `index.ts`)
+ * compared against the signature header, in constant time. This is defence in
+ * depth and NOT the thing that makes the handler safe: the authority for
+ * "this was paid" is the call back to Lenco in `handleLencoWebhook`, which
+ * happens whether or not a secret is configured.
+ *
+ * With `LENCO_WEBHOOK_SECRET` unset the check is skipped, because a wrong
+ * guess at the header name would reject genuine payments. Set the secret from
+ * the Lenco dashboard and confirm the header name it signs with; until then
+ * the callback alone carries the weight.
+ */
+const webhookSignatureState = (req: Request): 'ok' | 'bad' | 'unchecked' => {
+    const secret = process.env.LENCO_WEBHOOK_SECRET;
+    if (!secret) return 'unchecked';
+
+    const header = (req.headers['x-lenco-signature']
+        || req.headers['x-lenco-webhook-signature']
+        || req.headers['verif-hash']) as string | undefined;
+    const raw: Buffer | undefined = (req as any).rawBody;
+    if (!header || !raw) return 'bad';
+
+    const expected = crypto.createHmac('sha256', secret).update(raw).digest('hex');
+    const given = Buffer.from(String(header).trim().toLowerCase(), 'utf8');
+    const mine = Buffer.from(expected, 'utf8');
+    if (given.length !== mine.length) return 'bad';
+    return crypto.timingSafeEqual(given, mine) ? 'ok' : 'bad';
+};
+
+/**
  * Handle Lenco Webhook
  * POST /api/payments/lenco/webhook
+ *
+ * This endpoint is unauthenticated — it has to be, Lenco calls it — so every
+ * number in the request body is a CLAIM from an unknown caller, including the
+ * reference and the amount. The customer paying for a sale holds its
+ * reference, so a body that said `collection.successful` used to be enough to
+ * mark that sale paid without any money moving. It is not enough now:
+ *
+ *  1. If a webhook secret is configured, the signature must match the bytes.
+ *  2. The reference must name a payment we are actually waiting on.
+ *  3. We ask LENCO whether it collected, over our own authenticated channel,
+ *     and credit the amount LENCO reports — never the amount in the body.
+ *  4. The payment row is CLAIMED before the sale is credited, so a replayed
+ *     webhook (Lenco retries until it gets a 2xx) cannot credit twice.
+ *
+ * Status codes are chosen for the retry they provoke: 200 means "settled, do
+ * not send this again", 503 means "we could not establish the truth, come
+ * back" — a payment we cannot verify right now must never be silently dropped
+ * NOR silently credited.
  */
 export const handleLencoWebhook = async (req: Request, res: Response, next: NextFunction) => {
-    const client = await db._pool.connect();
+    const payload = req.body || {};
+    const reference: unknown = payload?.data?.reference;
+
     try {
-        const payload = req.body;
-        console.log('Received Lenco Webhook:', JSON.stringify(payload, null, 2));
+        // ─── 1. Is the caller plausibly Lenco? ───────────────────────────────
+        if (webhookSignatureState(req) === 'bad') {
+            console.warn('Lenco webhook REJECTED: signature mismatch');
+            res.status(401).json({ status: false, message: 'Invalid signature' });
+            return;
+        }
 
-        // Lenco recommends verifying the payload signature in production. 
-        // For now, we'll process it and potentially verify with a status check if needed.
+        if (payload.event !== 'collection.successful') {
+            res.status(200).json({ status: true, message: 'Ignored (not a collection)' });
+            return;
+        }
+        if (typeof reference !== 'string' || !reference.trim()) {
+            res.status(200).json({ status: true, message: 'Ignored (no reference)' });
+            return;
+        }
 
-        if (payload.event === 'collection.successful') {
-            const { reference, amount, currency } = payload.data;
+        // ─── 2. Does this reference name a payment we are waiting on? ───────
+        // A plain read: no money moves here, and holding a transaction open
+        // across the network call below would pin a row for the round trip.
+        const found = await db.query(
+            `SELECT p.sale_id, p.store_id, p.amount, p.webhook_processed_at
+               FROM payments p
+               JOIN sales s ON p.sale_id = s.transaction_id
+              WHERE p.reference = $1`,
+            [reference],
+        );
+        if (found.rowCount === 0) {
+            console.warn(`Lenco webhook: no payment found for reference ${reference}`);
+            res.status(200).json({ status: true, message: 'Processed (no matching sale)' });
+            return;
+        }
+        const row = found.rows[0];
+        if (row.webhook_processed_at) {
+            res.status(200).json({ status: true, message: 'Already processed' });
+            return;
+        }
 
-            await client.query('BEGIN');
+        // ─── 3. Ask Lenco. The body is a claim; this is the fact. ───────────
+        let collected: number;
+        let currency: string | undefined;
+        try {
+            const storeKey = row.store_id ? await getStoreLencoKey(row.store_id) : undefined;
+            const verified = await LencoService.verifyTransaction(reference, storeKey);
+            const lencoStatus = verified?.data?.status;
 
-            // 1. Find the payment and sale associated with this reference
-            const paymentResult = await client.query(
-                'SELECT p.*, s.total, s.amount_paid, s.customer_id FROM payments p JOIN sales s ON p.sale_id = s.transaction_id WHERE p.reference = $1',
-                [reference]
-            );
-
-            if (paymentResult.rowCount === 0) {
-                console.warn(`Webhook: No payment found for reference ${reference}`);
-                await client.query('ROLLBACK');
-                res.status(200).json({ status: true, message: 'Processed (no matching sale)' });
+            if (!verified?.status || lencoStatus !== 'successful') {
+                // 'failed' is final, so stop the retries. Anything else
+                // (pending, sent, otp-required) may yet settle: ask to be
+                // called again rather than dropping a real payment.
+                const settledFailed = lencoStatus === 'failed';
+                console.warn(
+                    `Lenco webhook: ${reference} claimed successful but Lenco says "${lencoStatus || 'unknown'}"`,
+                );
+                res.status(settledFailed ? 200 : 503).json({
+                    status: false,
+                    message: `Not credited — Lenco reports "${lencoStatus || 'unknown'}"`,
+                });
                 return;
             }
 
-            const payment = toCamelCase(paymentResult.rows[0]);
+            collected = Number(verified.data?.amount);
+            currency = verified.data?.currency;
+        } catch (verifyErr: any) {
+            // Unreachable, unauthenticated, or unknown reference at Lenco. We
+            // do not know that this was paid, so we do not say that it was.
+            console.error(
+                `Lenco webhook: could not verify ${reference} —`,
+                verifyErr?.message || verifyErr,
+            );
+            res.status(503).json({ status: false, message: 'Could not verify with Lenco' });
+            return;
+        }
 
-            // 2. If already paid, skip
-            if (payment.amount >= payment.total && payment.amountPaid >= payment.total) {
+        if (!Number.isFinite(collected) || collected <= 0) {
+            console.warn(`Lenco webhook: ${reference} verified but amount was ${collected}`);
+            res.status(200).json({ status: true, message: 'Processed (no amount to credit)' });
+            return;
+        }
+        if (Number(row.amount) && Math.abs(Number(row.amount) - collected) > 0.009) {
+            // Not a reason to refuse — the customer paid what they paid — but
+            // the till expected something else and someone should see that.
+            console.warn(
+                `Lenco webhook: ${reference} expected ${row.amount} but Lenco collected ${collected}`,
+            );
+        }
+
+        // ─── 4. Claim the payment, then credit the sale. Once. ──────────────
+        const client = await db._pool.connect();
+        try {
+            await client.query('BEGIN');
+
+            // The claim IS the idempotency guard: whichever concurrent webhook
+            // updates this row first owns the credit, and the loser sees 0 rows.
+            const claim = await client.query(
+                `UPDATE payments
+                    SET webhook_processed_at = NOW()
+                  WHERE reference = $1 AND webhook_processed_at IS NULL
+                  RETURNING sale_id`,
+                [reference],
+            );
+            if (claim.rowCount === 0) {
                 await client.query('ROLLBACK');
                 res.status(200).json({ status: true, message: 'Already processed' });
                 return;
             }
 
-            // 3. Update the sale status
-            const newAmountPaid = Number(payment.amountPaid) + Number(amount);
-            const newPaymentStatus = newAmountPaid >= Number(payment.total) ? 'paid' : 'partially_paid';
-
-            await client.query(
-                'UPDATE sales SET amount_paid = $1, payment_status = $2 WHERE transaction_id = $3',
-                [newAmountPaid, newPaymentStatus, payment.saleId]
+            // Computed from the row's own current value inside the statement,
+            // so two credits to one sale cannot read the same stale balance.
+            const credited = await client.query(
+                `UPDATE sales
+                    SET amount_paid = COALESCE(amount_paid, 0) + $2,
+                        payment_status = CASE
+                            WHEN COALESCE(amount_paid, 0) + $2 >= total THEN 'paid'
+                            ELSE 'partially_paid'
+                        END
+                  WHERE transaction_id = $1
+                  RETURNING amount_paid, total, payment_status`,
+                [row.sale_id, collected],
             );
-
-            // 4. Log audit and accounting if needed 
-            // (Note: This might be redundant if the user also clicks 'verify' on frontend, 
-            // but webhook is the ultimate source of truth)
 
             await client.query('COMMIT');
 
-            // --- Push Notification for Successful Payment ---
+            const after = credited.rows[0] || {};
+            console.log(
+                `Lenco webhook: credited ${collected} ${currency || 'ZMW'} to sale ${row.sale_id} `
+                + `(${after.amount_paid}/${after.total}, ${after.payment_status})`,
+            );
+
+            // ─── Tell the shop, best effort ───
             try {
                 const { pushService } = await import('../services/push.service');
-                const storeId = (payment as any).store_id || (req as any).tenant?.storeId || (req as any).user?.currentStoreId;
-                if (storeId) {
-                    await pushService.sendToStore(storeId, {
+                if (row.store_id) {
+                    await pushService.sendToStore(row.store_id, {
                         title: 'Payment Received! 💰',
-                        body: `Success! Received ${amount} ${currency || 'ZMW'} for Sale ID ${payment.saleId}.`,
-                        url: `/sales/history`
+                        body: `Success! Received ${collected} ${currency || 'ZMW'} for Sale ID ${row.sale_id}.`,
+                        url: `/sales/history`,
                     });
                 }
             } catch (pushErr) {
                 console.error('Push failed for successful webhook payment:', pushErr);
             }
 
-            console.log(`Webhook: Successfully updated sale ${payment.saleId} for reference ${reference}`);
+            res.status(200).json({ status: true });
+        } catch (txErr) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw txErr;
+        } finally {
+            client.release();
         }
-
-        res.status(200).json({ status: true });
     } catch (error: any) {
-        if (client) await client.query('ROLLBACK');
-        console.error('Webhook Error:', error.message);
+        console.error('Webhook Error:', error?.message || error);
         res.status(500).json({ status: false, message: 'Webhook processing failed' });
-    } finally {
-        if (client) client.release();
     }
 };
 

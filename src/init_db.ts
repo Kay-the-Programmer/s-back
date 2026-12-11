@@ -386,6 +386,13 @@ async function initializeDatabase() {
                 -- Payments table reference column migration
                 IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'payments') THEN
                     ALTER TABLE payments ADD COLUMN IF NOT EXISTS reference TEXT;
+                    -- The gateway's own idempotency marker. A webhook may arrive
+                    -- more than once for one collection (Lenco retries until it
+                    -- gets a 2xx), and crediting the sale twice would show the
+                    -- shop money it never took. Set once, by the first webhook
+                    -- that is verified and applied; every later one is a no-op.
+                    ALTER TABLE payments ADD COLUMN IF NOT EXISTS webhook_processed_at TIMESTAMPTZ;
+                    CREATE INDEX IF NOT EXISTS idx_payments_reference ON payments(reference);
                 END IF;
             END $$;
         `);
