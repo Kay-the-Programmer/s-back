@@ -2,6 +2,7 @@ import db from './db_client';
 import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
 import initializeQrOrderingSchema from './init_qr_ordering';
+import initializeAgentSchema from './init_agent';
 
 import { isDemoSeedEnabled } from './utils/seed-gate';
 
@@ -2759,6 +2760,11 @@ async function initializeDatabase() {
         // `open_tabs`, both of which must already exist. Same rules as every
         // other block here: additive, idempotent, every constraint guarded.
         await initializeQrOrderingSchema(client);
+
+        // --- The deterministic agent: its run log and the two product
+        // facts its rules need. Last, because it adds columns to
+        // `products` and `store_settings`, both of which must exist.
+        await initializeAgentSchema(client);
 
         // Replay anything that ran before its table existed (see deferredMigrations).
         // Every CREATE TABLE has now run, so these must succeed; if one still

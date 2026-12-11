@@ -3,6 +3,8 @@ import authRoutes from './auth.routes';
 import productRoutes from './products.routes';
 import salesRoutes from './sales.routes';
 import aiRoutes from './ai.routes';
+import agentRoutes from './agent.routes';
+import zraRoutes from './zra.routes';
 import customerRoutes from './customers.routes';
 import crmRoutes from './crm.routes';
 import supplierRoutes from './suppliers.routes';
@@ -49,6 +51,12 @@ router.use('/auth', authRoutes);
 router.use('/products', productRoutes);
 router.use('/sales', salesRoutes);
 router.use('/ai', aiRoutes);
+// The deterministic agent. /ai is the old free-text chat; /agent is the
+// catalogue of actions that answer the same questions reproducibly.
+router.use('/agent', agentRoutes);
+// ZRA Smart Invoice. Not behind a tier: a shop that must file with the
+// revenue authority must be able to, on whatever plan they pay us for.
+router.use('/zra', zraRoutes);
 router.use('/customers', customerRoutes);
 router.use('/crm', crmRoutes);
 router.use('/suppliers', supplierRoutes);
