@@ -198,7 +198,13 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         for (const item of returnedItems) {
             await client.query(
                 'INSERT INTO return_items (return_id, product_id, product_name, quantity, reason, add_to_stock, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-                [id, item.productId, item.productName, item.quantity, item.reason, item.addToStock, storeId]
+                // `add_to_stock` is NOT NULL, and a till that simply omits the
+                // flag was sending null and failing the whole return with a
+                // 500. Absent means "do not put it back", which is the safe
+                // reading: wrongly restocking damaged goods overstates what is
+                // on the shelf and sells something that is not there.
+                [id, item.productId, item.productName, item.quantity, item.reason,
+                 item.addToStock === true, storeId]
             );
 
             // `AND track_stock` keeps the restore symmetrical with the sale: a

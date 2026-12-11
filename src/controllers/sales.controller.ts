@@ -519,7 +519,17 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         `;
         const saleResult = await client.query(saleQuery, [
             transactionId, timestamp, saleData.customerId, total, netSubtotal, tax,
-            discount, storeCreditUsed, paymentStatus, amountPaid, saleData.dueDate, 'none', storeId,
+            // `netDiscount`, NOT the figure the cashier typed. The two differ
+            // whenever shelf prices include tax: a cashier taking "K20 off"
+            // takes it off a tax-inclusive price, so only K17.24 of it is
+            // revenue given up and K2.76 is tax no longer due. Storing the
+            // entered figure beside an ex-tax `subtotal` left the row failing
+            // its own definition — `subtotal − discount + tax` no longer came
+            // to `total` — and the sale's journal entry would not balance, so
+            // a tax-inclusive shop could not record a discounted sale at all.
+            // Every other field here is already the authoritative one; this
+            // was the one that was not.
+            netDiscount, storeCreditUsed, paymentStatus, amountPaid, saleData.dueDate, 'none', storeId,
             attendedBy, attendedById, cashSessionId,
             taxBreakdown === null ? null : JSON.stringify(taxBreakdown),
             // Which bill this came off ("Table 4"), frozen onto the sale so the
