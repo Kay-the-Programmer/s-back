@@ -7,6 +7,7 @@ import { accountingService } from '../services/accounting.service';
 import { findOpenSessionId } from '../services/cash-session.service';
 import { reversePointsForReturn } from '../services/loyalty.service';
 import { computeRefund } from '../services/refund';
+import { queueRefundForZra } from '../services/zra/enqueueSale';
 import { requiresOverride } from '../services/override-rules';
 import {
     OverrideError,
@@ -277,6 +278,11 @@ export const createReturn = async (req: express.Request, res: express.Response) 
 
         // Answer first; the till shows the confirmed amount from this reply.
         res.status(201).json({ ...newReturn, refundAmount, returnedItems });
+
+        // ZRA Smart Invoice: a refund is a credit note against the original
+        // invoice, so it owes ZRA a filing of its own. After the commit, for
+        // the same reason the sale's filing is — the money has already moved.
+        void queueRefundForZra(storeId, id);
 
         // --- Push Notification for Return (fire-and-forget) ---
         void (async () => {

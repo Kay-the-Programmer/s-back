@@ -1,4 +1,5 @@
 import express from 'express';
+import { queueSaleForZra } from '../services/zra/enqueueSale';
 import db from '../db_client';
 import { Sale, Payment } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
@@ -684,6 +685,14 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         }
 
         await client.query('COMMIT');
+
+        // ZRA Smart Invoice. AFTER the commit, deliberately: the sale is the
+        // shop's record of trade and must not roll back because a tax queue
+        // misbehaved. A shop with ZRA switched off feels nothing here.
+        // The cashier's name comes off the sale row itself (`attended_by`,
+        // stamped from the authenticated user above), so the filing says the
+        // same thing the receipt does.
+        void queueSaleForZra(storeId, transactionId);
 
         const saleResponse = toCamelCase({
             ...newSale,

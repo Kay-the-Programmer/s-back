@@ -801,6 +801,135 @@ async function initializeDatabase() {
             'idx_returns_processed_by',
         );
 
+        // ── ZRA Smart Invoice ────────────────────────────────────────────
+        // A VAT-registered Zambian business must issue its invoices through
+        // ZRA's Smart Invoice. The VSDC that does the issuing is a Java app on
+        // the shop's OWN counter, which this server cannot reach, so filings
+        // are queued here and posted by the till. See services/zra/bridge.ts.
+        await migrate(
+            `CREATE TABLE IF NOT EXISTS zra_config (
+                store_id TEXT PRIMARY KEY,
+                vsdc_url TEXT NOT NULL DEFAULT '',
+                tpin TEXT NOT NULL DEFAULT '',
+                bhf_id TEXT NOT NULL DEFAULT '',
+                dvc_srl_no TEXT NOT NULL DEFAULT '',
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                initialized_at TIMESTAMPTZ,
+                taxpayer_name TEXT,
+                branch_name TEXT,
+                rates JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );`,
+            'zra_config',
+        );
+        // One row per sale that owes ZRA a filing. `sale_id` is UNIQUE because
+        // filing one sale twice would overstate the shop's turnover to the
+        // revenue authority — a worse failure than not filing at all.
+        await migrate(
+            `CREATE TABLE IF NOT EXISTS zra_filings (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                store_id TEXT NOT NULL,
+                sale_id TEXT NOT NULL UNIQUE,
+                payload JSONB NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INT NOT NULL DEFAULT 0,
+                claimed_at TIMESTAMPTZ,
+                filed_at TIMESTAMPTZ,
+                last_error TEXT,
+                rcpt_no BIGINT,
+                intrl_data TEXT,
+                rcpt_sign TEXT,
+                sdc_id TEXT,
+                mrc_no TEXT,
+                qr_code_url TEXT,
+                vsdc_date TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );`,
+            'zra_filings',
+        );
+        await migrate(
+            `CREATE INDEX IF NOT EXISTS idx_zra_filings_queue
+                 ON zra_filings(store_id, status, created_at);`,
+            'idx_zra_filings_queue',
+        );
+        // What produced a filing, and so how to rebuild it: a sale's filing is
+        // built from `sales`, a refund's from `returns`. A rejected filing is
+        // REBUILT on retry rather than re-sent, because the usual cause is a
+        // product with no ZRA classification code — re-sending the stored body
+        // would re-send the missing code with it and could never succeed.
+        await migrate(
+            `ALTER TABLE zra_filings ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'sale';`,
+            'zra_filings.kind',
+        );
+        // When a filing that failed on a CONNECTION may be handed out again.
+        // Without it, a VSDC address that is simply wrong gets knocked on every
+        // thirty seconds for as long as the till is open.
+        await migrate(
+            `ALTER TABLE zra_filings ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;`,
+            'zra_filings.next_attempt_at',
+        );
+        // The spec names `/stock/saveStockItems` and
+        // `/stockMaster/saveStockMaster` as DEPENDENCIES of a sale: an invoice
+        // filed alone leaves the shop's declared stock position frozen while
+        // its declared sales move. The till posts them straight after the
+        // invoice, so they ride along on the same filing.
+        await migrate(
+            `ALTER TABLE zra_filings ADD COLUMN IF NOT EXISTS follow_ups JSONB;`,
+            'zra_filings.follow_ups',
+        );
+        // The Stock Accounting Record Number allotted to this filing. Kept so
+        // that rebuilding a filing on retry reuses its number instead of
+        // burning the next one and leaving a hole in the shop's series.
+        await migrate(
+            `ALTER TABLE zra_filings ADD COLUMN IF NOT EXISTS sar_no BIGINT;`,
+            'zra_filings.sar_no',
+        );
+        await migrate(
+            `ALTER TABLE zra_config ADD COLUMN IF NOT EXISTS next_sar_no BIGINT NOT NULL DEFAULT 0;`,
+            'zra_config.next_sar_no',
+        );
+        // The device's own identifiers, straight out of the initialization
+        // response (`sdicId`, `mrcNo`).
+        //
+        // `sdc_id` is not decoration: `/trnsSales/selectInvoice` requires it,
+        // and that lookup is the ONLY way a till can ask "did my last filing
+        // actually land?" after posting an invoice and losing power before it
+        // could report back. Without the id stored here the duplicate check is
+        // impossible on the very filings most likely to need it, and the shop
+        // declares one sale to ZRA twice.
+        await migrate(
+            `ALTER TABLE zra_config ADD COLUMN IF NOT EXISTS sdc_id TEXT;`,
+            'zra_config.sdc_id',
+        );
+        await migrate(
+            `ALTER TABLE zra_config ADD COLUMN IF NOT EXISTS mrc_no TEXT;`,
+            'zra_config.mrc_no',
+        );
+        // ZRA requires a UNSPSC classification on every invoice line, so the
+        // code lives on the product rather than being guessed at the till.
+        await migrate(
+            `ALTER TABLE products ADD COLUMN IF NOT EXISTS zra_item_class_code TEXT;`,
+            'products.zra_item_class_code',
+        );
+        // An OVERRIDE, not the source of truth. The bucket a line is declared
+        // in normally comes from `products.tax_class` — the class that actually
+        // priced the sale — so the figure ZRA is told and the figure on the
+        // customer's receipt cannot disagree. This column exists only for the
+        // buckets SalePilot's pricing has no word for: reverse VAT, tourism
+        // levy, the insurance and excise levies. NULL is the normal state.
+        await migrate(
+            `ALTER TABLE products ADD COLUMN IF NOT EXISTS zra_tax_type TEXT;`,
+            'products.zra_tax_type',
+        );
+        // A business customer's own TPIN. It goes on the invoice as `custTpin`,
+        // which is what lets THEM claim the input VAT — without it the invoice
+        // is valid for us and useless to them, and they will ask.
+        await migrate(
+            `ALTER TABLE customers ADD COLUMN IF NOT EXISTS zra_tpin TEXT;`,
+            'customers.zra_tpin',
+        );
+
         // A document freezes the tax mode it was issued under alongside its rate,
         // so editing an old invoice cannot reprice it against a setting the store
         // has changed since.
