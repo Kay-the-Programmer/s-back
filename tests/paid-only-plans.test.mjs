@@ -41,12 +41,23 @@ const PASSWORD = 'paidonly-password-1';
 const TIERS = [
     { id: 'plan_basic', name: 'Till', price: 149, seats: 3, ai: 100, modules: ['ai_assistant'] },
     {
+        // Rooms and guest ordering sit here, not on Branches: a guesthouse or
+        // a bar is a Shop-sized business, and gating them on branch count was
+        // gating on the wrong axis.
         id: 'plan_pro', name: 'Shop', price: 399, seats: 8, ai: 1000,
-        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging'],
+        modules: [
+            'ai_assistant', 'books', 'receivables', 'auto_reorder',
+            'sms_messaging', 'lodge', 'guest_ordering',
+        ],
     },
     {
-        id: 'plan_enterprise', name: 'Branches', price: 549, seats: -1, ai: 5000,
-        modules: ['ai_assistant', 'books', 'receivables', 'auto_reorder', 'sms_messaging', 'multi_shop', 'lodge'],
+        // `multi_shop` is the only capability Branches holds alone, and it is
+        // the whole reason the tier exists: every shop's figures on one screen.
+        id: 'plan_enterprise', name: 'Branches', price: 599, seats: -1, ai: 5000,
+        modules: [
+            'ai_assistant', 'books', 'receivables', 'auto_reorder',
+            'sms_messaging', 'lodge', 'guest_ordering', 'multi_shop',
+        ],
     },
 ];
 

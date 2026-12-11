@@ -80,8 +80,14 @@ const BIRTH_DAY = today.getDate();
 const seed = async () => {
     const hash = bcrypt.hashSync(PASSWORD, 10);
     await db.query(
-        `INSERT INTO stores (id, name, status, subscription_status, business_types)
-         VALUES ($1, $2, 'active', 'active', ARRAY['food_beverage'])`,
+        // On the Shop tier, which is where guest ordering starts. A fixture
+        // naming no plan has no modules at all, so every gated route refuses
+        // it and the test reads as a feature failure rather than a missing
+        // subscription.
+        `INSERT INTO stores (id, name, status, subscription_status, subscription_plan,
+                             subscription_ends_at, business_types)
+         VALUES ($1, $2, 'active', 'active', 'plan_pro', NOW() + INTERVAL '30 days',
+                 ARRAY['food_beverage'])`,
         [STORE_ID, `QR Test Bar ${RUN}`],
     );
     await db.query(

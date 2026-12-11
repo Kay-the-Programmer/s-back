@@ -622,8 +622,11 @@ const main = async () => {
     check('a shop on the entry tier is refused the rooms API',
         tillRooms.status === 402 && tillRooms.data?.code === 'FEATURE_NOT_IN_PLAN',
         `${tillRooms.status} ${tillRooms.data?.code}`);
+    // Shop, not Branches: rooms moved down a tier in the pricing revision,
+    // because a single lodge is one shop and should not have to buy the
+    // multi-shop console to let its rooms earn.
     check('the refusal names the tier that includes rooms',
-        tillRooms.data?.requiredPlanName === 'Branches',
+        tillRooms.data?.requiredPlanName === 'Shop',
         `requiredPlanName=${tillRooms.data?.requiredPlanName}`);
     check('the refusal names the capability, so the nudge can read properly',
         tillRooms.data?.module === 'lodge', `module=${tillRooms.data?.module}`);

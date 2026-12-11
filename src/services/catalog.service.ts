@@ -63,8 +63,9 @@ const MODULE_SEED: CatalogModule[] = [
     { id: MODULES.AUTO_REORDER, name: 'Buying suggestions', description: 'Tells you what to reorder and from whom, as draft purchase orders.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 3 },
     { id: MODULES.SMS_MESSAGING, name: 'SMS to customers', description: 'Send SMS to customers directly from the app.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 4 },
     { id: MODULES.AI_ASSISTANT, name: 'Ask SalePilot', description: 'Ask questions about your shop. Included on every tier, with a monthly allowance.', price: 0, currency: 'ZMW', pages: ['quick-view'], independentlyPurchasable: false, isCore: true, active: false, sortOrder: 5 },
-    { id: MODULES.MULTI_SHOP, name: 'All your shops on one dashboard', description: 'Not built yet — see PRICING.md. Declared so there is one place to wire it.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 6 },
+    { id: MODULES.MULTI_SHOP, name: 'All your shops on one dashboard', description: "Every shop's takings, trend and stock value side by side, with the totals across all of them.", price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 6 },
     { id: MODULES.LODGE, name: 'Rooms and bookings', description: 'For a lodge or guesthouse: rooms, bookings without double-letting, and what the rooms earned.', price: 0, currency: 'ZMW', pages: ['lodge'], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 7 },
+    { id: MODULES.GUEST_ORDERING, name: 'Guests order from their table', description: 'A QR code on each table, your menu on the customer\'s own phone, and the order arriving at the till.', price: 0, currency: 'ZMW', pages: [], independentlyPurchasable: false, isCore: false, active: false, sortOrder: 8 },
 ];
 
 /**
@@ -261,6 +262,35 @@ export const ensureCatalogSeeded = async (): Promise<void> => {
 
         await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [VALUE_TIERS_KEY]);
         console.log('[catalog] value tiers applied: Till / Shop / Branches; product and shop caps removed.');
+    }
+
+    // --- Value tiers, second cut (one-time) ---------------------------------
+    //
+    // `value_tiers_v1` has already run everywhere, so changing PLAN_SEED alone
+    // would move nothing on a database that has seen it. This re-applies the
+    // three known tiers and adds the capability rows v1 never knew about.
+    //
+    // What changed, and why (full reasoning in `salepilot/PRICING.md` §0):
+    //
+    //  - Branches 549 -> 599. It now carries `multi_shop`, the cross-shop
+    //    console, which was BUILT and serving every tier unadvertised while
+    //    the top tier was sold on "unlimited logins and support".
+    //  - `lodge` moved DOWN to Shop. A six-room guesthouse was being pushed to
+    //    the top tier for one capability that has nothing to do with branches.
+    //  - `guest_ordering` is new and paid, from Shop up. Guests ordering from
+    //    a QR code on the table is a sales channel, not a faster till.
+    //
+    // A tier a Super Admin added themselves is left alone, as in v1.
+    const VALUE_TIERS_V2_KEY = 'value_tiers_v2';
+    const retieredV2 = await db.query('SELECT 1 FROM catalog_meta WHERE key = $1', [VALUE_TIERS_V2_KEY]);
+    if (retieredV2.rowCount === 0) {
+        for (const m of MODULE_SEED) {
+            const exists = await db.query('SELECT 1 FROM catalog_modules WHERE id = $1', [m.id]);
+            if (exists.rowCount === 0) await writeModule(m);
+        }
+        for (const seed of PLAN_SEED) await writePlan(seed);
+        await db.query('INSERT INTO catalog_meta (key) VALUES ($1) ON CONFLICT DO NOTHING', [VALUE_TIERS_V2_KEY]);
+        console.log('[catalog] value tiers v2: Branches 599 + cross-shop console; rooms and guest ordering from Shop.');
     }
 
     // --- Lodge capability (one-time) ----------------------------------------

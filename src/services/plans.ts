@@ -40,11 +40,28 @@ export const MODULES = {
      * dates, one room never let twice) that is a job of its own.
      */
     LODGE: 'lodge',
+    /**
+     * Customers ordering for themselves: the QR code on the table, the menu
+     * they read on their own phone, and the order arriving at the till.
+     *
+     * Gated where an open bill is not, and the line is deliberate. Ringing up
+     * a round IS selling, so it stays core. This is a SALES CHANNEL — it takes
+     * orders when no member of staff is standing there, which is new revenue
+     * rather than a faster way to record revenue you already had. A shop
+     * paying for it can point at the orders it brought in.
+     */
+    GUEST_ORDERING: 'guest_ordering',
     /** Ask SalePilot. On every tier — metered by `aiRequests`, not gated. */
     AI_ASSISTANT: 'ai_assistant',
     /**
-     * All your shops on one dashboard. Declared so there is one place to wire
-     * it, but NOT built and NOT advertised — see PRICING.md section 4.
+     * All your shops on one dashboard: each shop's takings against its own
+     * last period, its trend, its stock value and its low-stock count, plus
+     * the consolidated totals across every shop one owner holds.
+     *
+     * BUILT, and it has been for some time: `GET /stores/mine/summary` serves
+     * it and `MultiStoreApp` renders it. It went unadvertised because an
+     * earlier note in PRICING.md said the console did not exist. It does.
+     * This is the one thing Branches is actually FOR.
      */
     MULTI_SHOP: 'multi_shop',
 } as const;
@@ -132,17 +149,17 @@ export const PLANS: PlanDef[] = [
         price: 149,
         currency: 'ZMW',
         interval: 'month',
-        description: 'One counter, one till — everything you need to sell and keep stock straight',
+        description: 'One counter. Sell all day, and know at closing what you actually made.',
         features: [
-            'Sell, refund and print receipts — also when the network is down',
-            'Unlimited products, bulk import and stock takes',
-            'Your real profit: cost price, margin and what is not selling',
-            'Till sessions, cash counts and manager PIN approvals',
-            'Suppliers and purchase orders',
-            'Customers, loyalty and the WhatsApp inbox',
+            'Keep selling when the network drops — it syncs when it returns',
+            'Your real profit per item, not just your takings',
+            'Unlimited products, bulk import, stock takes and low-stock warnings',
+            'Count the drawer at close and see the shortfall, if there is one',
+            'Manager PIN before a discount, a refund or a pay-out',
+            'Suppliers, purchase orders and what each one charges you',
+            'Customers, loyalty and your WhatsApp inbox in one place',
             'Owner + 2 staff logins',
-            'Web, Windows and Android — no extra charge per device',
-            '100 questions to Ask SalePilot each month',
+            'Runs on web, Windows and Android — one price, every device',
             'Email support',
         ],
         limits: { stores: -1, seats: 3, products: -1, aiRequests: 100 },
@@ -156,17 +173,17 @@ export const PLANS: PlanDef[] = [
         price: 399,
         currency: 'ZMW',
         interval: 'month',
-        description: 'Staff on shifts, books to keep and customers who owe you',
+        description: 'Get paid what you are owed, keep the books, and serve guests at their table.',
         features: [
             'Everything in Till',
-            'Up to 8 staff logins, each accountable on the till',
-            'Your books kept for you: ledger, profit, cash flow and a VAT return',
-            'Supplier bills on account and recurring costs',
-            'Quotations, invoices and statements of what you are owed',
-            'Customer accounts with credit limits',
-            'Tells you what to reorder, and from whom',
-            'SMS to customers',
-            '1,000 questions to Ask SalePilot each month',
+            'See exactly who owes you, how long, and chase it',
+            'Quotations, invoices, statements and customer accounts with credit limits',
+            'Your books kept as you trade: ledger, cash flow, supplier bills and a VAT return',
+            'What to reorder and from whom, worked out from how fast it sells',
+            'Guests order from the QR code on their table — straight to the till',
+            'Open bills for a bar, a menu of your own, and rooms for a guesthouse',
+            'SMS to customers, from your own shop name',
+            'Up to 8 staff logins, each one accountable on the till',
             'Priority support on WhatsApp',
         ],
         limits: { stores: -1, seats: 8, products: -1, aiRequests: 1000 },
@@ -176,6 +193,8 @@ export const PLANS: PlanDef[] = [
             MODULES.RECEIVABLES,
             MODULES.AUTO_REORDER,
             MODULES.SMS_MESSAGING,
+            MODULES.LODGE,
+            MODULES.GUEST_ORDERING,
         ],
         isPopular: true,
         sortOrder: 2,
@@ -183,17 +202,18 @@ export const PLANS: PlanDef[] = [
     {
         id: 'plan_enterprise',
         name: 'Branches',
-        price: 549,
+        price: 599,
         currency: 'ZMW',
         interval: 'month',
-        description: 'For shops you own but are not standing in',
+        description: 'Every shop you own on one screen, without driving to any of them.',
         features: [
             'Everything in Shop',
-            'No limit on staff logins — a login for every branch manager and their team',
-            'Add as many shops as you like, each on its own subscription',
-            'Rooms and bookings for a lodge or guesthouse, with what the rooms earned',
-            '5,000 questions to Ask SalePilot each month',
-            'Priority support, and we set your shops up with you',
+            'All your shops on one dashboard: takings, trend and stock value, shop by shop',
+            'Consolidated totals across every shop you own',
+            'No limit on logins — every branch manager and their whole team',
+            'A scorecard for each role: a manager sees the branch, a cashier sees their own day',
+            'We set your shops up with you',
+            'Priority support',
         ],
         limits: { stores: -1, seats: -1, products: -1, aiRequests: 5000 },
         modules: [
@@ -202,8 +222,9 @@ export const PLANS: PlanDef[] = [
             MODULES.RECEIVABLES,
             MODULES.AUTO_REORDER,
             MODULES.SMS_MESSAGING,
-            MODULES.MULTI_SHOP,
             MODULES.LODGE,
+            MODULES.GUEST_ORDERING,
+            MODULES.MULTI_SHOP,
         ],
         isPopular: false,
         sortOrder: 3,

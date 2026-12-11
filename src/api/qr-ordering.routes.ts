@@ -27,6 +27,8 @@ import {
     listMemberRewards, lookupMemberReward, redeemMemberReward, grantMemberReward,
 } from '../controllers/qr-ordering.controller';
 import { protect } from '../middleware/auth.middleware';
+import { requireModule } from '../middleware/entitlements.middleware';
+import { MODULES } from '../services/plans';
 import { requireAnyPermission, requirePermission } from '../auth/rbac';
 
 const router = express.Router();
@@ -58,7 +60,12 @@ const router = express.Router();
  */
 router.route('/codes')
     .get(protect, requirePermission('settings:read'), listCodes)
-    .post(protect, requirePermission('settings:manage'), createCodes);
+    // Gated at the point a shop OPENS the channel, not where a guest uses it.
+    // Codes already printed and stuck to tables keep working whatever happens
+    // to the subscription: a customer halfway through ordering their dinner is
+    // not the right person to collect a bill from. A shop without the
+    // capability simply cannot make new ones.
+    .post(protect, requirePermission('settings:manage'), requireModule(MODULES.GUEST_ORDERING), createCodes);
 
 /**
  * @openapi
