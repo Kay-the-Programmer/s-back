@@ -13,6 +13,11 @@ function genId(prefix: string): string {
 async function initializeDatabase() {
     console.log('--- Initializing Database Tables / Migrations ---');
     const client = await (db as any)._pool.connect();
+    // Migrations are exempt from the pool's statement_timeout: adding a column
+    // or building an index on a table that has years of sales in it can take
+    // much longer than any request may, and a migration killed half-way
+    // through is far worse than a slow boot.
+    await client.query('SET statement_timeout = 0');
 
     /**
      * Migrations whose table is created further down this file than the

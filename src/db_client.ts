@@ -25,9 +25,32 @@ types.setTypeParser(1082, (v: string) => v);
 const useSsl = process.env.DB_SSL === 'true'
     || (process.env.NODE_ENV === 'production' && process.env.DB_SSL !== 'false');
 
+const num = (v: string | undefined, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+
+    // The pg defaults are max 10 with no timeouts of any kind, which makes one
+    // slow query everybody's problem: a heavy report on a large shop holds its
+    // connection until it finishes, ten of those exhaust the pool, and then
+    // every OTHER shop's till stops responding too. These three bounds mean a
+    // pathological query dies instead of spreading.
+    max: num(process.env.DB_POOL_MAX, 15),
+
+    // No single statement in a point-of-sale request is legitimately slower
+    // than this. Migrations are exempted explicitly (see init_db), because
+    // they genuinely can take longer on a large table.
+    statement_timeout: num(process.env.DB_STATEMENT_TIMEOUT_MS, 30_000),
+
+    // Fail fast when the pool is saturated rather than queueing forever: a
+    // till that reports an error can be retried, one that hangs cannot.
+    connectionTimeoutMillis: num(process.env.DB_CONNECT_TIMEOUT_MS, 10_000),
+
+    idleTimeoutMillis: num(process.env.DB_IDLE_TIMEOUT_MS, 30_000),
 });
 
 // A dropped/errored idle client emits 'error' on the pool; without a handler

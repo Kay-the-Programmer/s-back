@@ -214,6 +214,63 @@ and an opaque user id. That is enforced in `src/observability/sentry.ts` and
 `services/errorReporting.ts`, and checked against the real transmitted bytes by
 `npm run test:errors`. Re-run it if you change either file.
 
+## Phase 6b — Prove the guardrails before you let anyone in
+
+Phase 6 says how to set these up. This phase is about confirming they actually
+happened, because every one of them fails silently. Run these **on the VM**.
+
+**1. Email must work, or nobody can sign up.** Verification is enforced at
+registration, so with no transport configured a new shop registers, is told to
+check its inbox, and waits forever. The server now says so at boot and the
+registration response says `emailSent: false`, but the cure is configuration:
+
+```bash
+docker compose -f docker-compose.prod.yml logs s-back | grep -i "no email transport"
+```
+Any output means mail is NOT configured — set `BREVO_API_KEY` (preferred: works
+where outbound SMTP is blocked) or `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`, then
+redeploy. The real test is to register a throwaway account on the live site and
+watch for the code.
+
+**2. Backups must be running, and be somewhere other than this VM.**
+```bash
+crontab -l | grep backup.sh            # is it scheduled at all?
+ls -la ~/backups | tail -5             # did last night's actually land?
+grep -c . ~/backups/backup.log         # has it ever run?
+gsutil ls gs://$BUCKET | tail -5       # are copies leaving the machine?
+```
+An empty `~/backups`, or no `BUCKET`, means a single VM failure loses every
+shop's books.
+
+**3. Rehearse one restore.** An untested backup is not a backup. Into a scratch
+database, never the live one:
+```bash
+docker exec salepilot-db psql -U postgres -c "CREATE DATABASE restore_test;"
+gunzip -c ~/backups/salepilot-<stamp>.sql.gz \
+  | docker exec -i salepilot-db psql -U postgres -d restore_test
+docker exec salepilot-db psql -U postgres -d restore_test -c "SELECT count(*) FROM sales;"
+docker exec salepilot-db psql -U postgres -c "DROP DATABASE restore_test;"
+```
+If the count looks right, you have a backup. If it errors, you have a file.
+
+**4. Something must watch the API.** `GET /api/health` now queries the database
+and answers **503** (not 200) when it cannot be reached, so it distinguishes
+"process alive" from "actually serving". It is bounded to ~3s, so a wedged
+database reports rather than hangs. Point any free uptime checker (Better
+Stack, Healthchecks.io, UptimeRobot) at:
+
+```
+https://api.salepilot.space/api/health
+```
+Alert on a non-200 twice in a row. Without this, you learn about an outage from
+a phone call.
+
+**5. Error tracking only works once `SENTRY_DSN` is set.** The code is wired and
+scrubs PII at source, but it reports nothing while the variable is empty:
+```bash
+docker compose -f docker-compose.prod.yml logs s-back | grep -i "SENTRY_DSN not set"
+```
+
 ## Redeploys after go-live (git-based)
 
 ```powershell

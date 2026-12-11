@@ -1,4 +1,5 @@
 import express from 'express';
+import db from '../db_client';
 import authRoutes from './auth.routes';
 import productRoutes from './products.routes';
 import salesRoutes from './sales.routes';
@@ -96,9 +97,40 @@ router.use('/qr-ordering', qrOrderingRoutes);
 router.use('/order', qrMenuRoutes);
 
 
-// A simple health check endpoint
-router.get('/health', (req, res) => {
-    res.status(200).json({ status: 'OK', timestamp: new Date().toISOString() });
+/**
+ * Health check.
+ *
+ * It touches the database on purpose. A process that is listening but cannot
+ * reach Postgres serves errors on every till in the country, and a check that
+ * only proves the HTTP server is up reports that as healthy - so an external
+ * monitor watching it would stay quiet through the whole outage.
+ *
+ * 503 when the database is unreachable, so a monitor has something to alert on.
+ * `SELECT 1` is cheap enough to poll every minute.
+ */
+const HEALTH_DB_TIMEOUT_MS = 3_000;
+
+router.get('/health', async (_req, res) => {
+    const timestamp = new Date().toISOString();
+    try {
+        // Bounded on purpose. A database that has CRASHED refuses the
+        // connection and fails fast, but one that is merely wedged - frozen,
+        // out of memory, out of disk - holds the socket open and never
+        // answers, so an unbounded `SELECT 1` hangs instead of reporting.
+        // Measured: with Postgres paused this endpoint returned nothing at
+        // all until the client gave up. A health check that hangs is worse
+        // than one that says it is unwell.
+        await Promise.race([
+            db.query('SELECT 1'),
+            new Promise((_, reject) =>
+                setTimeout(() => reject(new Error(`database did not answer in ${HEALTH_DB_TIMEOUT_MS}ms`)),
+                    HEALTH_DB_TIMEOUT_MS).unref()),
+        ]);
+        res.status(200).json({ status: 'OK', database: 'up', timestamp });
+    } catch (err: any) {
+        console.error('[health] database unreachable:', err?.message);
+        res.status(503).json({ status: 'DEGRADED', database: 'down', timestamp });
+    }
 });
 
 

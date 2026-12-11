@@ -56,6 +56,16 @@ const sendViaBrevo = async (to: string, subject: string, html: string, text?: st
 };
 
 // ─── Transport 2: SMTP (nodemailer) ────────────────────────────────────────────
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Say this once at boot. Finding out that mail is unconfigured only when the
+// first real customer tries to register is finding out too late.
+if (isProduction && !process.env.BREVO_API_KEY
+    && (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS)) {
+    console.error('[email] No email transport is configured (BREVO_API_KEY, or SMTP_HOST/USER/PASS). '
+        + 'Registration, email verification and password resets will all fail until one is set.');
+}
+
 const getTransporter = () => {
     // If SMTP environment variables are not set, return null
     if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
@@ -79,10 +89,20 @@ const getTransporter = () => {
 };
 
 /**
- * Send an email. Returns `true` when a transport accepted the message (or when
- * no transport is configured — dev mode, where the content is console-logged so
- * local flows keep working), `false` when a configured transport failed, so
- * callers on critical paths (registration OTP) can tell the user honestly.
+ * Send an email. Returns `true` when a transport accepted the message, `false`
+ * when it did not, so callers on critical paths (registration OTP) can tell
+ * the user honestly.
+ *
+ * With no transport configured the answer depends on where we are running:
+ *
+ *   - In development there is deliberately no mail server. The content goes to
+ *     the console so local sign-up flows keep working, and this returns true.
+ *   - In production it returns FALSE, because nothing was sent. It used to
+ *     return true, which made an unconfigured SMTP silently fatal: a new shop
+ *     registered, was told to check its email, and waited forever for a code
+ *     that no longer existed anywhere but a container log. Email verification
+ *     is enforced at registration, so that is the whole product shut behind a
+ *     door nobody can open, with nothing in the logs that looks like a fault.
  */
 export const sendEmail = async (to: string, subject: string, html: string, text?: string): Promise<boolean> => {
     // Preferred: HTTPS API — works on hosts that block outbound SMTP.
@@ -92,9 +112,17 @@ export const sendEmail = async (to: string, subject: string, html: string, text?
 
     const transporter = getTransporter();
 
-    // Fallback: If no transport configured, log the email content to console and still write to Firestore
+    // No transport: loud in production, helpful in development.
     if (!transporter) {
-        console.warn(`\n=== EMAIL NOT SENT (NO BREVO/SMTP CONFIG) ===\nTo: ${to}\nSubject: ${subject}\n\n${text || 'HTML Content (see below)\n' + html}\n=======================================\n`);
+        if (isProduction) {
+            // Never print the body here. These messages carry verification
+            // codes and password-reset links, and a container log is not the
+            // place for either.
+            console.error(`[email] NOT SENT to ${to} ("${subject}"): no BREVO_API_KEY and no SMTP_HOST/USER/PASS. `
+                + 'Set one in the production environment — registration cannot complete without it.');
+        } else {
+            console.warn(`\n=== EMAIL NOT SENT (NO BREVO/SMTP CONFIG) ===\nTo: ${to}\nSubject: ${subject}\n\n${text || 'HTML Content (see below)\n' + html}\n=======================================\n`);
+        }
 
         // Optionally keep writing to Firestore for records, but don't fail if it doesn't work.
         if (adminDb) {
@@ -108,7 +136,7 @@ export const sendEmail = async (to: string, subject: string, html: string, text?
                 });
             } catch (e) { }
         }
-        return true;
+        return !isProduction;
     }
 
     try {
