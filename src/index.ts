@@ -1,5 +1,10 @@
 import dotenv from 'dotenv';
 dotenv.config();
+// Straight after dotenv and before anything else is built: a crash during
+// start-up is exactly the one you never hear about otherwise.
+import { initSentry, installProcessHandlers, sentryErrorHandler } from './observability/sentry';
+initSentry();
+installProcessHandlers();
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -168,6 +173,7 @@ app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 app.use('/images', express.static(path.join(__dirname, '../public/images')));
 
 // --- Error Handling ---
+app.use(sentryErrorHandler);
 app.use(errorMiddleware);
 
 const httpServer = createServer(app);

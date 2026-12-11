@@ -49,11 +49,17 @@
     "test:qr-rooms": "node tests/qr-rooms-rewards.test.mjs",
     "test:untracked": "node tests/untracked-cost.test.mjs",
     "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs",
-    "test:scorecard": "node tests/scorecard.test.mjs"
+    "test:scorecard": "node tests/scorecard.test.mjs",
+    "test:agent": "npm run build && node tests/agent.test.mjs",
+    "test:agent-e2e": "node tests/agent-e2e.test.mjs",
+    "test:zra": "node tests/zra-bridge.test.mjs",
+    "test:lenco-webhook": "npm run build && node tests/lenco-webhook.test.mjs",
+    "test:errors": "npm run build && node tests/error-reporting.test.mjs"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",
     "@google/generative-ai": "^0.24.1",
+    "@sentry/node": "^11.26.0",
     "@types/multer": "^2.0.0",
     "@types/socket.io": "^3.0.1",
     "axios": "^1.13.2",

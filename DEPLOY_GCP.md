@@ -190,6 +190,30 @@ $1 / $20 / $50 with email alerts.
 isn't suspended when the trial credit expires. Inside free limits the bill stays
 $0.
 
+**Error tracking (optional but recommended before launch).** Without it the
+first sign of a broken release is a shopkeeper telling you. Create a project at
+sentry.io (free tier is 5k errors/month) — or self-host GlitchTip if you would
+rather this data never left your own infrastructure, since the SDK speaks the
+same protocol — then add to the VM's `.env`:
+
+```bash
+SENTRY_DSN=https://<key>@<host>/<project>
+APP_VERSION=$(git rev-parse --short HEAD)
+```
+
+and to Vercel's environment for the web app:
+
+```
+VITE_SENTRY_DSN=https://<key>@<host>/<project>
+```
+
+Both are OFF when unset, so nothing changes until you set them. Reports are
+scrubbed before they leave: no request bodies, cookies, headers, query values,
+emails, names, phone numbers or IPs — only the stack, the route, the store id
+and an opaque user id. That is enforced in `src/observability/sentry.ts` and
+`services/errorReporting.ts`, and checked against the real transmitted bytes by
+`npm run test:errors`. Re-run it if you change either file.
+
 ## Redeploys after go-live (git-based)
 
 ```powershell
