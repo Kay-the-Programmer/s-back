@@ -22,7 +22,8 @@ import { generateId } from '../utils/helpers';
 import {
     activePromotions, birthdayOffer, buildMenu, buildRooms, cleanLabel, getSettings, getVenue,
     joinMember, loadOrder, memberByToken, nightsBetween, noteScan, parseDateOnly, pointsBalance,
-    presentOrder, quoteOrder, resolveCode, roomDateRange, snapshotLines, todayISO, venueCanTakeOrders,
+    presentOrder, quoteOrder, resolveCode, roomDateRange, snapshotLines, soldOutAmong, todayISO,
+    venueCanTakeOrders,
     MemberRecord, Offer, QrOrderSettings, ResolvedCode, Venue,
 } from '../services/qr-ordering.service';
 import { issueJoinReward, rewardsForMember, Reward } from '../services/member-rewards.service';
@@ -311,6 +312,20 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
             return res.status(429).json({
                 message: 'You already have orders waiting. The till will have them in a moment.',
                 code: 'TOO_MANY_PENDING',
+            });
+        }
+
+        // Said before the order is built, so a table that has been reading the
+        // menu for half an hour is told the fish is finished rather than handed
+        // an order with the fish quietly missing from it.
+        const finished = await soldOutAmong(code.storeId, req.body?.items);
+        if (finished.length > 0) {
+            return res.status(409).json({
+                message: finished.length === 1
+                    ? `Sorry — ${finished[0]} is finished for tonight. Take it off and send the rest.`
+                    : `Sorry — ${finished.join(' and ')} are finished for tonight. Take them off and send the rest.`,
+                code: 'ITEM_SOLD_OUT',
+                soldOut: finished,
             });
         }
 

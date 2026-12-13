@@ -29,6 +29,28 @@ export const parseTrackStock = (raw: unknown): boolean => {
     return true;
 };
 
+/**
+ * Has the kitchen run out of it tonight?
+ *
+ * This is the one thing a counted stock level cannot say for a made-to-order
+ * dish. `track_stock = false` means there is nothing to count, so until now
+ * such an item was permanently available on the customer's phone and the only
+ * way to stop people ordering the fish once the fish was gone was to archive
+ * the dish off the menu — and build it again in the morning.
+ *
+ * It is a flag for today, not a change to the menu: the dish keeps its section,
+ * its price and its photograph, and clearing it puts it straight back.
+ *
+ * The mirror image of `parseTrackStock`: absent means NOT sold out, because a
+ * partial update that forgot the field must never take a dish off sale.
+ */
+export const parseSoldOut = (raw: unknown): boolean => {
+    if (raw === undefined || raw === null || raw === '') return false;
+    if (typeof raw === 'boolean') return raw;
+    const s = String(raw).trim().toLowerCase();
+    return s === 'true' || s === '1' || s === 'yes' || s === 'on';
+};
+
 // Helper function to handle file uploads and existing images
 const processImageUrls = async (files: Express.Multer.File[], existingImages: string[] = []): Promise<string[]> => {
     const uploadPromises = files.map(file => storageService.uploadFile(file));
@@ -238,8 +260,8 @@ export const createProduct = async (req: express.Request, res: express.Response)
         }
 
         const queryText = `
-            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock)
-            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock, sold_out)
+            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
             RETURNING *;
         `;
         const values = [
@@ -275,6 +297,8 @@ export const createProduct = async (req: express.Request, res: express.Response)
             // caller says otherwise, which is what every product did before the
             // field existed. Sent as a string by the multipart product form.
             parseTrackStock((req.body as any)?.trackStock ?? (req.body as any)?.track_stock),
+            // Nothing arrives on the menu already sold out.
+            parseSoldOut((req.body as any)?.soldOut ?? (req.body as any)?.sold_out),
         ];
 
         console.log('Executing query with values:', values);
@@ -414,6 +438,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
     const cartons_received = body.cartons_received || body.cartonsReceived;
     const tax_class = body.tax_class ?? body.taxClass;
     const track_stock = body.track_stock ?? body.trackStock;
+    const sold_out = body.sold_out ?? body.soldOut;
 
     const files = (req.files as Express.Multer.File[]) || [];
 
@@ -490,7 +515,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 cost_price = $8, stock = $9, unit_of_measure = $10, image_urls = $11, brand = $12, status = $13, reorder_point = $14,
                 custom_attributes = $15, weight = $16, dimensions = $17, safety_stock = $18, variants = $19,
                 carton_price = $20, units_per_carton = $21, cartons_received = $22,
-                tax_class = $23, track_stock = $26
+                tax_class = $23, track_stock = $26, sold_out = $27
             WHERE id = $24 AND store_id = $25
             RETURNING *;
         `;
@@ -570,6 +595,11 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             track_stock === undefined || track_stock === null || track_stock === ''
                 ? currentRow.track_stock !== false
                 : parseTrackStock(track_stock),
+            // Same rule: a price edit that says nothing about tonight's supply
+            // leaves the dish exactly as the kitchen last set it.
+            sold_out === undefined || sold_out === null || sold_out === ''
+                ? currentRow.sold_out === true
+                : parseSoldOut(sold_out),
         ];
 
         const client = await (db as any)._pool.connect();

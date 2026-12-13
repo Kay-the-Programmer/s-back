@@ -493,7 +493,8 @@ export const buildMenu = async (storeId: string, client: Queryable = db): Promis
     if (cats.rows.length === 0) return [];
 
     const prods = await client.query(
-        `SELECT p.id, p.name, p.price, p.category_id, p.description, p.image_urls, p.stock, p.track_stock
+        `SELECT p.id, p.name, p.price, p.category_id, p.description, p.image_urls, p.stock, p.track_stock,
+                p.sold_out
            FROM products p
            JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.store_id = $1
@@ -512,8 +513,11 @@ export const buildMenu = async (storeId: string, client: Queryable = db): Promis
         categoryId: p.category_id ?? null,
         description: p.description ?? null,
         imageUrl: Array.isArray(p.image_urls) && p.image_urls.length ? String(p.image_urls[0]) : null,
-        // A made-to-order dish never counts stock, so it is always available.
-        available: p.track_stock === false ? true : num(p.stock) > 0,
+        // The kitchen's word comes first: "sold out" is the only way to say a
+        // made-to-order dish has run out, since there is no stock to count.
+        // Otherwise a counted item runs out when it reaches zero, and an
+        // untracked one is always on.
+        available: p.sold_out === true ? false : (p.track_stock === false ? true : num(p.stock) > 0),
     }));
 
     // An empty section is left out rather than printed with nothing under it.
@@ -661,6 +665,33 @@ export interface SnapshotLine {
 }
 
 /**
+ * Which of the things this phone is asking for have just run out.
+ *
+ * A menu sits on a screen for as long as the table sits at it, so between
+ * loading it and tapping Send the kitchen may well have finished the fish. The
+ * order resolver drops anything sold out, which on its own would hand the
+ * customer a smaller order than they asked for and say nothing — so the order
+ * is refused instead, naming the dish, and they get to choose again.
+ */
+export const soldOutAmong = async (
+    storeId: string,
+    items: unknown,
+    client: Queryable = db,
+): Promise<string[]> => {
+    const ids = Array.isArray(items)
+        ? [...new Set(items.map((i: any) => String(i?.productId || '')).filter(Boolean))]
+        : [];
+    if (ids.length === 0) return [];
+    const res = await client.query(
+        `SELECT name FROM products
+          WHERE id = ANY($1::text[]) AND store_id = $2 AND COALESCE(sold_out, FALSE) = TRUE
+          ORDER BY name`,
+        [ids, storeId],
+    );
+    return res.rows.map((r: any) => String(r.name));
+};
+
+/**
  * Turn what a phone asked for into lines the venue can stand behind.
  *
  * Prices, names, costs and tax classes are read off the products HERE, never
@@ -699,6 +730,7 @@ export const snapshotLines = async (
            JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.id = ANY($1::text[]) AND p.store_id = $2
             AND COALESCE(p.status, 'active') <> 'archived'
+            AND COALESCE(p.sold_out, FALSE) = FALSE
             AND COALESCE(c.is_hidden, FALSE) = FALSE
             AND c.on_menu
             AND ${NOT_A_ROOM_NIGHT}`,

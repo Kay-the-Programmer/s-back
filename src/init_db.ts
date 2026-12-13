@@ -2670,6 +2670,15 @@ async function initializeDatabase() {
         //    alert, but still records cost_at_sale, so food costing survives.
         await client.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS track_stock BOOLEAN NOT NULL DEFAULT TRUE;`);
 
+        //    "Sold out" — the one thing a stock level cannot say about a dish
+        //    that holds no stock. An untracked item was permanently available
+        //    on the customer's phone, so the only way to stop people ordering
+        //    the fish once the fish was gone was to archive the dish off the
+        //    menu and build it again in the morning. This is a flag for
+        //    tonight: the dish keeps its section, price and photograph, and
+        //    clearing it puts it straight back on sale.
+        await client.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS sold_out BOOLEAN NOT NULL DEFAULT FALSE;`);
+
         // Which bill a sale came off, frozen onto the sale so a receipt and the
         // sales history can still say "Table 4" after the tab row is long gone.
         await client.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS tab_label TEXT;`);
