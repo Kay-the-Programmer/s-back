@@ -8,32 +8,92 @@ import { MODULES, isModuleEnabled } from '../services/entitlements.service';
 import { auditService } from '../services/audit.service';
 
 /**
- * Meta app secret used to validate webhook payload signatures (X-Hub-Signature-256).
- * Single-app model: one platform app secret validates every store's webhooks.
- * If unset, validation is skipped (dev convenience) — set it in production.
+ * Platform-level Meta app secret, used for the superadmin support desk (store
+ * `system`) and as a fallback for a store that has not saved its own.
+ *
+ * It is NOT enough on its own: every store connects its own Meta app, and Meta
+ * signs each store's webhooks with that app's secret. Verifying everyone
+ * against one secret is what made inbound messages vanish for every shop but
+ * the one that owned it - see `isValidSignature`.
  */
-const WHATSAPP_APP_SECRET = process.env.WHATSAPP_APP_SECRET || process.env.APP_SECRET || '';
+const PLATFORM_APP_SECRET = process.env.WHATSAPP_APP_SECRET || process.env.APP_SECRET || '';
 
 /**
- * Verify the X-Hub-Signature-256 header is an HMAC-SHA256 of the raw request body
- * keyed with the app secret. Returns true when valid OR when no secret is
- * configured (so early testing isn't blocked). Constant-time comparison.
+ * The `phone_number_id` a payload claims to be for.
+ *
+ * Unverified by definition - it is read in order to CHOOSE a secret, before
+ * anything has been checked. That is safe: a forged id only selects a secret
+ * the forger still cannot produce a signature with.
  */
-const isValidSignature = (req: express.Request): boolean => {
-    if (!WHATSAPP_APP_SECRET) {
-        console.warn('[whatsapp] WHATSAPP_APP_SECRET not set — skipping webhook signature check.');
-        return true;
+const claimedPhoneNumberId = (body: any): string => {
+    for (const entry of body?.entry || []) {
+        for (const change of entry?.changes || []) {
+            const id = change?.value?.metadata?.phone_number_id;
+            if (id) return String(id);
+        }
     }
-    const header = req.header('x-hub-signature-256') || '';
-    const raw = (req as any).rawBody as Buffer | undefined;
-    if (!header || !raw) return false;
-    const expected = 'sha256=' + crypto.createHmac('sha256', WHATSAPP_APP_SECRET).update(raw).digest('hex');
+    return '';
+};
+
+/** Constant-time check of one candidate secret against the raw body. */
+const signedWith = (secret: string, raw: Buffer, header: string): boolean => {
+    const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
     if (header.length !== expected.length) return false;
     try {
         return crypto.timingSafeEqual(Buffer.from(header), Buffer.from(expected));
     } catch {
         return false;
     }
+};
+
+/**
+ * Verify `X-Hub-Signature-256` against the secret belonging to the STORE the
+ * payload is for, falling back to the platform secret.
+ *
+ * Returns true when no secret is available anywhere, so early testing is not
+ * blocked - the same dev convenience as before, now decided per store.
+ *
+ * A mismatch is logged with the reason, because the failure is otherwise
+ * invisible: Meta reports the message delivered, the customer sees two ticks,
+ * and the shop's inbox simply stays empty.
+ */
+const isValidSignature = async (req: express.Request): Promise<boolean> => {
+    const phoneNumberId = claimedPhoneNumberId(req.body);
+    const candidates = await whatsAppService.getSigningCandidates(phoneNumberId).catch((e: any) => {
+        console.warn('[whatsapp] could not read store signing secrets (non-fatal):', e.message);
+        return [] as { storeId: string; appSecret: string | null }[];
+    });
+
+    const secrets = candidates.map(c => c.appSecret).filter((x): x is string => !!x);
+    if (PLATFORM_APP_SECRET) secrets.push(PLATFORM_APP_SECRET);
+
+    if (secrets.length === 0) {
+        console.warn(
+            `[whatsapp] no app secret available for phone_number_id ${phoneNumberId || '(none in payload)'} `
+            + '- accepting the webhook unverified. Save the App Secret in WhatsApp -> Connect.',
+        );
+        return true;
+    }
+
+    const header = req.header('x-hub-signature-256') || '';
+    const raw = (req as any).rawBody as Buffer | undefined;
+    if (!header || !raw) return false;
+
+    if (secrets.some(secret => signedWith(secret, raw, header))) return true;
+
+    const storeMissingSecret = candidates.find(c => !c.appSecret);
+    if (storeMissingSecret) {
+        console.warn(
+            `[whatsapp] signature mismatch for phone_number_id ${phoneNumberId}: store ${storeMissingSecret.storeId} `
+            + 'has no App Secret saved, so only the platform secret could be tried. Add the Meta app secret in '
+            + 'Customers -> WhatsApp -> Connect.',
+        );
+    } else if (candidates.length === 0) {
+        console.warn(`[whatsapp] signature mismatch: no store is connected with phone_number_id ${phoneNumberId || '(none in payload)'}.`);
+    } else {
+        console.warn(`[whatsapp] signature mismatch for phone_number_id ${phoneNumberId}: the saved App Secret does not match the app Meta signed with.`);
+    }
+    return false;
 };
 
 /**
@@ -95,7 +155,7 @@ export const verifyWebhook = async (req: express.Request, res: express.Response)
 export const handleWebhook = async (req: express.Request, res: express.Response) => {
     try {
         // Reject forged payloads before trusting any of their contents.
-        if (!isValidSignature(req)) {
+        if (!(await isValidSignature(req))) {
             console.warn('[whatsapp] webhook signature mismatch — rejecting.');
             return res.sendStatus(401);
         }
@@ -210,8 +270,14 @@ export const getConfiguration = async (req: express.Request, res: express.Respon
 
         // The Meta access token is a secret and must never be echoed back to the
         // browser (write-only). Tell the UI only whether one is set.
-        const { access_token, ...rest } = config;
-        res.json({ ...rest, access_token: '', access_token_set: !!(access_token && access_token !== 'system') });
+        const { access_token, app_secret, ...rest } = config;
+        res.json({
+            ...rest,
+            access_token: '',
+            access_token_set: !!(access_token && access_token !== 'system'),
+            app_secret: '',
+            app_secret_set: !!app_secret,
+        });
     } catch (error) {
         res.status(500).json({ message: 'Failed to fetch config' });
     }
@@ -225,8 +291,9 @@ export const updateConfiguration = async (req: express.Request, res: express.Res
         // Write-only secret: a blank token means "keep the existing one" — never
         // overwrite a stored token with an empty value.
         const payload = { ...req.body };
-        if (!payload.access_token || !String(payload.access_token).trim()) {
-            delete payload.access_token;
+        for (const secret of ['access_token', 'app_secret']) {
+            if (!payload[secret] || !String(payload[secret]).trim()) delete payload[secret];
+            else payload[secret] = String(payload[secret]).trim();
         }
 
         await whatsAppService.updateStoreConfig(storeId, payload);
@@ -248,18 +315,21 @@ export const getStatus = async (req: express.Request, res: express.Response) => 
 
         let configured = false;
         let enabled = false;
+        let appSecretSet = false;
         let displayPhoneNumber: string | null = null;
 
         if (storeId) {
             const config = await whatsAppService.getStoreConfig(storeId);
             if (config) {
                 configured = !!(config.access_token && config.phone_number_id);
+                // Outbound works without it; inbound cannot be verified without it.
+                appSecretSet = !!config.app_secret;
                 enabled = !!config.is_enabled;
                 displayPhoneNumber = config.display_phone_number || null;
             }
         }
 
-        res.json({ configured, enabled, entitled, displayPhoneNumber });
+        res.json({ configured, enabled, entitled, appSecretSet, displayPhoneNumber });
     } catch (error) {
         res.status(500).json({ message: 'Failed to fetch WhatsApp status' });
     }

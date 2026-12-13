@@ -2215,6 +2215,15 @@ async function initializeDatabase() {
         `);
         // Older deployments created whatsapp_config before display_phone_number existed.
         await client.query(`ALTER TABLE whatsapp_config ADD COLUMN IF NOT EXISTS display_phone_number TEXT;`);
+        // Each store connects its OWN Meta app, so the secret Meta signs its
+        // webhooks with is the store's, not the platform's. Encrypted at rest,
+        // like access_token. Before this column existed, one platform secret
+        // verified every store's payloads, which silently 401'd inbound
+        // messages for every shop but the one that owned that secret.
+        await client.query(`ALTER TABLE whatsapp_config ADD COLUMN IF NOT EXISTS app_secret TEXT;`);
+        // The webhook has only a phone_number_id to go on, and it looks the
+        // store up before it can verify anything.
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_whatsapp_config_phone_number_id ON whatsapp_config(phone_number_id);`);
 
         await client.query(`
             CREATE TABLE IF NOT EXISTS whatsapp_conversations (

@@ -9,6 +9,12 @@ export interface WhatsAppConfig {
     store_id: string;
     phone_number_id: string;
     access_token: string;
+    /**
+     * The Meta APP SECRET of the app this store connected, used to verify the
+     * `X-Hub-Signature-256` on its inbound webhooks. Per store, because every
+     * store creates its own Meta app and Meta signs with that app's secret.
+     */
+    app_secret?: string | null;
     business_account_id?: string;
     webhook_verify_token: string;
     is_enabled: boolean;
@@ -18,6 +24,33 @@ export interface WhatsAppConfig {
     display_phone_number?: string;
     greeting_message?: string;
 }
+
+/**
+ * Columns a caller may write, and how the value is stored.
+ *
+ * This list is also the SQL whitelist. `updateStoreConfig` used to build its
+ * UPDATE from `Object.entries(req.body)`, interpolating the caller's own keys
+ * as column names - so a store admin could write arbitrary SQL into the
+ * statement. Column names now only ever come from here.
+ */
+const WRITABLE_COLUMNS = {
+    phone_number_id: 'plain',
+    access_token: 'secret',
+    app_secret: 'secret',
+    business_account_id: 'plain',
+    webhook_verify_token: 'plain',
+    is_enabled: 'plain',
+    auto_reply_enabled: 'plain',
+    business_hours: 'json',
+    away_message: 'plain',
+    greeting_message: 'plain',
+    display_phone_number: 'plain',
+} as const;
+
+type WritableColumn = keyof typeof WRITABLE_COLUMNS;
+
+/** Columns the table declares NOT NULL, so a first save must carry them. */
+const REQUIRED_ON_INSERT: WritableColumn[] = ['phone_number_id', 'access_token', 'webhook_verify_token'];
 
 export class WhatsAppService {
 
@@ -45,135 +78,86 @@ export class WhatsAppService {
         if (result.rows.length === 0) return null;
 
         const config = result.rows[0];
-        // Decrypt token for internal use, but we might not want to return it to UI masked
+        // Decrypt secrets for internal use. Neither ever leaves the server:
+        // the controller strips both before answering the browser.
         config.access_token = this.decryptToken(config.access_token);
+        config.app_secret = config.app_secret ? this.decryptToken(config.app_secret) : null;
         return config;
     }
 
+    /**
+     * Every store that claims this `phone_number_id`, with its signing secret.
+     *
+     * The webhook has nothing else to identify the sender by, and it has to
+     * pick a secret BEFORE it can verify anything - so this reads an
+     * unverified value out of the payload. That is safe: a forged
+     * phone_number_id only selects a secret the forger cannot sign with.
+     *
+     * Returns a list rather than one row because nothing stops two stores
+     * pasting the same id (one of them in error); trying each candidate is
+     * cheaper and safer than guessing which is right.
+     */
+    async getSigningCandidates(phoneNumberId: string): Promise<{ storeId: string; appSecret: string | null }[]> {
+        if (!phoneNumberId) return [];
+        const result = await db.query(
+            'SELECT store_id, app_secret FROM whatsapp_config WHERE phone_number_id = $1',
+            [phoneNumberId],
+        );
+        return result.rows.map((r: any) => ({
+            storeId: r.store_id,
+            appSecret: r.app_secret ? this.decryptToken(r.app_secret) : null,
+        }));
+    }
+
+    /**
+     * Create or update a store's connection.
+     *
+     * Partial by design: the UI sends only what changed, and an absent secret
+     * means "keep the one you have" rather than "clear it" - a blank token box
+     * must never wipe a working connection.
+     */
     async updateStoreConfig(storeId: string, config: Partial<WhatsAppConfig>): Promise<void> {
-        // If updating token, encrypt it first
-        let accessToken = config.access_token;
-        if (accessToken) {
-            accessToken = this.encryptToken(accessToken);
-        }
+        const entries = (Object.keys(config) as WritableColumn[])
+            .filter(k => k in WRITABLE_COLUMNS && (config as any)[k] !== undefined)
+            .map(k => {
+                const kind = WRITABLE_COLUMNS[k];
+                const raw = (config as any)[k];
+                if (kind === 'secret') return [k, this.encryptToken(String(raw))] as const;
+                if (kind === 'json') return [k, JSON.stringify(raw)] as const;
+                return [k, raw] as const;
+            });
 
-        const query = `
-            INSERT INTO whatsapp_config (
-                store_id, phone_number_id, access_token, business_account_id, webhook_verify_token, 
-                is_enabled, auto_reply_enabled, business_hours, away_message, greeting_message, display_phone_number, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
-            ON CONFLICT (store_id) DO UPDATE SET
-                phone_number_id = COALESCE(EXCLUDED.phone_number_id, whatsapp_config.phone_number_id),
-                access_token = COALESCE(EXCLUDED.access_token, whatsapp_config.access_token),
-                business_account_id = COALESCE(EXCLUDED.business_account_id, whatsapp_config.business_account_id),
-                webhook_verify_token = COALESCE(EXCLUDED.webhook_verify_token, whatsapp_config.webhook_verify_token),
-                is_enabled = COALESCE(EXCLUDED.is_enabled, whatsapp_config.is_enabled),
-                auto_reply_enabled = COALESCE(EXCLUDED.auto_reply_enabled, whatsapp_config.auto_reply_enabled),
-                business_hours = COALESCE(EXCLUDED.business_hours, whatsapp_config.business_hours),
-                away_message = COALESCE(EXCLUDED.away_message, whatsapp_config.away_message),
-                greeting_message = COALESCE(EXCLUDED.greeting_message, whatsapp_config.greeting_message),
-                display_phone_number = COALESCE(EXCLUDED.display_phone_number, whatsapp_config.display_phone_number),
-                updated_at = NOW()
-        `;
+        if (entries.length === 0) return;
 
-        // We need existing values if this is a partial update and valid token is not provided
-        // But for simplicity in ON CONFLICT implementation we can rely on COALESCE provided we pass NULL for undefined
-
-        // However, standard SQL parameters matching is safer if we fetch existing or just assume full payload from controller
-        // Let's assume the controller passes valid encrypted or new values. 
-        // For a true partial update where we don't know the other fields, fetching first is best or dynamic query construction.
-        // Dynamic query is better here.
-
-        const fields: string[] = [];
-        const values: any[] = [];
-        let idx = 1;
-
-        if (config.phone_number_id) { fields.push(`phone_number_id = $${idx++}`); values.push(config.phone_number_id); }
-        if (accessToken) { fields.push(`access_token = $${idx++}`); values.push(accessToken); }
-        if (config.business_account_id !== undefined) { fields.push(`business_account_id = $${idx++}`); values.push(config.business_account_id); }
-        if (config.webhook_verify_token) { fields.push(`webhook_verify_token = $${idx++}`); values.push(config.webhook_verify_token); }
-        if (config.is_enabled !== undefined) { fields.push(`is_enabled = $${idx++}`); values.push(config.is_enabled); }
-        if (config.auto_reply_enabled !== undefined) { fields.push(`auto_reply_enabled = $${idx++}`); values.push(config.auto_reply_enabled); }
-        if (config.business_hours) { fields.push(`business_hours = $${idx++}`); values.push(config.business_hours); }
-        if (config.away_message !== undefined) { fields.push(`away_message = $${idx++}`); values.push(config.away_message); }
-        if (config.greeting_message !== undefined) { fields.push(`greeting_message = $${idx++}`); values.push(config.greeting_message); }
-        if (config.display_phone_number !== undefined) { fields.push(`display_phone_number = $${idx++}`); values.push(config.display_phone_number); }
-
-        if (fields.length === 0) return;
-
-        fields.push(`updated_at = NOW()`);
-
-        // Check if exists
         const exists = await db.query('SELECT 1 FROM whatsapp_config WHERE store_id = $1', [storeId]);
 
-        if (exists.rows.length === 0) {
-            // Insert (Caller of this method should ideally ensure critical fields are present for new insert)
-            // For robust partial update on non-existent record, we might fail DB constraints.
-            // Let's assume controller handles validation.
-            // But simpler logic: UPSERT with explicit query above is better if we have all data.
-            // Since we want to support partial updates easily, let's use the dynamic update if exists, else insert.
-            // For now, let's fallback to the full UPSERT query with specific params handling in controller or detailed service method.
-            // Reverting to the static UPSERT assumption that critical fields are provided or we fetch existing.
-
-            // Actually, let's stick to the simpler static query but handle undefined params by passing null to SQL but existing columns need handling.
-            // Recommendation: Just run the upsert with COALESCE as initially planned, but pass NULL for undefined properties.
-            const params = [
-                storeId,
-                config.phone_number_id || null,
-                accessToken || null,
-                config.business_account_id || null,
-                config.webhook_verify_token || null,
-                config.is_enabled, // might be undefined, will be passed as null
-                config.auto_reply_enabled,
-                JSON.stringify(config.business_hours) || null,
-                config.away_message || null,
-                config.greeting_message || null,
-                config.display_phone_number || null
-            ];
-
-            // Note: pg driver treats undefined as null for parameters usually? No, it throws. We must ensure null.
-            const cleanParams = params.map(p => p === undefined ? null : p);
-
-            await db.query(`
-                INSERT INTO whatsapp_config (
-                    store_id, phone_number_id, access_token, business_account_id, webhook_verify_token, 
-                    is_enabled, auto_reply_enabled, business_hours, away_message, greeting_message, display_phone_number, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
-                ON CONFLICT (store_id) DO UPDATE SET
-                    phone_number_id = COALESCE($2, whatsapp_config.phone_number_id),
-                    access_token = COALESCE($3, whatsapp_config.access_token),
-                    business_account_id = COALESCE($4, whatsapp_config.business_account_id),
-                    webhook_verify_token = COALESCE($5, whatsapp_config.webhook_verify_token),
-                    is_enabled = COALESCE($6, whatsapp_config.is_enabled),
-                    auto_reply_enabled = COALESCE($7, whatsapp_config.auto_reply_enabled),
-                    business_hours = COALESCE($8, whatsapp_config.business_hours),
-                    away_message = COALESCE($9, whatsapp_config.away_message),
-                    greeting_message = COALESCE($10, whatsapp_config.greeting_message),
-                    display_phone_number = COALESCE($11, whatsapp_config.display_phone_number),
-                    updated_at = NOW()
-            `, cleanParams);
-        } else {
-            // Standard dynamic update
-            let updateQuery = 'UPDATE whatsapp_config SET ';
-            const updateValues = [];
-            let i = 1;
-
-            for (const [key, value] of Object.entries(config)) {
-                if (key === 'access_token') {
-                    updateQuery += `access_token = $${i++}, `;
-                    updateValues.push(this.encryptToken(value as string));
-                } else if (value !== undefined) {
-                    updateQuery += `${key} = $${i++}, `;
-                    updateValues.push(key === 'business_hours' ? JSON.stringify(value) : value);
-                }
-            }
-            updateQuery += `updated_at = NOW() WHERE store_id = $${i}`;
-            updateValues.push(storeId);
-
-            await db.query(updateQuery, updateValues);
+        if (exists.rows.length > 0) {
+            const sets = entries.map(([col], i) => `${col} = $${i + 1}`);
+            const values: any[] = entries.map(([, v]) => v);
+            values.push(storeId);
+            await db.query(
+                `UPDATE whatsapp_config SET ${sets.join(', ')}, updated_at = NOW() WHERE store_id = $${values.length}`,
+                values,
+            );
+            return;
         }
+
+        const given = entries.map(([col]) => col);
+        const missing = REQUIRED_ON_INSERT.filter(col => !given.includes(col));
+        if (missing.length > 0) {
+            // A clear message beats a raw not-null violation: this is what the
+            // admin sees if they try to save half a connection.
+            throw new Error(`Cannot create a WhatsApp connection without: ${missing.join(', ')}`);
+        }
+
+        const cols = ['store_id', ...given];
+        const values: any[] = [storeId, ...entries.map(([, v]) => v)];
+        const placeholders = values.map((_, i) => `$${i + 1}`);
+        await db.query(
+            `INSERT INTO whatsapp_config (${cols.join(', ')}, updated_at)
+             VALUES (${placeholders.join(', ')}, NOW())`,
+            values,
+        );
     }
 
     // --- Messaging Section ---
