@@ -211,6 +211,32 @@ const main = async () => {
     check('store B receives on its own secret, independently of A',
         goodB.status === 200 && landedB.includes('hello store B'), `status ${goodB.status} ${JSON.stringify(landedB)}`);
 
+    // ── The invisible character the clipboard adds ───────────────────────────
+    // Meta's dashboard wraps ids in Unicode directional isolates, so a mouse
+    // selection can carry a trailing U+2069 that renders as nothing. It looks
+    // right in the box, in the database and in a log line, and matches
+    // nothing: every send comes back "Object with ID '…' does not exist" and
+    // every inbound message finds no store. This is what took a real shop's
+    // WhatsApp down in both directions at once.
+    const pasted = await req('PUT', '/whatsapp/config', {
+        phone_number_id: `${PHONE_B}⁩`,
+        business_account_id: `​waba-${RUN}`,
+    }, bearer(tokenB));
+    const { rows: afterPaste } = await db.query(
+        'SELECT phone_number_id, business_account_id FROM whatsapp_config WHERE store_id = $1', [STORE_B],
+    );
+    check('an id pasted with an invisible character is stored clean',
+        pasted.status === 200
+        && afterPaste[0]?.phone_number_id === PHONE_B
+        && afterPaste[0]?.business_account_id === `waba-${RUN}`,
+        JSON.stringify(afterPaste[0]));
+
+    const afterPasteWebhook = await fireWebhook(inboundPayload(PHONE_B, '260970000555', 'after the paste'), SECRET_B);
+    const landedAfter = await messagesFor(STORE_B);
+    check('and messages still arrive for it',
+        afterPasteWebhook.status === 200 && landedAfter.includes('after the paste'),
+        `status ${afterPasteWebhook.status}`);
+
     // ── Saving rules ─────────────────────────────────────────────────────────
     const blank = await req('PUT', '/whatsapp/config', { app_secret: '   ' }, bearer(tokenA));
     const afterBlank = await req('GET', '/whatsapp/config', null, bearer(tokenA));

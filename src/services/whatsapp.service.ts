@@ -49,6 +49,31 @@ const WRITABLE_COLUMNS = {
 
 type WritableColumn = keyof typeof WRITABLE_COLUMNS;
 
+/**
+ * Invisible characters that survive a copy-and-paste.
+ *
+ * Meta's dashboard wraps ids in Unicode directional isolates, so selecting a
+ * Phone Number ID with the mouse can carry a trailing U+2069 that renders as
+ * nothing at all. The value then looks perfect in the input box, in the
+ * database and in a log line, and matches nothing: outbound gets "Object with
+ * ID '…' does not exist" from Meta, and inbound finds no store for the id Meta
+ * sends. `String.prototype.trim` is no help - these are format characters, not
+ * whitespace.
+ *
+ * None of them belongs in an id, a token or a secret, so they are dropped
+ * rather than rejected: the person pasting cannot see what they pasted.
+ */
+const INVISIBLE_CHARS = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+
+/** A pasted identifier or secret, with what the clipboard added taken off. */
+export const stripInvisible = (value: string): string => String(value ?? '').replace(INVISIBLE_CHARS, '').trim();
+
+/** Columns that hold an id, a token or a secret - never prose. */
+const SANITIZED_COLUMNS: WritableColumn[] = [
+    'phone_number_id', 'business_account_id', 'webhook_verify_token',
+    'display_phone_number', 'access_token', 'app_secret',
+];
+
 /** Columns the table declares NOT NULL, so a first save must carry them. */
 const REQUIRED_ON_INSERT: WritableColumn[] = ['phone_number_id', 'access_token', 'webhook_verify_token'];
 
@@ -80,8 +105,8 @@ export class WhatsAppService {
         const config = result.rows[0];
         // Decrypt secrets for internal use. Neither ever leaves the server:
         // the controller strips both before answering the browser.
-        config.access_token = this.decryptToken(config.access_token);
-        config.app_secret = config.app_secret ? this.decryptToken(config.app_secret) : null;
+        config.access_token = stripInvisible(this.decryptToken(config.access_token));
+        config.app_secret = config.app_secret ? stripInvisible(this.decryptToken(config.app_secret)) : null;
         return config;
     }
 
@@ -101,11 +126,11 @@ export class WhatsAppService {
         if (!phoneNumberId) return [];
         const result = await db.query(
             'SELECT store_id, app_secret FROM whatsapp_config WHERE phone_number_id = $1',
-            [phoneNumberId],
+            [stripInvisible(phoneNumberId)],
         );
         return result.rows.map((r: any) => ({
             storeId: r.store_id,
-            appSecret: r.app_secret ? this.decryptToken(r.app_secret) : null,
+            appSecret: r.app_secret ? stripInvisible(this.decryptToken(r.app_secret)) : null,
         }));
     }
 
@@ -121,7 +146,8 @@ export class WhatsAppService {
             .filter(k => k in WRITABLE_COLUMNS && (config as any)[k] !== undefined)
             .map(k => {
                 const kind = WRITABLE_COLUMNS[k];
-                const raw = (config as any)[k];
+                let raw = (config as any)[k];
+                if (SANITIZED_COLUMNS.includes(k) && typeof raw === 'string') raw = stripInvisible(raw);
                 if (kind === 'secret') return [k, this.encryptToken(String(raw))] as const;
                 if (kind === 'json') return [k, JSON.stringify(raw)] as const;
                 return [k, raw] as const;

@@ -2224,6 +2224,21 @@ async function initializeDatabase() {
         // The webhook has only a phone_number_id to go on, and it looks the
         // store up before it can verify anything.
         await client.query(`CREATE INDEX IF NOT EXISTS idx_whatsapp_config_phone_number_id ON whatsapp_config(phone_number_id);`);
+        // Ids pasted out of Meta's dashboard can carry an invisible Unicode
+        // directional isolate (U+2069 and friends). The value then looks right
+        // everywhere a person can look and matches nothing: Meta answers
+        // "Object with ID '...' does not exist" on every send, and every
+        // inbound message finds no store. Clean what is already stored; new
+        // saves are stripped in whatsapp.service.
+        await client.query(`
+            UPDATE whatsapp_config SET
+                phone_number_id = regexp_replace(phone_number_id, E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]', '', 'g'),
+                business_account_id = regexp_replace(COALESCE(business_account_id, ''), E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]', '', 'g'),
+                webhook_verify_token = regexp_replace(webhook_verify_token, E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]', '', 'g')
+            WHERE phone_number_id ~ E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]'
+               OR business_account_id ~ E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]'
+               OR webhook_verify_token ~ E'[\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF]';
+        `);
 
         await client.query(`
             CREATE TABLE IF NOT EXISTS whatsapp_conversations (
