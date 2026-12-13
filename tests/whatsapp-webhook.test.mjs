@@ -27,17 +27,22 @@ const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:password
 const RUN = `wahook-${Date.now()}`;
 const STORE_A = `store-a-${RUN}`;
 const STORE_B = `store-b-${RUN}`;
+const STORE_C = `store-c-${RUN}`;
 const ADMIN_A = `admin-a-${RUN}`;
 const ADMIN_B = `admin-b-${RUN}`;
+const ADMIN_C = `admin-c-${RUN}`;
 const PASSWORD = 'wahook-password-1';
 
 // Each store's Meta app: its own phone number id, its own app secret.
 const PHONE_A = `phone-id-a-${RUN}`;
 const PHONE_B = `phone-id-b-${RUN}`;
+const PHONE_C = `phone-id-c-${RUN}`;
 const SECRET_A = `app-secret-a-${RUN}`;
 const SECRET_B = `app-secret-b-${RUN}`;
+const SECRET_C = `app-secret-c-${RUN}`;
 const VERIFY_A = `verify-a-${RUN}`;
 const VERIFY_B = `verify-b-${RUN}`;
+const VERIFY_C = `verify-c-${RUN}`;
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -115,8 +120,8 @@ const seedUser = async (id, storeId, role) => {
 };
 
 const cleanup = async () => {
-    const stores = [STORE_A, STORE_B];
-    const users = [ADMIN_A, ADMIN_B];
+    const stores = [STORE_A, STORE_B, STORE_C];
+    const users = [ADMIN_A, ADMIN_B, ADMIN_C];
     await db.query('DELETE FROM whatsapp_messages WHERE store_id = ANY($1)', [stores]).catch(() => {});
     await db.query('DELETE FROM whatsapp_conversations WHERE store_id = ANY($1)', [stores]).catch(() => {});
     await db.query('DELETE FROM whatsapp_config WHERE store_id = ANY($1)', [stores]).catch(() => {});
@@ -128,12 +133,13 @@ const main = async () => {
     await db.connect();
     await cleanup();
 
-    for (const [store, owner] of [[STORE_A, ADMIN_A], [STORE_B, ADMIN_B]]) {
+    for (const [store, owner] of [[STORE_A, ADMIN_A], [STORE_B, ADMIN_B], [STORE_C, ADMIN_C]]) {
         await db.query('INSERT INTO stores (id, name, owner_id, status) VALUES ($1,$2,$3,$4)',
             [store, `Store ${store}`, owner, 'active']);
     }
     await seedUser(ADMIN_A, STORE_A, 'admin');
     await seedUser(ADMIN_B, STORE_B, 'admin');
+    await seedUser(ADMIN_C, STORE_C, 'admin');
 
     const login = async (id) => {
         const r = await req('POST', '/auth/login', { email: `${id}@test.local`, password: PASSWORD });
@@ -142,6 +148,7 @@ const main = async () => {
     };
     const tokenA = await login(ADMIN_A);
     const tokenB = await login(ADMIN_B);
+    const tokenC = await login(ADMIN_C);
 
     // ── Each store connects its own Meta app ─────────────────────────────────
     const saveA = await req('PUT', '/whatsapp/config', {
@@ -236,6 +243,43 @@ const main = async () => {
     check('and messages still arrive for it',
         afterPasteWebhook.status === 200 && landedAfter.includes('after the paste'),
         `status ${afterPasteWebhook.status}`);
+
+    // ── Adding the App Secret later, on its own ──────────────────────────────
+    // A shop that connected before the App Secret existed has to add one, and
+    // it must not have to re-enter the rest. It CAN'T: the access token is
+    // write-only, so the one thing the form cannot show is the one thing it
+    // would be asking for. Store C is that shop — connected, no secret.
+    const connectC = await req('PUT', '/whatsapp/config', {
+        phone_number_id: PHONE_C,
+        access_token: `access-token-c-${RUN}`,
+        webhook_verify_token: VERIFY_C,
+        is_enabled: true,
+    }, bearer(tokenC));
+
+    const beforeSecret = await req('GET', '/whatsapp/config', null, bearer(tokenC));
+    check('a connected store gets its ids back, so nothing has to be retyped',
+        connectC.status === 200
+        && beforeSecret.data?.phone_number_id === PHONE_C
+        && beforeSecret.data?.webhook_verify_token === VERIFY_C
+        && beforeSecret.data?.access_token_set === true
+        && beforeSecret.data?.app_secret_set === false,
+        JSON.stringify({ id: beforeSecret.data?.phone_number_id, token: beforeSecret.data?.access_token_set, secret: beforeSecret.data?.app_secret_set }));
+
+    const secretOnly = await req('PUT', '/whatsapp/config', { app_secret: SECRET_C }, bearer(tokenC));
+    const afterSecret = await req('GET', '/whatsapp/config', null, bearer(tokenC));
+    check('the App Secret can be saved alone, keeping the id and the token',
+        secretOnly.status === 200
+        && afterSecret.data?.app_secret_set === true
+        && afterSecret.data?.phone_number_id === PHONE_C
+        && afterSecret.data?.access_token_set === true
+        && afterSecret.data?.webhook_verify_token === VERIFY_C,
+        JSON.stringify({ id: afterSecret.data?.phone_number_id, token: afterSecret.data?.access_token_set, secret: afterSecret.data?.app_secret_set }));
+
+    const cWebhook = await fireWebhook(inboundPayload(PHONE_C, '260970000777', 'replies work now'), SECRET_C);
+    const cInbox = await messagesFor(STORE_C);
+    check('and that secret alone turns the inbox on',
+        cWebhook.status === 200 && cInbox.includes('replies work now'),
+        `status ${cWebhook.status} ${JSON.stringify(cInbox)}`);
 
     // ── Saving rules ─────────────────────────────────────────────────────────
     const blank = await req('PUT', '/whatsapp/config', { app_secret: '   ' }, bearer(tokenA));
