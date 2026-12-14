@@ -3,16 +3,14 @@ FROM node:20-alpine AS builder
 
 WORKDIR /usr/src/app
 
-# Copy package files
+# Install dependencies from the lockfile before the source is copied, so a
+# source-only change reuses the installed layer. `npm ci` (not `npm install`)
+# keeps the image reproducible and skips dependency resolution entirely.
 COPY package*.json ./
-
-# Copy source code
-COPY . .
-
-# Install all dependencies (including devDependencies for building)
-RUN npm install
+RUN npm ci --no-audit --no-fund
 
 # Build the TypeScript code
+COPY . .
 RUN npm run build
 
 # Production stage
@@ -20,14 +18,16 @@ FROM node:20-alpine
 
 WORKDIR /usr/src/app
 
-# Copy package files
-COPY package*.json ./
-
-# Install only production dependencies
-RUN npm install --omit=dev --ignore-scripts
-
-# Copy compiled code from builder stage
+# Copy the compiled output BEFORE installing. This is what serialises the two
+# stages: without an edge back to the builder, BuildKit runs this stage's
+# install at the same time as the builder's, and two concurrent installs of
+# ~460 packages exhaust the 1 GiB production VM — on 2026-12-14 the builder
+# install died with ECONNRESET after 14 minutes of swap thrash while the npm
+# registry itself was answering in under 200ms.
 COPY --from=builder /usr/src/app/dist ./dist
+
+COPY package*.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
 # Create necessary directories for the application. `archives` must exist in
 # the image: store deletion writes a full archive before destroying anything,
