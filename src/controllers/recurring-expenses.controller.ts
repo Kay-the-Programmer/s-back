@@ -4,6 +4,7 @@ import { RecurringExpense } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService } from '../services/accounting.service';
+import { checkExpenseAccounts } from './expenses.controller';
 
 export const getRecurringExpenses = async (req: express.Request, res: express.Response) => {
     try {
@@ -44,8 +45,15 @@ export const createRecurringExpense = async (req: express.Request, res: express.
     const storeId = (req as any).tenant?.storeId;
 
     if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
+    if (!(Number(amount) > 0)) return res.status(400).json({ message: 'The amount must be above zero.' });
 
     try {
+        // The same check a one-off expense gets: a schedule that would post to
+        // another store's account, or onto revenue or stock, is refused now
+        // rather than failing (or worse, succeeding) every month.
+        const checked = await checkExpenseAccounts(db, storeId, expenseAccountId, paymentAccountId);
+        if (!checked.ok) return res.status(400).json({ message: checked.message });
+
         // nextRunDate is initially the startDate
         const result = await db.query(
             `INSERT INTO recurring_expenses (
@@ -55,8 +63,8 @@ export const createRecurringExpense = async (req: express.Request, res: express.
             )
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
             [
-                id, storeId, description, amount, expenseAccountId, expenseAccountName,
-                paymentAccountId, paymentAccountName, category, reference,
+                id, storeId, description, amount, expenseAccountId, checked.expenseAccount.name ?? expenseAccountName,
+                paymentAccountId, checked.paymentAccount.name ?? paymentAccountName, category, reference,
                 frequency, startDate, startDate, userId
             ]
         );
@@ -88,13 +96,17 @@ export const updateRecurringExpense = async (req: express.Request, res: express.
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
 
+        if (!(Number(amount) > 0)) return res.status(400).json({ message: 'The amount must be above zero.' });
+        const checked = await checkExpenseAccounts(db, storeId, expenseAccountId, paymentAccountId);
+        if (!checked.ok) return res.status(400).json({ message: checked.message });
+
         const result = await db.query(
             `UPDATE recurring_expenses 
              SET description = $1, amount = $2, expense_account_id = $3, expense_account_name = $4,
                  payment_account_id = $5, payment_account_name = $6, category = $7, reference = $8,
                  frequency = $9, status = $10, updated_at = NOW()
              WHERE id = $11 AND store_id = $12 RETURNING *`,
-            [description, amount, expenseAccountId, expenseAccountName, paymentAccountId, paymentAccountName, category, reference, frequency, status, id, storeId]
+            [description, amount, expenseAccountId, checked.expenseAccount.name ?? expenseAccountName, paymentAccountId, checked.paymentAccount.name ?? paymentAccountName, category, reference, frequency, status, id, storeId]
         );
 
         if (result.rowCount === 0) {
@@ -141,80 +153,78 @@ export const processRecurringExpenses = async (req: express.Request, res: expres
     }
 };
 
+/**
+ * Post every recurring expense that is due. Each runs in its OWN transaction:
+ * one store's bad schedule (a deleted account, a closed period) used to roll
+ * back every store's expenses for the day and leave them all unposted. The
+ * accounts are re-checked at run time against the schedule's own store, since
+ * they may have changed since it was saved.
+ */
 export const runRecurringExpenses = async (): Promise<number> => {
     const today = new Date().toISOString().split('T')[0];
-    const client = await (db as any)._pool.connect();
+    const due = await db.query(
+        `SELECT id FROM recurring_expenses WHERE status = 'active' AND next_run_date <= $1`,
+        [today]
+    );
     let processedCount = 0;
 
-    try {
-        await client.query('BEGIN');
+    for (const { id } of due.rows) {
+        const client = await (db as any)._pool.connect();
+        try {
+            await client.query('BEGIN');
+            const locked = await client.query(
+                `SELECT * FROM recurring_expenses WHERE id = $1 AND status = 'active' AND next_run_date <= $2 FOR UPDATE SKIP LOCKED`,
+                [id, today],
+            );
+            if (!locked.rowCount) { await client.query('ROLLBACK'); continue; }
+            const rexp = toCamelCase(locked.rows[0]) as RecurringExpense & { storeId: string };
+            const storeId = (rexp as any).storeId;
 
-        // Find all active recurring expenses where next_run_date <= today
-        const result = await client.query(
-            `SELECT * FROM recurring_expenses WHERE status = 'active' AND next_run_date <= $1`,
-            [today]
-        );
+            const checked = await checkExpenseAccounts(client, storeId, rexp.expenseAccountId, rexp.paymentAccountId);
+            if (!checked.ok) {
+                await client.query('ROLLBACK');
+                console.error(`Recurring expense ${id} (store ${storeId}) skipped: ${checked.message}`);
+                continue;
+            }
 
-        const recurringExpenses = toCamelCase(result.rows) as RecurringExpense[];
-
-        for (const rexp of recurringExpenses) {
             const expenseId = generateId('exp');
-
-            // 1. Create the actual expense record
             await client.query(
                 `INSERT INTO expenses (id, store_id, date, description, amount, expense_account_id, expense_account_name, payment_account_id, payment_account_name, category, reference, created_by)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-                [
-                    expenseId,
-                    (rexp as any).storeId,
-                    rexp.nextRunDate,
-                    rexp.description,
-                    rexp.amount,
-                    rexp.expenseAccountId,
-                    rexp.expenseAccountName,
-                    rexp.paymentAccountId,
-                    rexp.paymentAccountName,
-                    rexp.category,
-                    rexp.reference,
-                    'system'
-                ]
+                [expenseId, storeId, rexp.nextRunDate, rexp.description, rexp.amount,
+                 rexp.expenseAccountId, checked.expenseAccount.name, rexp.paymentAccountId, checked.paymentAccount.name,
+                 rexp.category, rexp.reference, 'system']
             );
-
-            // 2. Record in accounting
             await accountingService.recordExpense({
                 id: expenseId,
                 date: rexp.nextRunDate,
                 description: rexp.description,
                 amount: rexp.amount,
                 expenseAccountId: rexp.expenseAccountId,
-                expenseAccountName: rexp.expenseAccountName,
+                expenseAccountName: checked.expenseAccount.name,
                 paymentAccountId: rexp.paymentAccountId,
-                paymentAccountName: rexp.paymentAccountName,
+                paymentAccountName: checked.paymentAccount.name,
                 category: rexp.category,
                 reference: rexp.reference,
                 createdBy: 'system',
                 createdAt: new Date().toISOString()
-            }, client, (rexp as any).storeId);
+            }, client, storeId);
 
-            // 3. Update next_run_date based on frequency
             const nextDate = calculateNextRunDate(rexp.nextRunDate, rexp.frequency);
             await client.query(
                 'UPDATE recurring_expenses SET next_run_date = $1, updated_at = NOW() WHERE id = $2',
                 [nextDate, rexp.id]
             );
-
+            await client.query('COMMIT');
             processedCount++;
+        } catch (error) {
+            await client.query('ROLLBACK').catch(() => {});
+            console.error(`Recurring expense ${id} failed:`, (error as any)?.message || error);
+        } finally {
+            client.release();
         }
-
-        await client.query('COMMIT');
-        return processedCount;
-    } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('Error running recurring expenses:', error);
-        throw error;
-    } finally {
-        client.release();
     }
+    return processedCount;
 };
 
 function calculateNextRunDate(currentDateStr: string, frequency: string): string {

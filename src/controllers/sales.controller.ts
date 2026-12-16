@@ -13,13 +13,14 @@ import {
     consumeOverride,
     loadThresholds,
 } from '../services/override.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked, PostingInputError } from '../services/accounting.service';
 import { notifyStoreOwner, sendTemplatedEmail } from '../services/email-template.service';
 import LencoService from '../services/lenco.service';
 
 import { awardPointsForSale, voidPointsForSale } from '../services/loyalty.service';
 import SocketService from '../services/socket.service';
 import { periodBounds } from '../utils/revenue';
+import { cancelSaleInTx, CancelRefusedError } from '../services/sale-cancel.service';
 
 export const getSales = async (req: express.Request, res: express.Response) => {
     const { startDate, endDate, customerId, paymentStatus } = req.query as { [key: string]: string };
@@ -185,6 +186,9 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
         if (!Array.isArray(items) || items.length === 0) {
             return res.status(400).json({ message: 'No items provided' });
         }
+        if (items.some(it => !(Number(it?.amount) >= 0) || !((it?.quantity ?? 1) > 0))) {
+            return res.status(400).json({ message: 'Each item needs an amount of zero or more and a quantity above zero.' });
+        }
 
         await client.query('BEGIN');
 
@@ -231,18 +235,13 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
             [payId, transactionId, timestamp, total, paymentMethod || 'Cash', storeId]
         );
 
-        // Best-effort accounting — isolated by a savepoint so a books failure
-        // never blocks recording the sale.
-        await client.query('SAVEPOINT acc');
-        try {
-            await accountingService.recordSale(
-                { transactionId, timestamp, total, subtotal: total, tax: 0, discount: 0, paymentStatus: 'paid', amountPaid: total, storeCreditUsed: 0, cart } as any,
-                client, storeId
-            );
-        } catch (accErr) {
-            await client.query('ROLLBACK TO SAVEPOINT acc');
-            console.error('Quick sale accounting skipped:', accErr);
-        }
+        // Posted in the same transaction, and a failure fails the sale. This
+        // used to be "best effort" behind a savepoint, which recorded a sale
+        // — money in the drawer — that the books never heard of.
+        await accountingService.recordSale(
+            { transactionId, timestamp, total, subtotal: total, tax: 0, discount: 0, paymentStatus: 'paid', amountPaid: total, storeCreditUsed: 0, cart, payments: [{ amount: total, method: paymentMethod || 'Cash' }] } as any,
+            client, storeId
+        );
 
         try { await auditService.log(req.user!, 'Quick Sale', `Transaction ID: ${transactionId}, Total: ${Number(total).toFixed(2)}`, client); } catch { /* non-fatal */ }
 
@@ -255,6 +254,7 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
         });
     } catch (error: any) {
         try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        if (sendIfBooksLocked(res, error)) return;
         console.error('Quick sale error:', error);
         res.status(500).json({ message: 'Failed to record quick sale' });
     } finally {
@@ -279,6 +279,39 @@ const taxClassesFor = async (cart: any[], storeId: string): Promise<Map<string, 
         [storeId, ids],
     );
     return new Map(rows.map((r: any) => [String(r.id), String(r.tax_class)]));
+};
+
+/**
+ * How far below the catalogue a cart is priced, in money: for each line, the
+ * shortfall between the lowest price the catalogue offers for that item and
+ * the price rung up, times the quantity. Zero for a cart at catalogue prices.
+ */
+const markdownBelowCatalogue = async (cart: any[], storeId: string): Promise<number> => {
+    const ids = Array.from(new Set((cart ?? []).map(i => String(i?.productId)).filter(Boolean)));
+    if (!ids.length) return 0;
+    const { rows } = await db.query(
+        'SELECT id, price, carton_price, units_per_carton, variants FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
+        [storeId, ids],
+    );
+    const floor = new Map<string, number>();
+    for (const r of rows) {
+        const candidates = [Number(r.price)];
+        const perUnit = Number(r.carton_price) / Number(r.units_per_carton);
+        if (Number.isFinite(perUnit) && perUnit > 0) candidates.push(perUnit);
+        let variants: any = r.variants;
+        if (typeof variants === 'string') { try { variants = JSON.parse(variants); } catch { variants = null; } }
+        if (Array.isArray(variants)) for (const v of variants) { const vp = Number(v?.price); if (Number.isFinite(vp) && vp > 0) candidates.push(vp); }
+        const valid = candidates.filter(n => Number.isFinite(n) && n >= 0);
+        if (valid.length) floor.set(String(r.id), Math.min(...valid));
+    }
+    let shortfall = 0;
+    for (const line of cart) {
+        const f = floor.get(String(line?.productId));
+        if (f === undefined) continue;
+        const gap = f - (Number(line?.price) || 0);
+        if (gap > 0.0001) shortfall += gap * (Number(line?.quantity) || 0);
+    }
+    return round2(shortfall);
 };
 
 export const createSale = async (req: express.Request, res: express.Response) => {
@@ -318,6 +351,23 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         return res.status(400).json({ message: 'Cart is empty.' });
     }
 
+    // Every line sells something, at a price. A negative quantity put stock
+    // back and paid money out with nothing posted — a refund that skipped the
+    // returns flow, its checks and its manager override. Goods come back
+    // through a return; prices below zero are never right.
+    for (const line of saleData.cart) {
+        const q = Number(line?.quantity);
+        const p = Number(line?.price);
+        if (!Number.isFinite(q) || q <= 0) {
+            client.release();
+            return res.status(400).json({ message: 'Each line needs a quantity above zero. To take goods back, use a return.' });
+        }
+        if (!Number.isFinite(p) || p < 0) {
+            client.release();
+            return res.status(400).json({ message: 'A price cannot be negative.' });
+        }
+    }
+
     // Note: duplicate-request protection (X-Idempotency-Key) is handled globally
     // by the idempotency middleware, which replays the cached response for a
     // retried mutation. Nothing sale-specific is needed here.
@@ -348,7 +398,13 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // Spent before the sale is written. If the sale then fails the code is
         // gone and a manager must be asked again — the safer direction, since
         // the alternative is a code that survives to be tried once more.
-        const discountPct = discountPercentOf(discount, cartSubtotal);
+        // A line rung up below the catalogue price is a discount by another
+        // name, so it counts toward the same limit. The floor is the lowest
+        // price the catalogue itself offers for the item (unit, per-unit
+        // carton price, any variant), so legitimate carton and variant pricing
+        // never looks like a markdown. Only the shortfall below that counts.
+        const markdown = await markdownBelowCatalogue(saleData.cart, storeId);
+        const discountPct = discountPercentOf(round2(discount + markdown), round2(cartSubtotal + markdown));
         if (!canSelfAuthorize(req.user?.role)) {
             const thresholds = await loadThresholds(storeId);
             if (requiresOverride('discount', discountPct, thresholds)) {
@@ -442,6 +498,16 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         const amountPaid = paymentStatus === 'paid'
             ? total
             : round2(Math.min(Math.max(Number(saleData.amountPaid) || 0, 0), total));
+
+        // Money left owing must be owed BY someone. A walk-in sale on credit
+        // put the balance in Accounts Receivable with no customer behind it,
+        // so nobody could ever be asked for it and the receivables ledger no
+        // longer added up to the customers' balances. A phone number counts:
+        // the sale finds or creates the customer from it below.
+        const hasPhone = String(saleData.customerPhone || '').replace(/\D/g, '').length >= 7;
+        if (amountPaid < total - 0.005 && !saleData.customerId && !hasPhone) {
+            return res.status(400).json({ message: 'Choose the customer this sale is owed by, or take full payment.', code: 'CUSTOMER_REQUIRED' });
+        }
 
         // Overwrite the client-sent figures with the authoritative ones so every
         // downstream consumer (accounting, customer balance, response) agrees.
@@ -753,9 +819,9 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // was already recorded (e.g. a retry whose idempotency cache expired) —
         // signal "already there" rather than a retryable server failure.
         if (error?.code === '23505' && String(error?.constraint || '').startsWith('sales_')) {
-            return res.status(409).json({ message: 'This sale has already been recorded — it was not rung up twice.', transactionId });
+            return res.status(409).json({ message: 'This sale has already been recorded — it was not rung up twice.', transactionId, code: 'ALREADY_RECORDED' });
         }
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         console.error('Error creating sale:', error);
         res.status(500).json({ message: 'Failed to create sale' });
     } finally {
@@ -779,6 +845,23 @@ export const applyInvoicePayment = async (
     payment: { amount: number; date: string; method?: string; reference?: string },
     user: any,
 ) => {
+    // Paying with store credit spends the customer's store credit — the
+    // sub-ledger of the Store Credit Payable account the journal debits. It
+    // used to move the ledger and leave the customer's credit untouched, so
+    // the same credit could be spent again, and with no check that they had
+    // any. Refused when they do not have enough.
+    if (String(payment.method || '').toLowerCase() === 'store_credit') {
+        if (!sale.customer_id) throw new PostingInputError('Store credit belongs to a customer, and this invoice has none.');
+        const spent = await client.query(
+            `UPDATE customers SET store_credit = store_credit - $1
+              WHERE id = $2 AND store_id = $3 AND store_credit >= $1 - 0.005
+              RETURNING store_credit`,
+            [payment.amount, sale.customer_id, storeId],
+        );
+        if (!spent.rowCount) throw new PostingInputError('The customer does not have that much store credit.');
+        payment = { ...payment, method: 'store_credit' };
+    }
+
     const totalCents = Math.round(Number(sale.total) * 100);
     const newAmountPaid = Math.round((Number(sale.amount_paid) + Number(payment.amount)) * 100) / 100;
     const newPaymentStatus = Math.round(newAmountPaid * 100) >= totalCents ? 'paid' : 'partially_paid';
@@ -864,7 +947,8 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
     } catch (error: any) {
         await client.query('ROLLBACK');
         console.error('Error receiving customer payment:', error);
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
+        if (error instanceof PostingInputError) return res.status(400).json({ message: error.message });
         res.status(500).json({ message: 'Failed to record payment', error: error.message });
     } finally {
         client.release();
@@ -934,7 +1018,8 @@ export const recordPayment = async (req: express.Request, res: express.Response)
     } catch (error: any) {
         await client.query('ROLLBACK');
         console.error('Error recording payment:', error);
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
+        if (error instanceof PostingInputError) return res.status(400).json({ message: error.message });
         res.status(500).json({ message: 'Failed to record payment', error: error.message });
     } finally {
         client.release();
@@ -991,6 +1076,13 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
         }
         const previousTimestamp = new Date(existing.rows[0].timestamp).toISOString();
 
+        // A closed period stays closed in both directions: a sale may not be
+        // moved out of one (its figures were finalised with it in) nor into
+        // one. This edits the journal's date directly, so it must make the
+        // check the posting engine would have made.
+        await accountingService.assertOpenPeriod(storeId, previousTimestamp, client);
+        await accountingService.assertOpenPeriod(storeId, nextTimestamp, client);
+
         // Payments FIRST, and matched against the sale's stored timestamp rather
         // than a round-tripped string: a JS Date carries milliseconds, the column
         // can hold microseconds, so comparing to `previousTimestamp` would match
@@ -1004,17 +1096,20 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
             [nextTimestamp, id, storeId],
         );
 
+        // The books follow the sale, otherwise the P&L and cash-flow reports
+        // (which read journal_entries.date) would still show the old day.
+        // Only the sale's own entry, dated with the sale: a later cancellation
+        // (same source id) happened when it happened and stays there.
+        await client.query(
+            `UPDATE journal_entries SET date = $1
+             WHERE store_id = $2 AND source_type = 'sale' AND source_id = $3
+               AND date = (SELECT "timestamp" FROM sales WHERE transaction_id = $3 AND store_id = $2)`,
+            [nextTimestamp, storeId, id],
+        );
+
         await client.query(
             'UPDATE sales SET "timestamp" = $1 WHERE transaction_id = $2 AND store_id = $3',
             [nextTimestamp, id, storeId],
-        );
-
-        // The books follow the sale, otherwise the P&L and cash-flow reports
-        // (which read journal_entries.date) would still show the old day.
-        await client.query(
-            `UPDATE journal_entries SET date = $1
-             WHERE store_id = $2 AND source_type = 'sale' AND source_id = $3`,
-            [nextTimestamp, storeId, id],
         );
 
         const updated = await client.query(
@@ -1033,7 +1128,7 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
         return res.status(200).json(toCamelCase(updated.rows[0]));
     } catch (error) {
         await client.query('ROLLBACK');
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         console.error(`Error updating date for sale ${id}:`, error);
         return res.status(500).json({ message: 'Error updating the sale date' });
     } finally {
@@ -1056,83 +1151,50 @@ export const updateFulfillmentStatus = async (req: express.Request, res: express
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
+    const client = await db._pool.connect();
     try {
-        const client = await db._pool.connect();
-        try {
-            await client.query('BEGIN');
-
-            const saleResult = await client.query(
-                `SELECT s.*, 
-                 COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'costPrice', si.cost_at_sale, 'taxClass', si.tax_class)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart
-                 FROM sales s
-                 LEFT JOIN sale_items si ON s.transaction_id = si.sale_id AND si.store_id = s.store_id
-                 LEFT JOIN products p ON si.product_id = p.id AND p.store_id = s.store_id
-                 WHERE s.transaction_id = $1 AND s.store_id = $2
-                 GROUP BY s.transaction_id`,
-                [id, storeId]
-            );
-
-            if (saleResult.rowCount === 0) {
+        await client.query('BEGIN');
+        let previous: string;
+        let row: any;
+        if (status === 'cancelled') {
+            // One cancel for every caller: locks the sale, refuses one that is
+            // fully returned, and reverses only what its returns left.
+            const done = await cancelSaleInTx(client, storeId, id);
+            previous = done.before.fulfillmentStatus;
+            row = done.after;
+        } else {
+            const cur = await client.query('SELECT fulfillment_status FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE', [id, storeId]);
+            if (!cur.rowCount) {
                 await client.query('ROLLBACK');
                 return res.status(404).json({ message: 'Sale not found' });
             }
-
-            const sale = toCamelCase(saleResult.rows[0]);
-
-            if (sale.fulfillmentStatus === 'cancelled') {
+            previous = cur.rows[0].fulfillment_status;
+            if (previous === 'cancelled') {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ message: 'Order is already cancelled' });
             }
-
-            if (status === 'cancelled') {
-                for (const item of sale.cart) {
-                    // `AND track_stock` mirrors the sale: an item that never
-                    // decremented must not be put back, or cancelling an order
-                    // would conjure stock for food that was never counted.
-                    await client.query(
-                        'UPDATE products SET stock = stock + $1 WHERE id = $2 AND store_id = $3 AND track_stock',
-                        [item.quantity, item.productId, storeId]
-                    );
-                }
-
-                if (sale.customerId && sale.paymentStatus !== 'paid') {
-                    const balanceDue = Number(sale.total) - Number(sale.amountPaid || 0);
-                    if (balanceDue > 0) {
-                        await client.query(
-                            'UPDATE customers SET account_balance = account_balance - $1 WHERE id = $2 AND store_id = $3',
-                            [balanceDue, sale.customerId, storeId]
-                        );
-                    }
-                }
-
-                // Goods went back on the shelf, so the points go back too.
-                await voidPointsForSale({ storeId, saleId: id }, client);
-
-                await accountingService.voidSale(sale, client, storeId);
-            }
-
-            const result = await client.query(
+            row = (await client.query(
                 'UPDATE sales SET fulfillment_status = $1 WHERE transaction_id = $2 AND store_id = $3 RETURNING *',
                 [status, id, storeId]
-            );
-
-            await auditService.log(
-                req.user!,
-                'Update Order Status',
-                `Transaction ${id} status changed from ${sale.fulfillmentStatus} to ${status}`,
-                client
-            );
-
-            await client.query('COMMIT');
-            res.json(toCamelCase(result.rows[0]));
-        } catch (innerError) {
-            await client.query('ROLLBACK');
-            throw innerError;
-        } finally {
-            client.release();
+            )).rows[0];
         }
-    } catch (error) {
+
+        await auditService.log(
+            req.user!,
+            'Update Order Status',
+            `Transaction ${id} status changed from ${previous} to ${status}`,
+            client
+        );
+
+        await client.query('COMMIT');
+        res.json(toCamelCase(row));
+    } catch (error: any) {
+        await client.query('ROLLBACK').catch(() => {});
+        if (error instanceof CancelRefusedError) return res.status(error.status).json({ message: error.message, code: error.code });
+        if (sendIfBooksLocked(res, error)) return;
         console.error('Error updating fulfillment status:', error);
         res.status(500).json({ message: 'Error updating status' });
+    } finally {
+        client.release();
     }
 };

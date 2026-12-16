@@ -1,7 +1,7 @@
 import express from 'express';
 import db from '../db_client';
 import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { toCamelCase } from '../utils/helpers';
 
 const getActiveSessionWithItems = async (storeId: string) => {
@@ -127,15 +127,23 @@ export const finalizeStockTake = async (req: express.Request, res: express.Respo
         for (const item of session.items) {
             // session.items are raw DB rows — snake_case column names.
             const productId = item.product_id;
-            if (productId && item.counted !== null && Number(item.counted) !== Number(item.expected)) {
-                // Fetch current cost price to value the adjustment
-                const productRes = await client.query("SELECT cost_price FROM products WHERE id = $1 AND store_id = $2", [productId, storeId]);
-                const costPrice = productRes.rowCount > 0 ? parseFloat(productRes.rows[0].cost_price || 0) : 0;
-                const diff = Number(item.counted) - Number(item.expected);
-                totalAdjustmentValue += (diff * costPrice);
-
-                await client.query("UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3", [item.counted, productId, storeId]);
-            }
+            if (!productId || item.counted === null) continue;
+            // The count is compared with what the system holds NOW, under a
+            // row lock, not with the snapshot taken when the count started.
+            // A sale rung up mid-count already took its units out of stock
+            // and posted their cost; measuring against the old snapshot
+            // booked those same units a second time, as shrinkage.
+            const productRes = await client.query(
+                "SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE",
+                [productId, storeId],
+            );
+            if (!productRes.rowCount) continue;
+            const live = Number(productRes.rows[0].stock) || 0;
+            const counted = Number(item.counted);
+            if (counted === live) continue;
+            const costPrice = parseFloat(productRes.rows[0].cost_price || 0);
+            totalAdjustmentValue += (counted - live) * costPrice;
+            await client.query("UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3", [counted, productId, storeId]);
         }
 
         const endTime = new Date().toISOString();
@@ -168,6 +176,7 @@ export const finalizeStockTake = async (req: express.Request, res: express.Respo
         res.status(200).json({ message: 'Stock take finalized and inventory journal updated.' });
     } catch (error) {
         await client.query('ROLLBACK');
+        if (sendIfBooksLocked(res, error)) return;
         console.error("Error finalizing stock take:", error);
         res.status(500).json({ message: "Error finalizing stock take" });
     } finally {

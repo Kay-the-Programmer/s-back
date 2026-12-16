@@ -3,7 +3,7 @@ import db from '../db_client';
 import { Expense } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { roleHasPermission, Role } from '../auth/rbac';
 
 /**
@@ -25,6 +25,44 @@ const SYSTEM_EXPENSE_SUB_TYPES = ['cogs', 'inventory_adjustment'];
  */
 // Ways an expense can be paid: cash, mobile money, bank, or a bill for later.
 const PAYMENT_SUB_TYPES = ['cash', 'mobile_money', 'bank', 'accounts_payable'];
+
+/**
+ * Check the two accounts an expense posts to. Returns them, or the reason they
+ * are refused. The ONE check — creating, editing and scheduling an expense all
+ * use it, so editing is no longer a way round what creating refuses (an edit
+ * used to accept Dr Revenue / Cr Inventory).
+ *
+ * Both must belong to this store; the charge must be an expense account the
+ * system does not fill in itself; the payment must come from money or go on
+ * account to a supplier.
+ */
+export const checkExpenseAccounts = async (
+    q: { query: (t: string, p?: any[]) => Promise<any> },
+    storeId: string,
+    expenseAccountId: unknown,
+    paymentAccountId: unknown,
+): Promise<{ ok: true; expenseAccount: any; paymentAccount: any } | { ok: false; message: string }> => {
+    if (typeof expenseAccountId !== 'string' || typeof paymentAccountId !== 'string') {
+        return { ok: false, message: 'Pick what the expense is for and how it was paid.' };
+    }
+    const accounts = await q.query(
+        `SELECT id, name, type, sub_type FROM accounts WHERE store_id = $1 AND id = ANY($2::text[])`,
+        [storeId, [expenseAccountId, paymentAccountId]],
+    );
+    const byId = new Map<string, any>(accounts.rows.map((r: any) => [r.id, r]));
+    const expenseAccount = byId.get(expenseAccountId);
+    const paymentAccount = byId.get(paymentAccountId);
+    if (!expenseAccount || expenseAccount.type !== 'expense') {
+        return { ok: false, message: 'Unknown or invalid expense account.' };
+    }
+    if (expenseAccount.sub_type && SYSTEM_EXPENSE_SUB_TYPES.includes(expenseAccount.sub_type)) {
+        return { ok: false, message: `${expenseAccount.name} is filled in automatically from sales and stock changes. Pick the category this cost belongs to, e.g. Utilities or Shop Supplies.` };
+    }
+    if (!paymentAccount || !paymentAccount.sub_type || !PAYMENT_SUB_TYPES.includes(paymentAccount.sub_type)) {
+        return { ok: false, message: 'Unknown or invalid payment account.' };
+    }
+    return { ok: true, expenseAccount, paymentAccount };
+};
 
 const ownExpensesOnly = (req: express.Request): string | null =>
     roleHasPermission(req.user?.role as Role | undefined, 'expenses:manage')
@@ -225,26 +263,9 @@ export const createExpense = async (req: express.Request, res: express.Response)
         // This route is no longer admin-only, so the posted account ids can't be
         // taken on trust: without this a caller could charge any account in the
         // ledger, or another store's.
-        const accounts = await client.query(
-            `SELECT id, name, type, sub_type FROM accounts WHERE store_id = $1 AND id = ANY($2::text[])`,
-            [storeId, [expenseAccountId, paymentAccountId]]
-        );
-        const byId = new Map<string, { id: string; name: string; type: string; sub_type: string | null }>(
-            accounts.rows.map((r: any) => [r.id, r])
-        );
-        const expenseAccount = byId.get(expenseAccountId);
-        const paymentAccount = byId.get(paymentAccountId);
-        if (!expenseAccount || expenseAccount.type !== 'expense') {
-            return res.status(400).json({ message: 'Unknown or invalid expense account.' });
-        }
-        if (expenseAccount.sub_type && SYSTEM_EXPENSE_SUB_TYPES.includes(expenseAccount.sub_type)) {
-            return res.status(400).json({
-                message: `${expenseAccount.name} is filled in automatically from sales and stock changes. Pick the category this cost belongs to, e.g. Utilities or Shop Supplies.`,
-            });
-        }
-        if (!paymentAccount || !paymentAccount.sub_type || !PAYMENT_SUB_TYPES.includes(paymentAccount.sub_type)) {
-            return res.status(400).json({ message: 'Unknown or invalid payment account.' });
-        }
+        const checked = await checkExpenseAccounts(client, storeId, expenseAccountId, paymentAccountId);
+        if (!checked.ok) return res.status(400).json({ message: checked.message });
+        const { expenseAccount, paymentAccount } = checked;
         // Names come from the ledger, not the request — a client can't relabel
         // an account by posting a different name alongside the id.
         const chargedTo = expenseAccount.name ?? expenseAccountName;
@@ -282,7 +303,7 @@ export const createExpense = async (req: express.Request, res: express.Response)
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error creating expense:', error);
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error creating expense' });
     } finally {
         client.release();
@@ -299,11 +320,18 @@ export const updateExpense = async (req: express.Request, res: express.Response)
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
 
+        const numericAmount = Number(amount);
+        if (!date || !description || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+            return res.status(400).json({ message: 'An expense needs a date, a description and an amount above zero.' });
+        }
+        const checked = await checkExpenseAccounts(client, storeId, expenseAccountId, paymentAccountId);
+        if (!checked.ok) return res.status(400).json({ message: checked.message });
+
         await client.query('BEGIN');
 
         // Get old expense to reverse its journal entry
         const oldExpenseResult = await client.query(
-            'SELECT * FROM expenses WHERE id = $1 AND store_id = $2',
+            'SELECT * FROM expenses WHERE id = $1 AND store_id = $2 FOR UPDATE',
             [id, storeId]
         );
 
@@ -323,7 +351,8 @@ export const updateExpense = async (req: express.Request, res: express.Response)
              SET date = $1, description = $2, amount = $3, expense_account_id = $4, expense_account_name = $5,
                  payment_account_id = $6, payment_account_name = $7, category = $8, reference = $9
              WHERE id = $10 AND store_id = $11 RETURNING *`,
-            [date, description, amount, expenseAccountId, expenseAccountName, paymentAccountId, paymentAccountName, category, reference, id, storeId]
+            // Names from the ledger, never the request.
+            [date, description, numericAmount, expenseAccountId, checked.expenseAccount.name ?? expenseAccountName, paymentAccountId, checked.paymentAccount.name ?? paymentAccountName, category, reference, id, storeId]
         );
 
         // Record new journal entry
@@ -336,6 +365,7 @@ export const updateExpense = async (req: express.Request, res: express.Response)
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error updating expense:', error);
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error updating expense' });
     } finally {
         client.release();

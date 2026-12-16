@@ -2,6 +2,7 @@ import express from 'express';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
+import { accountingService, sendIfBooksLocked, PostingInputError } from '../services/accounting.service';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { requiresOverride } from '../services/override-rules';
 import {
@@ -226,13 +227,31 @@ export const addMovement = async (req: express.Request, res: express.Response) =
             }
         }
 
-        await db.query(
-            `INSERT INTO cash_movements
-                (id, session_id, store_id, type, amount, reason, created_at, created_by, created_by_id)
-             VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8)`,
-            [generateId('CASHMV'), session.id, storeId, type, amount, reason.slice(0, 300),
-             req.user?.name || 'Unknown', req.user?.id ?? null],
-        );
+        // The movement and its posting land together or not at all: money
+        // that crossed the drawer moves Cash on Hand, against where it came
+        // from or went (the caller may name it; see recordCashMovement).
+        const movementId = generateId('CASHMV');
+        const client = await (db as any)._pool.connect();
+        try {
+            await client.query('BEGIN');
+            const offset = await accountingService.recordCashMovement(
+                { type, amount, reason, offsetAccountId: req.body?.offsetAccountId || null, movementId },
+                storeId, client,
+            );
+            await client.query(
+                `INSERT INTO cash_movements
+                    (id, session_id, store_id, type, amount, reason, created_at, created_by, created_by_id, offset_account_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, $8, $9)`,
+                [movementId, session.id, storeId, type, amount, reason.slice(0, 300),
+                 req.user?.name || 'Unknown', req.user?.id ?? null, offset.id],
+            );
+            await client.query('COMMIT');
+        } catch (e) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw e;
+        } finally {
+            client.release();
+        }
         await auditService.log(
             req.user!,
             type === 'pay_in' ? 'Till Pay In' : 'Till Pay Out',
@@ -240,6 +259,8 @@ export const addMovement = async (req: express.Request, res: express.Response) =
         );
         return res.status(201).json({ movements: await movementsOf(session.id) });
     } catch (e: any) {
+        if (sendIfBooksLocked(res, e)) return;
+        if (e instanceof PostingInputError) return res.status(400).json({ message: e.message });
         console.error('addMovement failed:', e?.message);
         return res.status(500).json({ message: 'Could not record the movement.' });
     }
@@ -380,18 +401,38 @@ export const closeSession = async (req: express.Request, res: express.Response) 
         const expectedCash = computeExpectedCash(totals);
         const variance = computeVariance(countedCash, expectedCash);
 
-        const { rows } = await db.query(
-            `UPDATE cash_sessions
-                SET status = 'closed', closed_at = NOW(), closed_by = $1, closed_by_id = $2,
-                    counted_cash = $3, expected_cash = $4, variance = $5, notes = $6
-              WHERE id = $7 AND store_id = $8 AND status = 'open'
-              RETURNING *`,
-            [req.user?.name || 'Unknown', req.user?.id ?? null, countedCash, expectedCash, variance,
-             String(req.body?.notes ?? '').trim().slice(0, 500) || null, session.id, storeId],
-        );
-        // The status guard in the UPDATE is what makes a double-submit safe:
-        // the second one matches no row rather than closing the till twice.
-        if (!rows.length) return res.status(409).json({ message: 'That till was already closed.' });
+        // Closing and posting the over/short are one transaction. The count is
+        // the truth about the drawer, so Cash on Hand is brought to it and the
+        // difference goes to Cash Over/Short — otherwise every shortage stayed
+        // in the books as cash that did not exist.
+        const client = await (db as any)._pool.connect();
+        let rows: any[];
+        try {
+            await client.query('BEGIN');
+            rows = (await client.query(
+                `UPDATE cash_sessions
+                    SET status = 'closed', closed_at = NOW(), closed_by = $1, closed_by_id = $2,
+                        counted_cash = $3, expected_cash = $4, variance = $5, notes = $6
+                  WHERE id = $7 AND store_id = $8 AND status = 'open'
+                  RETURNING *`,
+                [req.user?.name || 'Unknown', req.user?.id ?? null, countedCash, expectedCash, variance,
+                 String(req.body?.notes ?? '').trim().slice(0, 500) || null, session.id, storeId],
+            )).rows;
+            // The status guard in the UPDATE is what makes a double-submit safe:
+            // the second one matches no row rather than closing the till twice
+            // (or posting its over/short twice).
+            if (!rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ message: 'That till was already closed.' });
+            }
+            await accountingService.recordCashOverShort(variance, session.id, storeId, client);
+            await client.query('COMMIT');
+        } catch (e) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw e;
+        } finally {
+            client.release();
+        }
 
         await auditService.log(
             req.user!,
@@ -407,6 +448,7 @@ export const closeSession = async (req: express.Request, res: express.Response) 
         ]);
         return res.json({ ...shape(rows[0]), totals, tenders, movements, ...counts });
     } catch (e: any) {
+        if (sendIfBooksLocked(res, e)) return;
         console.error('closeSession failed:', e?.message);
         return res.status(500).json({ message: 'Could not close the till.' });
     }

@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
 import initializeQrOrderingSchema from './init_qr_ordering';
 import initializeAgentSchema from './init_agent';
+import initializeLedgerIntegritySchema from './init_ledger_integrity';
 
 import { isDemoSeedEnabled } from './utils/seed-gate';
 
@@ -2827,6 +2828,9 @@ async function initializeDatabase() {
                 } catch (e: any) {
                     console.error(`❌ Deferred migration still failed (${label}):`, e.message);
                     throw e;
+        // Ledger integrity (2026-12-17): the columns the posting fixes read.
+        await initializeLedgerIntegritySchema(client);
+
                 }
             }
             console.log(`✅ Applied ${deferredMigrations.length} deferred migration(s) on a fresh schema: `

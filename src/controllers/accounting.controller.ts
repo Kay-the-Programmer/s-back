@@ -3,7 +3,7 @@ import db from '../db_client';
 import { Account, JournalEntry, SupplierInvoice, SupplierPayment, Sale, Customer } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 
 
 // --- Chart of Accounts ---
@@ -21,10 +21,15 @@ export const getAccounts = async (req: express.Request, res: express.Response) =
         res.status(500).json({ message: 'Error fetching accounts' });
     }
 };
+const ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'revenue', 'expense'];
+/** Assets and expenses grow with a debit; everything else with a credit. */
+const debitNormalFor = (type: string) => type === 'asset' || type === 'expense';
+
 export const createAccount = async (req: express.Request, res: express.Response) => {
     const { name, number, type, description } = req.body;
+    if (!ACCOUNT_TYPES.includes(type)) return res.status(400).json({ message: 'Pick a type: asset, liability, equity, revenue or expense.' });
     const id = generateId('acc');
-    const isDebitNormal = type === 'asset' || type === 'expense';
+    const isDebitNormal = debitNormalFor(type);
     try {
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
@@ -35,23 +40,54 @@ export const createAccount = async (req: express.Request, res: express.Response)
         auditService.log(req.user!, 'Account Created', `Account: ${name} (${number})`);
         res.status(201).json(toCamelCase(result.rows[0]));
     } catch (error) {
+        if ((error as any)?.code === '23505') return res.status(409).json({ message: 'Another account already uses that number.' });
         res.status(500).json({ message: 'Error creating account' });
     }
 };
+
+/**
+ * Renaming and re-describing an account is always fine. Two things are not:
+ *  - changing the TYPE of an account that already has postings: every figure
+ *    in it would silently change side (an expense becoming revenue), and the
+ *    account's normal balance with it;
+ *  - renumbering a SYSTEM account (one the books post to by itself): the
+ *    standard number is how a store's chart is completed, and renumbering
+ *    one led to a second account of the same kind being created beside it.
+ * Retyping an unused account also sets its normal side, which used to stay as
+ * it was — an "expense" that grew with credits.
+ */
 export const updateAccount = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
     const { name, number, type, description } = req.body;
     try {
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
+        const cur = await db.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [id, storeId]);
+        if (cur.rowCount === 0) return res.status(404).json({ message: 'Account not found' });
+        const acc = cur.rows[0];
+        const nextType = type ?? acc.type;
+        const nextNumber = number ?? acc.number;
+        if (!ACCOUNT_TYPES.includes(nextType)) return res.status(400).json({ message: 'Pick a type: asset, liability, equity, revenue or expense.' });
+        if (nextType !== acc.type) {
+            const used = await db.query('SELECT 1 FROM journal_entry_lines WHERE account_id = $1 AND store_id = $2 LIMIT 1', [id, storeId]);
+            if (used.rowCount) {
+                return res.status(400).json({ message: `${acc.name} already has entries, so its type cannot change. Create a new account of the right type and move the balance with a journal.`, code: 'ACCOUNT_TYPE_LOCKED' });
+            }
+            if (acc.sub_type) return res.status(400).json({ message: `${acc.name} is a system account; its type is fixed.`, code: 'ACCOUNT_TYPE_LOCKED' });
+        }
+        if (String(nextNumber) !== String(acc.number) && acc.sub_type) {
+            return res.status(400).json({ message: `${acc.name} is a system account; its number is fixed. You can still rename it.`, code: 'SYSTEM_ACCOUNT_NUMBER' });
+        }
         const result = await db.query(
-            'UPDATE accounts SET name=$1, number=$2, type=$3, description=$4 WHERE id=$5 AND store_id=$6 RETURNING *',
-            [name, number, type, description, id, storeId]
+            'UPDATE accounts SET name=$1, number=$2, type=$3, description=$4, is_debit_normal=$5 WHERE id=$6 AND store_id=$7 RETURNING *',
+            // The normal side only follows a change of type: Owner's Drawings is
+            // equity that grows with debits, and a rename must not flip it.
+            [name ?? acc.name, nextNumber, nextType, description ?? acc.description, nextType !== acc.type ? debitNormalFor(nextType) : acc.is_debit_normal, id, storeId]
         );
-        if (result.rowCount === 0) return res.status(404).json({ message: 'Account not found' });
         auditService.log(req.user!, 'Account Updated', `Account: ${name} (${number})`);
         res.status(200).json(toCamelCase(result.rows[0]));
     } catch (error) {
+        if ((error as any)?.code === '23505') return res.status(409).json({ message: 'Another account already uses that number.' });
         res.status(500).json({ message: 'Error updating account' });
     }
 };
@@ -367,7 +403,7 @@ export const createManualJournalEntry = async (req: express.Request, res: expres
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error creating manual entry:', error);
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error creating manual entry' });
     } finally {
         client.release();
@@ -392,6 +428,26 @@ export const getSupplierInvoices = async (req: express.Request, res: express.Res
         res.status(500).json({ message: 'Error fetching supplier invoices' });
     }
 };
+/**
+ * The account a bill with no purchase order is charged to: the one named, or
+ * Other Expenses. Must be this store's, and an expense or a non-control asset
+ * (equipment bought on credit) — never a clearing, money or control account.
+ */
+const billDebitAccount = async (q: any, storeId: string, purchaseOrderId: unknown, requested: unknown): Promise<{ id: string | null } | { error: string }> => {
+    if (purchaseOrderId) return { id: null };
+    await accountingService.ensureCoreAccounts(storeId, q);
+    const r = requested
+        ? await q.query('SELECT id, name, type, sub_type FROM accounts WHERE id = $1 AND store_id = $2', [requested, storeId])
+        : await q.query(`SELECT id, name, type, sub_type FROM accounts WHERE number = '6090' AND store_id = $1`, [storeId]);
+    const a = r.rows[0];
+    if (!a) return { error: 'Pick the account this bill is for.' };
+    const blocked = ['accounts_receivable', 'accounts_payable', 'inventory', 'store_credit_payable', 'gr_ir', 'sales_tax_payable', 'vat_input', 'cash', 'mobile_money', 'bank', 'cogs', 'inventory_adjustment'];
+    if (!['expense', 'asset'].includes(a.type) || (a.sub_type && blocked.includes(a.sub_type))) {
+        return { error: `${a.name} cannot be charged with a supplier bill. Pick an expense account.` };
+    }
+    return { id: a.id };
+};
+
 export const createSupplierInvoice = async (req: express.Request, res: express.Response) => {
     const { invoiceNumber, supplierId, supplierName, purchaseOrderId, poNumber, invoiceDate, dueDate, amount } = req.body;
     const id = generateId('inv-sup');
@@ -412,9 +468,20 @@ export const createSupplierInvoice = async (req: express.Request, res: express.R
             }
         }
 
+        if (!(Number(amount) > 0)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: 'A bill needs an amount above zero.' });
+        }
+        // A bill with no purchase order is not for stock received, so it is
+        // charged to an expense, never to GR/IR (which only goods clear).
+        const debit = await billDebitAccount(client, storeId, purchaseOrderId, req.body?.debitAccountId);
+        if ('error' in debit) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: debit.error });
+        }
         const result = await client.query(
-            'INSERT INTO supplier_invoices (id, invoice_number, supplier_id, supplier_name, purchase_order_id, po_number, invoice_date, due_date, amount, amount_paid, status, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, \'unpaid\', $10) RETURNING *',
-            [id, invoiceNumber, supplierId, supplierName, purchaseOrderId, poNumber, invoiceDate, dueDate, amount, storeId]
+            'INSERT INTO supplier_invoices (id, invoice_number, supplier_id, supplier_name, purchase_order_id, po_number, invoice_date, due_date, amount, amount_paid, status, store_id, debit_account_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, \'unpaid\', $10, $11) RETURNING *',
+            [id, invoiceNumber, supplierId, supplierName, purchaseOrderId || null, poNumber, invoiceDate, dueDate, amount, storeId, debit.id]
         );
         const invoice = toCamelCase(result.rows[0]);
 
@@ -426,6 +493,7 @@ export const createSupplierInvoice = async (req: express.Request, res: express.R
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error creating supplier invoice:', error);
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error creating supplier invoice' });
     } finally {
         client.release();
@@ -442,16 +510,28 @@ export const updateSupplierInvoice = async (req: express.Request, res: express.R
         await client.query('BEGIN');
 
         // Get old invoice to reverse its journal entry
-        const oldInvoiceRes = await client.query('SELECT * FROM supplier_invoices WHERE id = $1 AND store_id = $2', [id, storeId]);
+        const oldInvoiceRes = await client.query('SELECT * FROM supplier_invoices WHERE id = $1 AND store_id = $2 FOR UPDATE', [id, storeId]);
         if (oldInvoiceRes.rowCount === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: 'Invoice not found' });
         }
-        await accountingService.reverseSupplierInvoice(toCamelCase(oldInvoiceRes.rows[0]), client, storeId);
+        if (!(Number(amount) > 0)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: 'A bill needs an amount above zero.' });
+        }
+        const old = oldInvoiceRes.rows[0];
+        const debit = await billDebitAccount(client, storeId, purchaseOrderId, req.body?.debitAccountId || old.debit_account_id);
+        if ('error' in debit) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: debit.error });
+        }
+        // Reversed exactly as it was posted (an old non-PO bill went to GR/IR
+        // and is taken back out of it), then posted afresh.
+        await accountingService.reverseSupplierInvoice(toCamelCase(old), client, storeId);
 
         const result = await client.query(
-            'UPDATE supplier_invoices SET invoice_number=$1, supplier_id=$2, supplier_name=$3, purchase_order_id=$4, po_number=$5, invoice_date=$6, due_date=$7, amount=$8, posted_goods=NULL, posted_other=NULL WHERE id=$9 AND store_id=$10 RETURNING *',
-            [invoiceNumber, supplierId, supplierName, purchaseOrderId, poNumber, invoiceDate, dueDate, amount, id, storeId]
+            'UPDATE supplier_invoices SET invoice_number=$1, supplier_id=$2, supplier_name=$3, purchase_order_id=$4, po_number=$5, invoice_date=$6, due_date=$7, amount=$8, posted_goods=NULL, posted_other=NULL, debit_account_id=$11 WHERE id=$9 AND store_id=$10 RETURNING *',
+            [invoiceNumber, supplierId, supplierName, purchaseOrderId || null, poNumber, invoiceDate, dueDate, amount, id, storeId, debit.id]
         );
         const updatedInvoice = toCamelCase(result.rows[0]);
 
@@ -463,6 +543,7 @@ export const updateSupplierInvoice = async (req: express.Request, res: express.R
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error updating supplier invoice:', error);
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error updating supplier invoice' });
     } finally {
         client.release();
@@ -528,7 +609,7 @@ export const recordSupplierPayment = async (req: express.Request, res: express.R
         res.status(200).json({ ...invoice, amountPaid: newAmountPaid, status: newStatus });
     } catch (error) {
         await client.query('ROLLBACK');
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         console.error('Error recording supplier payment:', error);
         res.status(500).json({ message: 'Error recording supplier payment' });
     } finally {
@@ -593,7 +674,7 @@ export const paySupplier = async (req: express.Request, res: express.Response) =
         res.json({ paid: amount / 100, applied, remainingOwed: (owedCents - amount) / 100 });
     } catch (error) {
         await client.query('ROLLBACK');
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         console.error('Error paying supplier:', error);
         res.status(500).json({ message: 'Error recording supplier payment' });
     } finally {

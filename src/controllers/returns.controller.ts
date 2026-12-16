@@ -3,11 +3,13 @@ import db from '../db_client';
 import { Return, Sale, Product, StoreSettings } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { findOpenSessionId } from '../services/cash-session.service';
 import { reversePointsForReturn } from '../services/loyalty.service';
 import { computeRefund } from '../services/refund';
 import { queueRefundForZra } from '../services/zra/enqueueSale';
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 import { requiresOverride } from '../services/override-rules';
 import {
     OverrideError,
@@ -57,30 +59,67 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         return res.status(400).json({ message: 'Choose at least one item to return.' });
     }
 
-    // How much to give back is the server's call, from the sale as it was
-    // charged (services/refund). The figure the till sends is not trusted: it
-    // used to add the store's flat tax rate to every line, over-refunding
-    // zero-rated, exempt and tax-inclusive goods.
-    let refundAmount: number;
-    let refundTax: number;
-    let refundSubtotal: number;
-    {
-        const saleRow = await db.query(
-            'SELECT total, subtotal, delivery_fee, tax_breakdown FROM sales WHERE transaction_id = $1 AND store_id = $2',
+    const client = await db._pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // The sale row is LOCKED for the rest of this transaction. Every check
+        // below — what is left to return, what has been refunded, whether the
+        // sale was cancelled — reads under the lock, so two returns of the same
+        // goods (two tills, a double tap, a retry) run one after the other and
+        // the second sees what the first took. Without it three simultaneous
+        // full returns each passed and refunded the sale three times.
+        const saleResult = await client.query('SELECT * FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE', [originalSaleId, storeId]);
+        if (saleResult.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ message: 'Original sale not found' });
+        }
+        const originalSale = toCamelCase(saleResult.rows[0]);
+        if (originalSale.fulfillmentStatus === 'cancelled') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: 'This sale was cancelled — its goods and money were already reversed, so there is nothing to return.' });
+        }
+
+        // 0. Validate against the original sale — a return can never exceed what
+        // was sold (per line).
+        const soldRows = await client.query(
+            `SELECT si.product_id, si.price_at_sale, si.quantity, si.returned_quantity, si.tax_class, p.name
+               FROM sale_items si LEFT JOIN products p ON p.id = si.product_id AND p.store_id = si.store_id
+              WHERE si.sale_id = $1 AND si.store_id = $2`,
             [originalSaleId, storeId],
         );
-        if (!saleRow.rowCount) return res.status(404).json({ message: 'Original sale not found' });
-        const soldRows = await db.query(
-            'SELECT product_id, price_at_sale, quantity, returned_quantity, tax_class FROM sale_items WHERE sale_id = $1 AND store_id = $2',
+        const saleItemMap = new Map<string, any>(soldRows.rows.map((r: any) => [r.product_id, r]));
+        for (const item of returnedItems) {
+            const si = saleItemMap.get(item.productId);
+            const remainingQty = si ? Number(si.quantity) - Number(si.returned_quantity) : 0;
+            if (!si || !(Number(item.quantity) > 0) || Number(item.quantity) > remainingQty + 0.0001) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({
+                    message: `Cannot return ${item.quantity} × ${item.productName || si?.name || item.productId}: only ${Math.max(0, remainingQty)} eligible for return on this sale.`
+                });
+            }
+            // The receipt line needs a name; a till that omits it gets the
+            // product's own rather than a failed return.
+            if (!item.productName) item.productName = si.name || item.productId;
+        }
+
+        // How much to give back is the server's call, from the sale as it was
+        // charged (services/refund). The goods were worth what the customer
+        // paid in money AND in store credit, so the refund is worked out on
+        // that gross figure — `sales.total` is net of store credit, and using
+        // it refunded a store-credit sale short.
+        const prior = await client.query(
+            `SELECT COALESCE(SUM(refund_amount), 0) AS refunded,
+                    COALESCE(SUM(store_credit_restored), 0) AS sc,
+                    COALESCE(SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method NOT IN ('on_account', 'accounts_receivable', 'store_credit') OR refund_method IS NULL), 0) AS money
+               FROM returns WHERE original_sale_id = $1 AND store_id = $2`,
             [originalSaleId, storeId],
         );
-        const prior = await db.query(
-            'SELECT COALESCE(SUM(refund_amount), 0) AS refunded FROM returns WHERE original_sale_id = $1 AND store_id = $2',
-            [originalSaleId, storeId],
-        );
-        const rate = await db.query('SELECT tax_rate FROM store_settings WHERE store_id = $1', [storeId]);
-        const s = saleRow.rows[0];
-        let breakdown = s.tax_breakdown;
+        const alreadyRefunded = Number(prior.rows[0]?.refunded) || 0;
+        const storeCreditUsed = Number(originalSale.storeCreditUsed) || 0;
+        const grossTotal = round2(Number(originalSale.total) + storeCreditUsed);
+        const rate = await client.query('SELECT tax_rate FROM store_settings WHERE store_id = $1', [storeId]);
+        let breakdown = originalSale.taxBreakdown;
         if (typeof breakdown === 'string') { try { breakdown = JSON.parse(breakdown); } catch { breakdown = null; } }
         const refund = computeRefund(
             soldRows.rows.map((r: any) => ({
@@ -92,92 +131,85 @@ export const createReturn = async (req: express.Request, res: express.Response) 
             })),
             returnedItems.map(i => ({ productId: i.productId, quantity: Number(i.quantity) || 0 })),
             {
-                subtotal: Number(s.subtotal) || 0,
-                total: Number(s.total) || 0,
-                deliveryFee: Number(s.delivery_fee) || 0,
+                subtotal: Number(originalSale.subtotal) || 0,
+                total: grossTotal,
+                deliveryFee: Number(originalSale.deliveryFee) || 0,
                 taxBreakdown: Array.isArray(breakdown) ? breakdown : null,
-                alreadyRefunded: Number(prior.rows[0]?.refunded) || 0,
+                alreadyRefunded,
             },
             Number(rate.rows[0]?.tax_rate) || 0,
         );
-        refundAmount = refund.amount;
-        refundTax = refund.tax;
-        refundSubtotal = refund.net;
-    }
+        const refundAmount = refund.amount;
+        const refundTax = refund.tax;
+        const refundSubtotal = refund.net;
 
-    // A large refund is where a till leaks money: goods that never came back,
-    // signed off by nobody. Past the store's limit it takes a manager, and the
-    // approval names them in the audit log.
-    if (!canSelfAuthorize(req.user?.role)) {
-        const thresholds = await loadThresholds(storeId);
-        if (requiresOverride('refund', Number(refundAmount) || 0, thresholds)) {
-            try {
-                const { authorizedBy } = await consumeOverride({
-                    overrideId: (returnData as any).overrideId,
-                    storeId,
-                    action: 'refund',
-                    amount: Number(refundAmount) || 0,
-                });
-                await auditService.log(
-                    req.user!,
-                    'Refund Override Used',
-                    `Refund of ${Number(refundAmount).toFixed(2)} on ${originalSaleId}, approved by ${authorizedBy}`,
-                );
-            } catch (e) {
-                if (e instanceof OverrideError) {
-                    return res.status(403).json({
-                        message: e.message,
-                        requiresOverride: 'refund',
-                        amount: Number(refundAmount) || 0,
-                    });
-                }
-                throw e;
-            }
-        }
-    }
-
-    const client = await db._pool.connect();
-    try {
-        await client.query('BEGIN');
-
-        const saleResult = await client.query('SELECT * FROM sales WHERE transaction_id = $1 AND store_id = $2', [originalSaleId, storeId]);
-        if (saleResult.rowCount === 0) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ message: 'Original sale not found' });
-        }
-        const originalSale = toCamelCase(saleResult.rows[0]);
-
-        // 0. Validate against the original sale — a return can never exceed what
-        // was sold (per line) or refund more than has been charged (cumulatively).
-        const saleItemsResult = await client.query(
-            'SELECT product_id, quantity, returned_quantity FROM sale_items WHERE sale_id = $1 AND store_id = $2',
-            [originalSaleId, storeId]
-        );
-        const saleItemMap = new Map<string, any>(saleItemsResult.rows.map((r: any) => [r.product_id, r]));
-        for (const item of returnedItems) {
-            const si = saleItemMap.get(item.productId);
-            const remainingQty = si ? Number(si.quantity) - Number(si.returned_quantity) : 0;
-            if (!si || !(Number(item.quantity) > 0) || Number(item.quantity) > remainingQty + 0.0001) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({
-                    message: `Cannot return ${item.quantity} × ${item.productName || item.productId}: only ${Math.max(0, remainingQty)} eligible for return on this sale.`
-                });
-            }
-        }
-        const priorRefundsResult = await client.query(
-            'SELECT COALESCE(SUM(refund_amount), 0) as refunded FROM returns WHERE original_sale_id = $1 AND store_id = $2',
-            [originalSaleId, storeId]
-        );
-        const alreadyRefunded = Number(priorRefundsResult.rows[0]?.refunded || 0);
-        const refundable = Number(originalSale.total) - alreadyRefunded;
-        if (!(Number(refundAmount) >= 0) || Number(refundAmount) > refundable + 0.01) {
+        const refundable = grossTotal - alreadyRefunded;
+        if (!(refundAmount >= 0) || refundAmount > refundable + 0.01) {
             await client.query('ROLLBACK');
             return res.status(400).json({
-                message: `Refund of ${Number(refundAmount).toFixed(2)} exceeds the refundable balance of ${Math.max(0, refundable).toFixed(2)} for this sale.`
+                message: `Refund of ${refundAmount.toFixed(2)} exceeds the refundable balance of ${Math.max(0, refundable).toFixed(2)} for this sale.`
             });
         }
 
-        // 1. Create the return record (amount, tax and net computed above).
+        // Split the refund. The part of the sale paid with store credit goes
+        // back to store credit (in proportion); the rest goes by the method
+        // the cashier chose.
+        const scLeft = Math.max(0, round2(storeCreditUsed - (Number(prior.rows[0]?.sc) || 0)));
+        const storeCreditRestored = Math.min(scLeft, grossTotal > 0 ? round2(refundAmount * storeCreditUsed / grossTotal) : 0);
+        const methodPart = round2(refundAmount - storeCreditRestored);
+
+        const isAccountMethod = refundMethod === 'accounts_receivable' || refundMethod === 'on_account';
+        if ((isAccountMethod || refundMethod === 'store_credit' || storeCreditRestored > 0) && !originalSale.customerId) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: 'This refund needs a customer on the original sale.' });
+        }
+        if (!isAccountMethod && refundMethod !== 'store_credit') {
+            // Money can only go back if money came in. On an invoice that was
+            // never (or only partly) paid, handing cash over the counter paid
+            // the customer for goods they had not paid for; the rest of the
+            // refund belongs on their account instead.
+            const moneyLeft = Math.max(0, round2(Number(originalSale.amountPaid) - (Number(prior.rows[0]?.money) || 0)));
+            if (methodPart > moneyLeft + 0.01) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({
+                    message: `Only ${moneyLeft.toFixed(2)} was paid on this sale, so no more than that can be refunded in money. Credit the customer's account for the rest.`,
+                    code: 'REFUND_EXCEEDS_PAID',
+                    refundableInMoney: moneyLeft,
+                });
+            }
+        }
+
+        // A large refund is where a till leaks money: goods that never came back,
+        // signed off by nobody. Past the store's limit it takes a manager, and the
+        // approval names them in the audit log.
+        if (!canSelfAuthorize(req.user?.role)) {
+            const thresholds = await loadThresholds(storeId);
+            if (requiresOverride('refund', refundAmount, thresholds)) {
+                try {
+                    const { authorizedBy } = await consumeOverride({
+                        overrideId: (returnData as any).overrideId,
+                        storeId,
+                        action: 'refund',
+                        amount: refundAmount,
+                    });
+                    await auditService.log(
+                        req.user!,
+                        'Refund Override Used',
+                        `Refund of ${refundAmount.toFixed(2)} on ${originalSaleId}, approved by ${authorizedBy}`,
+                    );
+                } catch (e) {
+                    if (e instanceof OverrideError) {
+                        await client.query('ROLLBACK');
+                        return res.status(403).json({
+                            message: e.message,
+                            requiresOverride: 'refund',
+                            amount: refundAmount,
+                        });
+                    }
+                    throw e;
+                }
+            }
+        }
 
         // Attribute the refund to the till it was paid out of, so a cash
         // refund shows up as money that left the drawer rather than as a
@@ -186,12 +218,9 @@ export const createReturn = async (req: express.Request, res: express.Response) 
 
         const returnResult = await client.query(
             // `processed_by_id` records WHO took the refund, the way
-            // `sales.attended_by_id` records who took the sale. Without it a
-            // cashier's own refunds, and an owner's refunds-by-cashier, could
-            // only be guessed from the till session the refund happened to be
-            // part of.
-            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id, processed_by_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *',
-            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, Number(refundAmount) || 0), storeId, cashSessionId, req.user?.id || null]
+            // `sales.attended_by_id` records who took the sale.
+            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id, processed_by_id, store_credit_restored) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *',
+            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, methodPart), storeId, cashSessionId, req.user?.id || null, storeCreditRestored]
         );
         const newReturn = toCamelCase(returnResult.rows[0]);
 
@@ -199,18 +228,13 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         for (const item of returnedItems) {
             await client.query(
                 'INSERT INTO return_items (return_id, product_id, product_name, quantity, reason, add_to_stock, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-                // `add_to_stock` is NOT NULL, and a till that simply omits the
-                // flag was sending null and failing the whole return with a
-                // 500. Absent means "do not put it back", which is the safe
-                // reading: wrongly restocking damaged goods overstates what is
-                // on the shelf and sells something that is not there.
+                // `add_to_stock` is NOT NULL; absent means "do not put it back",
+                // the safe reading for goods that may be damaged.
                 [id, item.productId, item.productName, item.quantity, item.reason,
                  item.addToStock === true, storeId]
             );
 
-            // `AND track_stock` keeps the restore symmetrical with the sale: a
-            // made-to-order item never left stock, so putting it back would
-            // invent inventory out of a returned plate of food.
+            // `AND track_stock` keeps the restore symmetrical with the sale.
             if (item.addToStock) {
                 await client.query(
                     'UPDATE products SET stock = stock + $1 WHERE id = $2 AND store_id = $3 AND track_stock',
@@ -218,43 +242,32 @@ export const createReturn = async (req: express.Request, res: express.Response) 
                 );
             }
 
-            // Update sale_items to track returned quantity
             await client.query(
                 'UPDATE sale_items SET returned_quantity = returned_quantity + $1 WHERE sale_id = $2 AND product_id = $3 AND store_id = $4',
                 [item.quantity, originalSaleId, item.productId, storeId]
             );
         }
 
-        // 3. Update customer store credit if applicable
-        if (refundMethod === 'store_credit') {
-            if (!originalSale.customerId) {
-                await client.query('ROLLBACK');
-                return res.status(400).json({ message: 'Cannot refund to store credit: no customer on original sale.' });
+        // 3. The customer's own records move with the ledger.
+        if (originalSale.customerId) {
+            const scBack = round2(storeCreditRestored + (refundMethod === 'store_credit' ? methodPart : 0));
+            if (scBack > 0) {
+                await client.query('UPDATE customers SET store_credit = store_credit + $1 WHERE id = $2 AND store_id = $3', [scBack, originalSale.customerId, storeId]);
             }
-            await client.query('UPDATE customers SET store_credit = store_credit + $1 WHERE id = $2 AND store_id = $3', [refundAmount, originalSale.customerId, storeId]);
-        } else if (refundMethod === 'accounts_receivable' || refundMethod === 'on_account') {
-            if (originalSale.customerId) {
-                await client.query('UPDATE customers SET account_balance = account_balance - $1 WHERE id = $2 AND store_id = $3', [refundAmount, originalSale.customerId, storeId]);
+            if (isAccountMethod && methodPart > 0) {
+                await client.query('UPDATE customers SET account_balance = account_balance - $1 WHERE id = $2 AND store_id = $3', [methodPart, originalSale.customerId, storeId]);
             }
         }
 
         // 4. Update original sale's refund status
-        const totalRefundedResult = await client.query('SELECT SUM(refund_amount) as total_refunded FROM returns WHERE original_sale_id = $1 AND store_id = $2', [originalSaleId, storeId]);
-        const totalRefundedSum = Number(totalRefundedResult.rows[0]?.total_refunded || 0);
-
-        const originalBaseTotal = Number(originalSale.total);
-        let newStatus = 'partially_returned';
-        if (totalRefundedSum >= originalBaseTotal - 0.01) {
-            newStatus = 'returned';
-        }
-
+        const totalRefundedSum = round2(alreadyRefunded + refundAmount);
+        const newStatus = totalRefundedSum >= grossTotal - 0.01 ? 'returned' : 'partially_returned';
         await client.query(
             "UPDATE sales SET refund_status = $1 WHERE transaction_id = $2 AND store_id = $3",
             [newStatus, originalSaleId, storeId]
         );
 
         // 5. Accounting and Auditing
-        // Fetch cart items for the sale to pass to accounting (needed for price levels)
         const cartResult = await client.query('SELECT * FROM sale_items WHERE sale_id = $1 AND store_id = $2', [originalSaleId, storeId]);
         const enrichedSale = { ...originalSale, cart: toCamelCase(cartResult.rows) };
 
@@ -265,8 +278,8 @@ export const createReturn = async (req: express.Request, res: express.Response) 
                 storeId,
                 saleId: originalSaleId,
                 returnId: id,
-                refundAmount: Number(refundAmount) || 0,
-                saleTotal: Number(originalSale.total) || 0,
+                refundAmount,
+                saleTotal: grossTotal,
                 returnedAt: timestamp,
             }, client);
         }
@@ -277,11 +290,10 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         await client.query('COMMIT');
 
         // Answer first; the till shows the confirmed amount from this reply.
-        res.status(201).json({ ...newReturn, refundAmount, returnedItems });
+        res.status(201).json({ ...newReturn, refundAmount, storeCreditRestored, returnedItems });
 
         // ZRA Smart Invoice: a refund is a credit note against the original
-        // invoice, so it owes ZRA a filing of its own. After the commit, for
-        // the same reason the sale's filing is — the money has already moved.
+        // invoice, so it owes ZRA a filing of its own.
         void queueRefundForZra(storeId, id);
 
         // --- Push Notification for Return (fire-and-forget) ---
@@ -301,7 +313,7 @@ export const createReturn = async (req: express.Request, res: express.Response) 
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error creating return:', error);
-        if ((error as any)?.code === 'BOOKS_LOCKED') return res.status(409).json({ message: (error as any).message, booksLockedUntil: (error as any).lockedUntil });
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error processing return' });
     } finally {
         client.release();

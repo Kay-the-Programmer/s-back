@@ -1,5 +1,6 @@
 import db from '../db_client';
 import { SessionTotals, num } from './cash-math';
+import { isCashMethod, isMoneyMethod } from './payment-methods';
 
 // The arithmetic lives in ./cash-math, which imports no database. Re-exported
 // here so callers have one place to reach for the till.
@@ -18,42 +19,46 @@ export type { SessionTotals } from './cash-math';
  * that must be right, and it is the part worth testing without a database.
  */
 
-/** Payment methods that move notes and coins through the drawer. */
-const CASH_METHOD = 'cash';
-
 /**
  * Add up everything that happened at one till.
  *
- * Refunds subtract `exchange_credit_applied`, because an exchange refunds the
- * full value of what came back but only the part not spent on replacement goods
- * actually leaves the drawer. Counting the whole refund would show a shortage
- * on every exchange.
+ * What counts as cash is the ONE rule in services/payment-methods, the same
+ * the ledger posts by: "Cash", "CASH" and "cash" are the drawer; a cheque, a
+ * card machine or a bank transfer is not. It used to be a method spelled
+ * exactly "cash", so the till and Cash on Hand never agreed.
+ *
+ * A refund's cash is only the part that left the drawer: not the share of it
+ * that went back to store credit, and not what was settled in replacement
+ * goods on an exchange (`exchange_credit_applied`). An "original method"
+ * refund pays back each tender in proportion, so only the cash share counts.
  */
 export const loadSessionTotals = async (
     sessionId: string,
     storeId: string,
 ): Promise<SessionTotals> => {
-    const [session, sales, refunds, movements] = await Promise.all([
+    const [session, pays, refunds, movements] = await Promise.all([
         db.query(
             'SELECT opening_float FROM cash_sessions WHERE id = $1 AND store_id = $2',
             [sessionId, storeId],
         ),
         db.query(
-            `SELECT COALESCE(SUM(p.amount), 0) AS total
+            `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
                FROM payments p
                JOIN sales s ON s.transaction_id = p.sale_id
               WHERE s.cash_session_id = $1
                 AND s.store_id = $2
-                AND LOWER(p.method) = $3`,
-            [sessionId, storeId, CASH_METHOD],
+              GROUP BY p.method`,
+            [sessionId, storeId],
         ),
         db.query(
-            `SELECT COALESCE(SUM(refund_amount - exchange_credit_applied), 0) AS total
-               FROM returns
-              WHERE cash_session_id = $1
-                AND store_id = $2
-                AND LOWER(refund_method) = $3`,
-            [sessionId, storeId, CASH_METHOD],
+            `SELECT r.refund_method,
+                    r.refund_amount - r.store_credit_restored - r.exchange_credit_applied AS out_amount,
+                    (SELECT json_agg(json_build_object('method', p.method, 'amount', p.amount))
+                       FROM payments p WHERE p.sale_id = r.original_sale_id AND p.store_id = r.store_id) AS pays
+               FROM returns r
+              WHERE r.cash_session_id = $1
+                AND r.store_id = $2`,
+            [sessionId, storeId],
         ),
         db.query(
             `SELECT
@@ -65,10 +70,29 @@ export const loadSessionTotals = async (
         ),
     ]);
 
+    const cashSales = pays.rows
+        .filter((r: any) => isCashMethod(r.method))
+        .reduce((a: number, r: any) => a + num(r.total), 0);
+
+    let cashRefunds = 0;
+    for (const r of refunds.rows) {
+        const out = Math.max(0, num(r.out_amount));
+        const method = String(r.refund_method || '');
+        if (!isMoneyMethod(method)) continue;
+        if (method === 'original_method') {
+            const ps: any[] = Array.isArray(r.pays) ? r.pays : [];
+            const all = ps.reduce((a, p) => a + num(p.amount), 0);
+            const cash = ps.filter(p => isCashMethod(p.method)).reduce((a, p) => a + num(p.amount), 0);
+            cashRefunds += all > 0 ? out * (cash / all) : out;
+        } else if (isCashMethod(method)) {
+            cashRefunds += out;
+        }
+    }
+
     return {
         openingFloat: num(session.rows[0]?.opening_float),
-        cashSales: num(sales.rows[0]?.total),
-        cashRefunds: num(refunds.rows[0]?.total),
+        cashSales,
+        cashRefunds,
         payIns: num(movements.rows[0]?.pay_ins),
         payOuts: num(movements.rows[0]?.pay_outs),
     };

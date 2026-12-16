@@ -30,6 +30,29 @@ export const getPurchaseOrders = async (req: express.Request, res: express.Respo
     }
 };
 
+const r2 = (n: number) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+/**
+ * A purchase order's money is worked out here, from its lines — never taken
+ * from the client, whose subtotal and total used to be stored as sent.
+ */
+const poTotals = (items: any[], shippingCost: unknown, tax: unknown) => {
+    const subtotal = r2((items || []).reduce((a, i) => a + (Number(i.quantity) || 0) * (Number(i.costPrice) || 0), 0));
+    const shipping = Math.max(0, Number(shippingCost) || 0);
+    const t = Math.max(0, Number(tax) || 0);
+    return { subtotal, shipping: r2(shipping), tax: r2(t), total: r2(subtotal + shipping + t) };
+};
+
+const badLine = (items: any[]): string | null => {
+    if (!Array.isArray(items) || items.length === 0) return 'A purchase order needs at least one item.';
+    for (const i of items) {
+        if (!i?.productId) return 'Every line needs a product.';
+        if (!(Number(i.quantity) > 0)) return 'Every line needs a quantity above zero.';
+        if (!(Number(i.costPrice) >= 0)) return 'A cost price cannot be negative.';
+    }
+    return null;
+};
+
 export const createPurchaseOrder = async (req: express.Request, res: express.Response) => {
     const { items, ...poData } = req.body;
     const id = generateId('po');
@@ -57,12 +80,15 @@ export const createPurchaseOrder = async (req: express.Request, res: express.Res
         // supplier_name is NOT NULL and is what every list and print-out shows,
         // so an unassigned order carries a readable placeholder.
         const supplierName = supplierId ? (poData.supplierName || '') : (poData.supplierName || 'Unassigned supplier');
+        const lineProblem = badLine(items);
+        if (lineProblem) return res.status(400).json({ message: lineProblem });
+        const totals = poTotals(items, poData.shippingCost, poData.tax);
 
         await client.query('BEGIN');
 
         const poResult = await client.query(
             'INSERT INTO purchase_orders (id, po_number, supplier_id, supplier_name, status, created_at, ordered_at, expected_at, notes, subtotal, shipping_cost, tax, total, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *',
-            [id, poNumber, supplierId, supplierName, poData.status, createdAt, poData.orderedAt, poData.expectedAt, poData.notes, poData.subtotal, poData.shippingCost, poData.tax, poData.total, storeId]
+            [id, poNumber, supplierId, supplierName, poData.status, createdAt, poData.orderedAt, poData.expectedAt, poData.notes, totals.subtotal, totals.shipping, totals.tax, totals.total, storeId]
         );
         const newPO = toCamelCase(poResult.rows[0]);
 
@@ -135,22 +161,72 @@ export const updatePurchaseOrder = async (req: express.Request, res: express.Res
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
+        const lineProblem = badLine(items);
+        if (lineProblem) return res.status(400).json({ message: lineProblem });
+
         await client.query('BEGIN');
 
-        const oldPOResult = await client.query('SELECT status FROM purchase_orders WHERE id = $1 AND store_id = $2', [id, storeId]);
+        const oldPOResult = await client.query('SELECT status FROM purchase_orders WHERE id = $1 AND store_id = $2 FOR UPDATE', [id, storeId]);
         if (oldPOResult.rowCount === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: 'Purchase Order not found' });
         }
         const oldStatus = oldPOResult.rows[0].status;
 
+        /**
+         * What has been RECEIVED is history: its quantity and its cost were
+         * posted to Inventory and GR/IR when the goods arrived. An edit may
+         * add lines, change what is still to come, or cancel the rest — but it
+         * may not rewrite a received line, and it may not say goods arrived
+         * (that is what Receive does, with its postings). Rewriting the cost of
+         * received goods left the difference stranded in GR/IR for good.
+         */
+        const existing = await client.query(
+            'SELECT product_id, quantity, cost_price, received_quantity FROM purchase_order_items WHERE po_id = $1 AND store_id = $2 FOR UPDATE',
+            [id, storeId],
+        );
+        const received = new Map<string, { qty: number; cost: number }>();
+        for (const r of existing.rows) {
+            const q = Number(r.received_quantity) || 0;
+            if (q > 0) received.set(r.product_id, { qty: q, cost: Number(r.cost_price) || 0 });
+        }
+        for (const [productId, rec] of received) {
+            const line = items.find((i: any) => i.productId === productId);
+            if (!line) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({ message: 'A line that has already been received cannot be removed from the order.' });
+            }
+            if (Math.abs((Number(line.costPrice) || 0) - rec.cost) > 0.0001) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({
+                    message: `The cost of goods already received cannot be changed here (it was ${rec.cost.toFixed(2)}). Correct the product's cost price, or record the difference on the supplier's bill.`,
+                    code: 'RECEIVED_COST_LOCKED',
+                });
+            }
+            if (Number(line.quantity) < rec.qty - 0.0001) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({ message: `You cannot order fewer than the ${rec.qty} already received.` });
+            }
+        }
+
+        const anyReceived = received.size > 0;
+        const allReceived = anyReceived && items.every((i: any) => (received.get(i.productId)?.qty || 0) >= Number(i.quantity) - 0.0001);
+        const wanted = String(poData.status || '');
+        const cancelling = wanted === 'canceled' || wanted === 'cancelled';
+        const status = cancelling ? 'canceled'
+            : allReceived ? 'received'
+            : anyReceived ? 'partially_received'
+            : ['draft', 'ordered'].includes(wanted) ? wanted
+            : oldStatus;
+        const totals = poTotals(items, poData.shippingCost, poData.tax);
+
         const poResult = await client.query(
             'UPDATE purchase_orders SET supplier_id=$1, supplier_name=$2, status=$3, ordered_at=$4, expected_at=$5, notes=$6, subtotal=$7, shipping_cost=$8, tax=$9, total=$10 WHERE id=$11 AND store_id=$12 RETURNING *',
             [
                 poData.supplierId || null,
                 poData.supplierId ? (poData.supplierName || '') : (poData.supplierName || 'Unassigned supplier'),
-                poData.status, poData.orderedAt, poData.expectedAt, poData.notes,
-                poData.subtotal, poData.shippingCost, poData.tax, poData.total, id, storeId,
+                status, poData.orderedAt, poData.expectedAt, poData.notes,
+                totals.subtotal, totals.shipping, totals.tax, totals.total, id, storeId,
             ]
         );
         const updatedPO = toCamelCase(poResult.rows[0]);
@@ -159,7 +235,7 @@ export const updatePurchaseOrder = async (req: express.Request, res: express.Res
         for (const item of items) {
             await client.query(
                 'INSERT INTO purchase_order_items (po_id, product_id, product_name, sku, quantity, cost_price, received_quantity, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
-                [id, item.productId, item.productName, item.sku, item.quantity, item.costPrice, item.receivedQuantity || 0, storeId]
+                [id, item.productId, item.productName, item.sku, item.quantity, item.costPrice, received.get(item.productId)?.qty || 0, storeId]
             );
         }
 

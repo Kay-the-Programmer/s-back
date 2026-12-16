@@ -175,7 +175,7 @@ const main = async () => {
         check('closing up to yesterday is accepted', lock.status === 200 && lock.data?.lockedUntil === day(-1), JSON.stringify(lock.data));
         const util = acc.find(a => a.number === '6030');
         const late = await req('POST', '/expenses', { date: day(-2), description: 'Old bill', amount: 20, expenseAccountId: util.id, paymentAccountId: cash.id, category: 'Utilities' }, H);
-        check('an expense dated in the closed period is refused (409)', late.status === 409, `status=${late.status} ${late.data?.message}`);
+        check('an expense dated in the closed period is refused (423 BOOKS_LOCKED)', late.status === 423 && late.data?.code === 'BOOKS_LOCKED', `status=${late.status} ${late.data?.message}`);
         const now = await req('POST', '/expenses', { date: day(), description: 'Today bill', amount: 20, expenseAccountId: util.id, paymentAccountId: cash.id, category: 'Utilities' }, H);
         check('an expense dated today is still accepted', now.status === 201 || now.status === 200, `status=${now.status}`);
         const reopen = await req('PUT', '/accounting/lock', { lockedUntil: null }, H);

@@ -1,8 +1,6 @@
 import db from '../db_client';
-import { toCamelCase } from '../utils/helpers';
-import { accountingService } from './accounting.service';
 import { pushService } from './push.service';
-import { voidPointsForSale } from './loyalty.service';
+import { cancelSaleInTx, CancelRefusedError } from './sale-cancel.service';
 
 /**
  * Auto-cancel stale unpaid online orders.
@@ -21,52 +19,25 @@ const cancelStaleOrder = async (transactionId: string, storeId: string): Promise
     try {
         await client.query('BEGIN');
 
-        const saleResult = await client.query(
-            `SELECT s.*,
-             COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'costPrice', si.cost_at_sale)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart
-             FROM sales s
-             LEFT JOIN sale_items si ON s.transaction_id = si.sale_id AND si.store_id = s.store_id
-             LEFT JOIN products p ON si.product_id = p.id AND p.store_id = s.store_id
-             WHERE s.transaction_id = $1 AND s.store_id = $2
-             GROUP BY s.transaction_id`,
-            [transactionId, storeId]
-        );
-        if (saleResult.rowCount === 0) { await client.query('ROLLBACK'); return false; }
-
-        const sale = toCamelCase(saleResult.rows[0]);
         // Re-check inside the transaction — the owner may have fulfilled or
         // cancelled it between the batch scan and now.
-        if (sale.fulfillmentStatus !== 'pending' || sale.paymentStatus !== 'unpaid') {
+        const cur = await client.query(
+            'SELECT fulfillment_status, payment_status, customer_id FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE',
+            [transactionId, storeId],
+        );
+        if (cur.rowCount === 0 || cur.rows[0].fulfillment_status !== 'pending' || cur.rows[0].payment_status !== 'unpaid') {
             await client.query('ROLLBACK');
             return false;
         }
-
-        // Mirror the manual-cancel path: restock, reverse the customer's
-        // balance, reverse the journal entry, then flag cancelled.
-        for (const item of sale.cart) {
-            // `AND track_stock` so an untracked (made-to-order) line is not
-            // restocked — it never came out of stock in the first place.
-            await client.query(
-                'UPDATE products SET stock = stock + $1 WHERE id = $2 AND store_id = $3 AND track_stock',
-                [item.quantity, item.productId, storeId]
-            );
+        // The same cancel as the manual path: restock, customer balance,
+        // points and the journal all reversed by what is left of the sale.
+        let sale: any;
+        try {
+            sale = (await cancelSaleInTx(client, storeId, transactionId)).before;
+        } catch (e) {
+            if (e instanceof CancelRefusedError) { await client.query('ROLLBACK'); return false; }
+            throw e;
         }
-        if (sale.customerId) {
-            const balanceDue = Number(sale.total) - Number(sale.amountPaid || 0);
-            if (balanceDue > 0) {
-                await client.query(
-                    'UPDATE customers SET account_balance = account_balance - $1 WHERE id = $2 AND store_id = $3',
-                    [balanceDue, sale.customerId, storeId]
-                );
-            }
-        }
-        // ... and the loyalty points the order earned, same as the manual path.
-        await voidPointsForSale({ storeId, saleId: transactionId }, client);
-        await accountingService.voidSale(sale, client, storeId);
-        await client.query(
-            `UPDATE sales SET fulfillment_status = 'cancelled' WHERE transaction_id = $1 AND store_id = $2`,
-            [transactionId, storeId]
-        );
 
         await client.query('COMMIT');
 

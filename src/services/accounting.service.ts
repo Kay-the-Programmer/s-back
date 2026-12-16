@@ -2,6 +2,7 @@ import { Account, Sale, Product, Category, JournalEntry, JournalEntryLine, Retur
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { notifyStoreOwner } from './email-template.service';
+import { moneySubTypeFor } from './payment-methods';
 
 type DBClient = { query: (text: string, params?: any[]) => Promise<any> };
 
@@ -44,11 +45,27 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
         { number: '6060', name: 'Marketing & Advertising', type: 'expense', sub: undefined as any, debit: true, desc: 'Adverts, flyers, promotions and signage.' },
         { number: '6070', name: 'Taxes & Licences', type: 'expense', sub: undefined as any, debit: true, desc: 'Council levies, trading licences and business taxes (not sales tax collected).' },
         { number: '6080', name: 'Shop Supplies', type: 'expense', sub: undefined as any, debit: true, desc: 'Bags, cleaning materials, stationery and small items used in the shop.' },
+        // What the drawer was over or short by at closing. A shortage is a
+        // cost (debit); a surplus nets it down. Its own line, so a till that is
+        // short every week shows up on the P&L instead of vanishing.
+        { number: '6095', name: 'Cash Over/Short', type: 'expense', sub: 'cash_over_short', debit: true, desc: 'Difference between the cash counted at closing and what the till expected.' },
         { number: '6090', name: 'Other Expenses', type: 'expense', sub: undefined as any, debit: true, desc: 'Running costs that fit no other category.' },
     ];
 
-    // Insert missing accounts for this store
+    // Insert missing accounts for this store.
+    //
+    // A system account is identified by its sub_type, not its number: an owner
+    // who renumbered Cash on Hand still has a Cash on Hand. Inserting by number
+    // alone created a second account of the same kind beside the renumbered
+    // one (and only the unique index stopped it from being used). Renumbering a
+    // system account is now refused at the controller, and this guard keeps an
+    // already-renumbered store from being given a duplicate.
+    const existingSubTypes = new Set<string>(
+        (await dbClient.query('SELECT sub_type FROM accounts WHERE store_id = $1 AND sub_type IS NOT NULL', [storeId]))
+            .rows.map((r: any) => String(r.sub_type)),
+    );
     for (const a of accounts) {
+        if (a.sub && existingSubTypes.has(a.sub)) continue;
         await dbClient.query(
             'INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8) ON CONFLICT (store_id, number) DO NOTHING',
             [generateId('acc'), a.name, a.number, a.type, a.sub ?? null, a.debit, a.desc, storeId]
@@ -63,7 +80,7 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
     );
 };
 
-const findAccount = async (subType: Account['subType'], storeId: string, client?: DBClient) => {
+export const findAccount = async (subType: Account['subType'], storeId: string, client?: DBClient) => {
     const dbClient = client || db;
     const result = await dbClient.query('SELECT * FROM accounts WHERE sub_type = $1 AND store_id = $2', [subType, storeId]);
     if (result.rowCount === 0) {
@@ -145,18 +162,10 @@ const tracksStock = (product: any): boolean =>
     product?.trackStock !== false && product?.track_stock !== false;
 
 /**
- * Which money account a payment method lands in. Notes and coins are Cash on
- * Hand; MTN / Airtel / any mobile money is Mobile Money; card and bank
- * transfer are Bank. Everything used to go to Cash on Hand, so the cash
- * figure could not be checked against the drawer, nor mobile money against
- * its statement. An unknown method stays in Cash, as before.
+ * Which money account a payment method lands in — see services/payment-methods,
+ * the one rule shared with the till and the clients.
  */
-export const moneySubTypeFor = (method?: string | null): 'cash' | 'mobile_money' | 'bank' => {
-    const m = String(method || '').toLowerCase();
-    if (/mtn|airtel|zamtel|mobile|momo|lenco|wallet/.test(m)) return 'mobile_money';
-    if (/card|visa|master|bank|transfer|eft|swipe|debit|credit card/.test(m)) return 'bank';
-    return 'cash';
-};
+export { moneySubTypeFor };
 
 /** The money account for a payment method (falls back to Cash on Hand). */
 const moneyAccountFor = async (method: string | null | undefined, storeId: string, dbClient: DBClient): Promise<Account | null> =>
@@ -197,12 +206,25 @@ const moneyLinesForSale = async (sale: any, amountPaid: number, storeId: string,
 
 /** Thrown when a posting falls in a closed period. `status` lets controllers answer 409. */
 export class BooksLockedError extends Error {
-    status = 409;
+    // 423 Locked, never 409. Offline tills read 409 as "already recorded, drop
+    // it" — a sale refused for a closed period was being thrown away as if it
+    // were a duplicate. 423 is a refusal the till must keep and show.
+    status = 423;
     code = 'BOOKS_LOCKED';
     constructor(public lockedUntil: string) {
         super(`The books are closed up to ${lockedUntil}. Record this on a later date, or reopen the period in Books → Reports.`);
     }
 }
+
+/**
+ * Answer a closed-period refusal, if that is what `error` is. Returns true when
+ * it answered. Every controller uses this, so the status and shape never drift.
+ */
+export const sendIfBooksLocked = (res: { status: (n: number) => { json: (b: any) => any } }, error: any): boolean => {
+    if (error?.code !== 'BOOKS_LOCKED') return false;
+    res.status(423).json({ message: error.message, code: 'BOOKS_LOCKED', booksLockedUntil: error.lockedUntil });
+    return true;
+};
 
 /** The date the books are closed up to (YYYY-MM-DD), or null when open. */
 export const booksLockedUntil = async (storeId: string, client?: DBClient): Promise<string | null> => {
@@ -294,8 +316,11 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
     const storeCreditAccount = await findAccount('store_credit_payable', storeId, dbClient);
 
     if (!inventoryAccount || !taxAccount || !cashAccount || !defaultRevenueAccount || !defaultCogsAccount || !arAccount) {
-        console.error("Accounting Error: Core accounts for sales are not configured for store", storeId);
-        return;
+        // Throw, never return quietly: a sale that cannot be posted must not
+        // be recorded at all. Returning here used to leave a sale (and its
+        // stock movement) with no journal entry, so the books and the sales
+        // list disagreed with nothing to say why.
+        throw new Error(`Accounting: the core accounts for sales are not configured for store ${storeId}.`);
     }
 
     const productMap = new Map(allProducts.map(p => [p.id, p]));
@@ -343,7 +368,12 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
 
     const amountPaid = Number(sale.amountPaid || 0);
     const storeCreditUsed = Number(sale.storeCreditUsed || 0);
-    const balanceDue = Number(sale.total) - amountPaid - storeCreditUsed;
+    // `sales.total` is what the customer still had to settle AFTER store credit
+    // (sales.controller: total = subtotal − discount + tax − storeCreditUsed),
+    // so the amount left on account is total − paid. Subtracting the store
+    // credit a second time under-stated AR by exactly the credit used, and an
+    // unpaid or part-paid sale using store credit could not post at all.
+    const balanceDue = Number(sale.total) - amountPaid;
 
     const journalLines: JournalEntryLine[] = [
         { accountId: taxAccount.id, accountName: taxAccount.name, type: 'credit', amount: sale.tax },
@@ -399,126 +429,147 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
     }, storeId, dbClient);
 };
 
+/**
+ * What is left of a sale once its returns are taken out, and how that remainder
+ * was settled. The one calculation behind a cancel, so a cancel after returns
+ * reverses only what the returns did not.
+ *
+ *   value      — revenue + tax still standing on the sale (gross)
+ *   ar         — of that, still owed by the customer (Accounts Receivable)
+ *   storeCredit— settled with the customer's store credit, not yet given back
+ *   money      — settled in money (cash / mobile money / bank), not yet refunded
+ *
+ * Settlement is unwound in that order: what is owed is simply forgiven first,
+ * then store credit goes back to the customer, then money.
+ */
+export const saleRemainder = async (transactionId: string, storeId: string, client?: DBClient) => {
+    const dbClient = client || db;
+    const saleRes = await dbClient.query('SELECT * FROM sales WHERE transaction_id = $1 AND store_id = $2', [transactionId, storeId]);
+    if (!saleRes.rowCount) throw new Error(`Sale ${transactionId} not found`);
+    const sale = saleRes.rows[0];
+    const items = (await dbClient.query(
+        `SELECT si.product_id, si.quantity, si.returned_quantity, si.price_at_sale, si.cost_at_sale, p.category_id, p.track_stock
+           FROM sale_items si LEFT JOIN products p ON p.id = si.product_id AND p.store_id = si.store_id
+          WHERE si.sale_id = $1 AND si.store_id = $2`,
+        [transactionId, storeId],
+    )).rows;
+    const rets = (await dbClient.query(
+        `SELECT COALESCE(SUM(tax_amount), 0) AS tax,
+                COALESCE(SUM(store_credit_restored), 0) AS sc,
+                COALESCE(SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method IN ('on_account', 'accounts_receivable')), 0) AS ar,
+                COALESCE(SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method NOT IN ('on_account', 'accounts_receivable', 'store_credit') OR refund_method IS NULL), 0) AS money
+           FROM returns WHERE original_sale_id = $1 AND store_id = $2`,
+        [transactionId, storeId],
+    )).rows[0];
+
+    const cartValue = items.reduce((a: number, i: any) => a + Number(i.price_at_sale) * Number(i.quantity), 0);
+    const netRevenueBase = Number(sale.subtotal) - Number(sale.discount || 0);
+    const ratio = cartValue > 0 ? netRevenueBase / cartValue : 1;
+    const lines = items.map((i: any) => {
+        const left = Math.max(0, Number(i.quantity) - Number(i.returned_quantity || 0));
+        return {
+            productId: i.product_id,
+            categoryId: i.category_id,
+            trackStock: i.track_stock,
+            quantity: left,
+            revenue: Number(i.price_at_sale) * left * ratio,
+            cost: Number(i.cost_at_sale || 0) * left,
+        };
+    });
+    const revenue = lines.reduce((a: number, l: any) => a + l.revenue, 0) + Number(sale.delivery_fee || 0);
+    const tax = Math.max(0, Number(sale.tax) - Number(rets.tax));
+    const value = round2Gl(revenue + tax);
+
+    const outstanding = Math.max(0, round2Gl(Number(sale.total) - Number(sale.amount_paid) - Number(rets.ar)));
+    const scLeft = Math.max(0, round2Gl(Number(sale.store_credit_used || 0) - Number(rets.sc)));
+    const moneyLeft = Math.max(0, round2Gl(Number(sale.amount_paid) - Number(rets.money)));
+
+    let rest = value;
+    const ar = Math.min(rest, outstanding); rest = round2Gl(rest - ar);
+    const storeCredit = Math.min(rest, scLeft); rest = round2Gl(rest - storeCredit);
+    // Whatever remains was paid in money. Never more than was received: the
+    // last cents of rounding go to money rather than leaving the entry short.
+    const money = rest;
+    return { sale, lines, revenue: round2Gl(revenue), tax: round2Gl(tax), value, ar: round2Gl(ar), storeCredit: round2Gl(storeCredit), money: round2Gl(money), moneyLeft };
+};
+
+/**
+ * Reverse what is left of a sale (a cancellation). Posts one entry, dated now,
+ * and returns how the remainder was unwound so the caller can move the
+ * customer's balance and store credit by the same amounts.
+ */
 const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) => {
     const dbClient = client || db;
     const storeId = storeIdParam || (sale as any).storeId || (sale as any).store_id;
-    if (!storeId) {
-        console.warn('voidSale: Missing store_id; aborting journal entry.');
-        return;
-    }
+    if (!storeId) throw new Error('voidSale: missing store_id');
 
-    // Ensure system accounts exist
     await ensureCoreAccounts(storeId, dbClient);
-
-    const productIds = sale.cart.map(i => i.productId);
-    if (productIds.length === 0) return;
-
-    const allProductsResult = await dbClient.query('SELECT * FROM products WHERE id = ANY($1::text[]) AND store_id = $2', [productIds, storeId]);
-    const allProducts: Product[] = allProductsResult.rows;
-
-    const allCategoriesResult = await dbClient.query('SELECT * FROM categories WHERE store_id = $1', [storeId]);
-    const allCategories: Category[] = allCategoriesResult.rows;
-
-    const revenueByAccount = new Map<string, { account: Account, amount: number }>();
-    const cogsByAccount = new Map<string, { account: Account, amount: number }>();
+    const rem = await saleRemainder(sale.transactionId, storeId, dbClient);
 
     const defaultRevenueAccount = await findAccount('sales_revenue', storeId, dbClient);
     const defaultCogsAccount = await findAccount('cogs', storeId, dbClient);
     const inventoryAccount = await findAccount('inventory', storeId, dbClient);
     const taxAccount = await findAccount('sales_tax_payable', storeId, dbClient);
-    const cashAccount = await findAccount('cash', storeId, dbClient);
     const arAccount = await findAccount('accounts_receivable', storeId, dbClient);
     const storeCreditAccount = await findAccount('store_credit_payable', storeId, dbClient);
-
-    if (!inventoryAccount || !taxAccount || !cashAccount || !defaultRevenueAccount || !defaultCogsAccount || !arAccount) {
-        console.error("Accounting Error: Core accounts for voiding sales are not configured for store", storeId);
-        return;
+    if (!inventoryAccount || !taxAccount || !defaultRevenueAccount || !defaultCogsAccount || !arAccount || !storeCreditAccount) {
+        throw new Error(`Accounting: the core accounts for cancelling sales are not configured for store ${storeId}.`);
     }
 
-    const productMap = new Map(allProducts.map(p => [p.id, p]));
-    const categoryMap = new Map(allCategories.map(c => [c.id, c]));
-
+    const categoryMap = new Map<string, any>((await dbClient.query('SELECT * FROM categories WHERE store_id = $1', [storeId])).rows.map((c: any) => [String(c.id), c]));
     const accountsMap = new Map<string, Account>();
-    // Mirror recordSale: reverse revenue NET of discounts so the reversal balances.
-    const totalCartValue = sale.cart.reduce((acc, item) => acc + item.price * item.quantity, 0);
-    const netRevenueBase = Number(sale.subtotal) - Number(sale.discount || 0);
-    const discountRatio = totalCartValue > 0 ? netRevenueBase / totalCartValue : 1;
-
-    for (const item of sale.cart) {
-        const product = productMap.get(item.productId);
-        if (!product) continue;
-
-        const revenueAccount = await accountForCategory(
-            product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient,
-        );
-        const itemRevenue = (item.price * item.quantity) * discountRatio;
-        const currentRevenue = revenueByAccount.get(revenueAccount.id) || { account: revenueAccount, amount: 0 };
-        currentRevenue.amount += itemRevenue;
-        revenueByAccount.set(revenueAccount.id, currentRevenue);
-
-        const cogsAccount = await accountForCategory(
-            product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient,
-        );
-        // Use the cost captured on the line at sale time so a void/return reverses
-        // the exact COGS originally posted, and it matches sale_items.cost_at_sale.
-        //
-        // Falling back to the product's own cost is guarded by whether it holds
-        // stock: a line that never moved any has no inventory to relieve, so
-        // posting COGS for it credited the Inventory account for a plate of
-        // food that was never on a shelf. A line that DID record a cost still
-        // reverses exactly that, so old sales void correctly.
-        const itemCogs = ((item as any).costPrice ?? (tracksStock(product) ? unitCostOf(product) : 0)) * item.quantity;
-        const currentCogs = cogsByAccount.get(cogsAccount.id) || { account: cogsAccount, amount: 0 };
-        currentCogs.amount += itemCogs;
-        cogsByAccount.set(cogsAccount.id, currentCogs);
-    }
-
-    const totalCogs = Array.from(cogsByAccount.values()).reduce((sum, item) => sum + item.amount, 0);
-
-    const amountPaid = Number(sale.amountPaid || 0);
-    const storeCreditUsed = Number(sale.storeCreditUsed || 0);
-    const balanceDue = Number(sale.total) - amountPaid - storeCreditUsed;
-
-    // REVERSAL LINES (Swap Debit/Credit from recordSale)
-    const journalLines: JournalEntryLine[] = [
-        { accountId: taxAccount.id, accountName: taxAccount.name, type: 'debit', amount: sale.tax },
-        { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: totalCogs },
-    ];
-
-    // Mirror recordSale's delivery-fee credit so the reversal balances too.
-    const voidDeliveryFee = Number((sale as any).deliveryFee || 0);
-    if (voidDeliveryFee > 0.001) {
-        journalLines.push({ accountId: defaultRevenueAccount.id, accountName: defaultRevenueAccount.name, type: 'debit', amount: voidDeliveryFee });
-    }
-
-    if (amountPaid > 0) {
-        // Reverse each payment method from the money account it went into.
-        for (const ml of await moneyLinesForSale(sale, amountPaid, storeId, dbClient)) {
-            journalLines.push({ accountId: ml.account.id, accountName: ml.account.name, type: 'credit', amount: ml.amount });
+    const revenueBy = new Map<string, { account: Account; amount: number }>();
+    const cogsBy = new Map<string, { account: Account; amount: number }>();
+    let totalCogs = 0;
+    for (const l of rem.lines) {
+        const product = { category_id: l.categoryId };
+        const ra = await accountForCategory(product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient);
+        const r = revenueBy.get(ra.id) || { account: ra, amount: 0 }; r.amount += l.revenue; revenueBy.set(ra.id, r);
+        if (l.cost > 0) {
+            const ca = await accountForCategory(product, categoryMap, accountsMap, 'cogs', defaultCogsAccount, storeId, dbClient);
+            const c = cogsBy.get(ca.id) || { account: ca, amount: 0 }; c.amount += l.cost; cogsBy.set(ca.id, c);
+            totalCogs += l.cost;
         }
     }
-    if (storeCreditUsed > 0 && storeCreditAccount) {
-        journalLines.push({ accountId: storeCreditAccount.id, accountName: storeCreditAccount.name, type: 'credit', amount: storeCreditUsed });
-    }
-    if (balanceDue > 0.001) {
-        journalLines.push({ accountId: arAccount.id, accountName: arAccount.name, type: 'credit', amount: balanceDue });
+    const delivery = Number(rem.sale.delivery_fee || 0);
+    if (delivery > 0.001) {
+        const r = revenueBy.get(defaultRevenueAccount.id) || { account: defaultRevenueAccount, amount: 0 };
+        r.amount += delivery; revenueBy.set(defaultRevenueAccount.id, r);
     }
 
-    revenueByAccount.forEach(({ account, amount }) => {
-        journalLines.push({ accountId: account.id, accountName: account.name, type: 'debit', amount: amount });
-    });
-
-    cogsByAccount.forEach(({ account, amount }) => {
-        journalLines.push({ accountId: account.id, accountName: account.name, type: 'credit', amount: amount });
-    });
+    const lines: JournalEntryLine[] = [
+        { accountId: taxAccount.id, accountName: taxAccount.name, type: 'debit', amount: rem.tax },
+        { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: round2Gl(totalCogs) },
+        { accountId: arAccount.id, accountName: arAccount.name, type: 'credit', amount: rem.ar },
+        { accountId: storeCreditAccount.id, accountName: storeCreditAccount.name, type: 'credit', amount: rem.storeCredit },
+    ];
+    revenueBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'debit', amount: round2Gl(amount) }));
+    cogsBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'credit', amount: round2Gl(amount) }));
+    if (rem.money > 0.001) {
+        for (const ml of await moneyLinesForSale({ transactionId: sale.transactionId }, rem.money, storeId, dbClient)) {
+            lines.push({ accountId: ml.account.id, accountName: ml.account.name, type: 'credit', amount: ml.amount });
+        }
+    }
+    // Revenue was rounded per account; put any cent of drift on the largest
+    // revenue line so the entry balances exactly.
+    const dr = lines.filter(l => l.type === 'debit').reduce((a, l) => a + l.amount, 0);
+    const cr = lines.filter(l => l.type === 'credit').reduce((a, l) => a + l.amount, 0);
+    const drift = round2Gl(cr - dr);
+    if (Math.abs(drift) >= 0.01 && Math.abs(drift) <= 0.05) {
+        const rl = lines.filter(l => l.type === 'debit' && revenueBy.has(l.accountId)).sort((a, b) => b.amount - a.amount)[0];
+        if (rl) rl.amount = round2Gl(rl.amount + drift);
+    }
 
     await addJournalEntry({
         date: new Date().toISOString(),
         description: `VOID/CANCELLED Sale - ID ${sale.transactionId}`,
         source: { type: 'sale', id: sale.transactionId },
-        lines: journalLines.filter(line => line.amount > 0.001)
+        lines: lines.filter(line => line.amount > 0.001),
     }, storeId, dbClient);
+
+    return { ar: rem.ar, storeCredit: rem.storeCredit, money: rem.money, lines: rem.lines };
 };
+
 
 /**
  * Standard double-entry treatment per adjustment reason:
@@ -678,20 +729,37 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
         return;
     }
 
-    // Determine primary asset/liability for refund
-    // Money goes back out of the account it came in through: "original method"
-    // uses the sale's first payment's method; a named method maps directly.
-    let refundAssetAccount = cashAccount;
-    if (returnInfo.refundMethod === 'original_method') {
-        const firstPay = await dbClient.query('SELECT method FROM payments WHERE sale_id = $1 AND store_id = $2 ORDER BY date LIMIT 1', [originalSale.transactionId, storeId]);
-        refundAssetAccount = (await moneyAccountFor(firstPay.rows[0]?.method, storeId, dbClient)) || cashAccount;
-    } else if (returnInfo.refundMethod && !['accounts_receivable', 'on_account', 'store_credit'].includes(returnInfo.refundMethod)) {
-        refundAssetAccount = (await moneyAccountFor(returnInfo.refundMethod, storeId, dbClient)) || cashAccount;
+    // Where the refund goes. Two parts:
+    //  - the share of the sale that was settled with store credit goes back to
+    //    store credit, whatever the cashier picked — giving it back as cash
+    //    would turn a voucher into money;
+    //  - the rest goes where the refund method says. "Original method" splits
+    //    it across the sale's own tenders in proportion, so a sale paid half in
+    //    cash and half by MTN is refunded half to each (it used to go entirely
+    //    to whichever tender happened to be recorded first).
+    const refundTotal = round2Gl(Number(returnInfo.refundAmount || 0));
+    const storeCreditPart = Math.min(refundTotal, round2Gl(Number((returnInfo as any).storeCreditRestored || 0)));
+    const methodPart = round2Gl(refundTotal - storeCreditPart);
+    const creditLines: JournalEntryLine[] = [];
+    if (storeCreditPart > 0.001) {
+        if (!storeCreditAccount) throw new Error('Accounting: Store Credit Payable is not configured.');
+        creditLines.push({ accountId: storeCreditAccount.id, accountName: storeCreditAccount.name, type: 'credit', amount: storeCreditPart });
     }
-    if (returnInfo.refundMethod === 'accounts_receivable' || returnInfo.refundMethod === 'on_account') {
-        refundAssetAccount = arAccount;
-    } else if (returnInfo.refundMethod === 'store_credit' && storeCreditAccount) {
-        refundAssetAccount = storeCreditAccount;
+    if (methodPart > 0.001) {
+        const method = returnInfo.refundMethod;
+        if (method === 'accounts_receivable' || method === 'on_account') {
+            creditLines.push({ accountId: arAccount.id, accountName: arAccount.name, type: 'credit', amount: methodPart });
+        } else if (method === 'store_credit') {
+            if (!storeCreditAccount) throw new Error('Accounting: Store Credit Payable is not configured.');
+            creditLines.push({ accountId: storeCreditAccount.id, accountName: storeCreditAccount.name, type: 'credit', amount: methodPart });
+        } else if (method === 'original_method') {
+            for (const ml of await moneyLinesForSale({ transactionId: originalSale.transactionId }, methodPart, storeId, dbClient)) {
+                creditLines.push({ accountId: ml.account.id, accountName: ml.account.name, type: 'credit', amount: ml.amount });
+            }
+        } else {
+            const acc = (await moneyAccountFor(method, storeId, dbClient)) || cashAccount;
+            creditLines.push({ accountId: acc.id, accountName: acc.name, type: 'credit', amount: methodPart });
+        }
     }
 
     const productMap = new Map(allProducts.map(p => [p.id, p]));
@@ -759,7 +827,7 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
     const totalCogsReversed = Array.from(cogsByAccount.values()).reduce((sum, item) => sum + item.amount, 0);
 
     const journalLines: JournalEntryLine[] = [
-        { accountId: refundAssetAccount.id, accountName: refundAssetAccount.name, type: 'credit', amount: returnInfo.refundAmount },
+        ...creditLines,
         { accountId: taxAccount.id, accountName: taxAccount.name, type: 'debit', amount: returnedTax },
     ];
 
@@ -945,6 +1013,23 @@ const splitInvoiceForGl = async (invoice: SupplierInvoice, storeId: string, dbCl
     return { goods: amount, other: 0 };
 };
 
+/**
+ * A bill that is not for stock bought on a purchase order — electricity, a
+ * repair, rent — has no goods receipt to clear, so it must not touch GR/IR.
+ * Charging it there left the clearing account permanently in debit. Such a bill
+ * names the account it is for (default: Other Expenses) and posts straight to
+ * it. Bills recorded before this change carry no account and were posted to
+ * GR/IR; they are reversed the way they were posted.
+ */
+const directDebitAccountFor = async (invoice: SupplierInvoice, storeId: string, dbClient: DBClient): Promise<Account | null> => {
+    const poId = (invoice as any).purchaseOrderId || (invoice as any).purchase_order_id;
+    const accId = (invoice as any).debitAccountId || (invoice as any).debit_account_id;
+    if (poId || !accId) return null;
+    const r = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [accId, storeId]);
+    if (!r.rowCount) throw new Error('The account this bill is charged to does not belong to this shop.');
+    return r.rows[0] as Account;
+};
+
 const recordSupplierInvoice = async (invoice: SupplierInvoice, client?: DBClient, storeIdParam?: string) => {
     const dbClient = client || db;
     const storeId = storeIdParam || (invoice as any).store_id;
@@ -961,6 +1046,20 @@ const recordSupplierInvoice = async (invoice: SupplierInvoice, client?: DBClient
     const freightAccount = await findAccount('freight_in', storeId, dbClient);
     if (!grirAccount || !apAccount) {
         console.error("Accounting Error: Core accounts for supplier invoices are not configured.");
+        return;
+    }
+
+    const direct = await directDebitAccountFor(invoice, storeId, dbClient);
+    if (direct) {
+        await addJournalEntry({
+            date: invoice.invoiceDate,
+            description: `Supplier Invoice ${invoice.invoiceNumber} from ${invoice.supplierName}`,
+            source: { type: 'purchase', id: invoice.id },
+            lines: [
+                { accountId: direct.id, accountName: direct.name, type: 'debit', amount: Number(invoice.amount) },
+                { accountId: apAccount.id, accountName: apAccount.name, type: 'credit', amount: Number(invoice.amount) },
+            ],
+        }, storeId, dbClient);
         return;
     }
 
@@ -1006,6 +1105,20 @@ const reverseSupplierInvoice = async (invoice: SupplierInvoice, client?: DBClien
     const freightAccount = await findAccount('freight_in', storeId, dbClient);
     if (!grirAccount || !apAccount) {
         console.error("Accounting Error: Core accounts for reversing supplier invoices are not configured.");
+        return;
+    }
+
+    const direct = await directDebitAccountFor(invoice, storeId, dbClient);
+    if (direct) {
+        await addJournalEntry({
+            date: new Date().toISOString(),
+            description: `REVERSAL: Supplier Invoice ${invoice.invoiceNumber} from ${invoice.supplierName}`,
+            source: { type: 'purchase', id: invoice.id },
+            lines: [
+                { accountId: direct.id, accountName: direct.name, type: 'credit', amount: Number(invoice.amount) },
+                { accountId: apAccount.id, accountName: apAccount.name, type: 'debit', amount: Number(invoice.amount) },
+            ],
+        }, storeId, dbClient);
         return;
     }
 
@@ -1364,6 +1477,147 @@ const reverseExpense = async (expense: any, client?: DBClient, storeIdParam?: st
 };
 
 
+/**
+ * Accounts nothing may be posted against by hand, because each is kept in step
+ * with its own sub-ledger (customer balances, supplier bills, stock, store
+ * credit, the GR/IR clearing, VAT). Used to refuse them as the "other side" of
+ * a till movement or a store-credit adjustment.
+ */
+export const CONTROL_SUB_TYPES = ['accounts_receivable', 'accounts_payable', 'inventory', 'store_credit_payable', 'gr_ir', 'sales_tax_payable', 'vat_input'];
+
+/** An account of this store, by id, or by its standard number as a fallback. */
+const accountByIdOrNumber = async (storeId: string, dbClient: DBClient, id?: string | null, number?: string): Promise<Account | null> => {
+    if (id) {
+        const r = await dbClient.query('SELECT * FROM accounts WHERE id = $1 AND store_id = $2', [id, storeId]);
+        return r.rows[0] || null;
+    }
+    if (number) {
+        const r = await dbClient.query('SELECT * FROM accounts WHERE number = $1 AND store_id = $2', [number, storeId]);
+        return r.rows[0] || null;
+    }
+    return null;
+};
+
+/** Thrown for a bad offset account; controllers answer 400. */
+export class PostingInputError extends Error {
+    status = 400;
+    code = 'BAD_POSTING_INPUT';
+}
+
+/**
+ * Money put into or taken out of the drawer that is not a sale.
+ *
+ * Cash moves, so Cash on Hand moves — against the account the money came from
+ * or went to. Unless the caller names one: a pay-out is a running cost (Other
+ * Expenses); a pay-in is the owner topping up the float (Owner's Equity).
+ * Before this the till tracked these and the ledger never heard of them, so
+ * Cash on Hand drifted from the drawer by every pay-out ever made.
+ */
+const recordCashMovement = async (
+    m: { type: 'pay_in' | 'pay_out'; amount: number; reason: string; offsetAccountId?: string | null; movementId: string },
+    storeId: string,
+    client?: DBClient,
+): Promise<Account> => {
+    const dbClient = client || db;
+    await ensureCoreAccounts(storeId, dbClient);
+    const cash = await findAccount('cash', storeId, dbClient);
+    if (!cash) throw new Error('Accounting: Cash on Hand is not configured.');
+    const offset = m.offsetAccountId
+        ? await accountByIdOrNumber(storeId, dbClient, m.offsetAccountId)
+        : m.type === 'pay_out'
+            ? await accountByIdOrNumber(storeId, dbClient, null, '6090')
+            : await findAccount('owner_equity', storeId, dbClient);
+    if (!offset) throw new PostingInputError('That account does not belong to this shop.');
+    if (offset.id === cash.id) throw new PostingInputError('Pick where the money came from or went to — not the drawer itself.');
+    const sub = (offset as any).sub_type ?? offset.subType;
+    if (sub && CONTROL_SUB_TYPES.includes(sub)) {
+        throw new PostingInputError(`${offset.name} is kept in step with its own records and cannot take a till movement.`);
+    }
+    const into = m.type === 'pay_in';
+    await addJournalEntry({
+        date: new Date().toISOString(),
+        description: `Till ${into ? 'pay-in' : 'pay-out'}: ${m.reason}`.slice(0, 250),
+        source: { type: 'manual', id: m.movementId },
+        lines: [
+            { accountId: cash.id, accountName: cash.name, type: into ? 'debit' : 'credit', amount: m.amount },
+            { accountId: offset.id, accountName: offset.name, type: into ? 'credit' : 'debit', amount: m.amount },
+        ],
+    }, storeId, dbClient);
+    return offset;
+};
+
+/**
+ * The drawer counted at closing was over or short. The count is the truth about
+ * the cash, so Cash on Hand is brought to it and the difference lands on its
+ * own P&L line (Cash Over/Short).
+ */
+const recordCashOverShort = async (variance: number, sessionId: string, storeId: string, client?: DBClient) => {
+    const v = round2Gl(Number(variance) || 0);
+    if (Math.abs(v) < 0.005) return;
+    const dbClient = client || db;
+    await ensureCoreAccounts(storeId, dbClient);
+    const cash = await findAccount('cash', storeId, dbClient);
+    const overShort = await findAccount('cash_over_short' as any, storeId, dbClient);
+    if (!cash || !overShort) throw new Error('Accounting: Cash on Hand or Cash Over/Short is not configured.');
+    const short = v < 0;
+    await addJournalEntry({
+        date: new Date().toISOString(),
+        description: `Till ${sessionId} closed ${short ? 'short' : 'over'} by ${Math.abs(v).toFixed(2)}`,
+        source: { type: 'manual', id: sessionId },
+        lines: [
+            { accountId: overShort.id, accountName: overShort.name, type: short ? 'debit' : 'credit', amount: Math.abs(v) },
+            { accountId: cash.id, accountName: cash.name, type: short ? 'credit' : 'debit', amount: Math.abs(v) },
+        ],
+    }, storeId, dbClient);
+};
+
+/**
+ * Change a customer's store credit, and post it. The ONLY way store credit is
+ * given or taken outside a sale, a return or a cancel (which post their own).
+ *
+ * `customers.store_credit` is a sub-ledger of Store Credit Payable: the two
+ * must move together or the liability on the balance sheet is not what the
+ * shop owes its customers. The other side is what the credit was for:
+ *   owner_equity  — opening balances brought over from paper books
+ *   loyalty       — points redeemed (Marketing & Advertising, 6060)
+ *   goodwill      — credit given or taken back by hand (Other Expenses, 6090)
+ *
+ * Refuses to take a customer below zero.
+ */
+const recordStoreCreditChange = async (
+    c: { customerId: string; delta: number; reason: 'owner_equity' | 'loyalty' | 'goodwill'; description: string; sourceId?: string },
+    storeId: string,
+    client: DBClient,
+) => {
+    const delta = round2Gl(Number(c.delta) || 0);
+    if (Math.abs(delta) < 0.005) return;
+    await ensureCoreAccounts(storeId, client);
+    const upd = await client.query(
+        `UPDATE customers SET store_credit = COALESCE(store_credit, 0) + $1
+          WHERE id = $2 AND store_id = $3 AND COALESCE(store_credit, 0) + $1 >= -0.005
+          RETURNING store_credit`,
+        [delta, c.customerId, storeId],
+    );
+    if (!upd.rowCount) throw new PostingInputError('That would leave the customer with less than no store credit.');
+    const scp = await findAccount('store_credit_payable', storeId, client);
+    const offset = c.reason === 'owner_equity'
+        ? await findAccount('owner_equity', storeId, client)
+        : await accountByIdOrNumber(storeId, client, null, c.reason === 'loyalty' ? '6060' : '6090');
+    if (!scp || !offset) throw new Error('Accounting: the accounts for store credit are not configured.');
+    const up = delta > 0;
+    await addJournalEntry({
+        date: new Date().toISOString(),
+        description: c.description.slice(0, 250),
+        source: { type: 'manual', id: c.sourceId || c.customerId },
+        lines: [
+            { accountId: offset.id, accountName: offset.name, type: up ? 'debit' : 'credit', amount: Math.abs(delta) },
+            { accountId: scp.id, accountName: scp.name, type: up ? 'credit' : 'debit', amount: Math.abs(delta) },
+        ],
+    }, storeId, client);
+    return Number(upd.rows[0].store_credit);
+};
+
+
 export const accountingService = {
     ensureCoreAccounts,
     booksLockedUntil,
@@ -1382,5 +1636,10 @@ export const accountingService = {
     recordSupplierPayment,
     voidSale,
     recordExpense,
-    reverseExpense
+    reverseExpense,
+    saleRemainder,
+    recordCashMovement,
+    recordCashOverShort,
+    recordStoreCreditChange,
+    findAccount,
 };

@@ -4,7 +4,7 @@ import db from '../db_client';
 import { Product } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
-import { accountingService } from '../services/accounting.service';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { storageService } from '../services/storage.service';
 import { limitsForStore, withinLimit } from '../services/plan-limits';
 import path from "path";
@@ -461,7 +461,8 @@ export const updateProduct = async (req: express.Request, res: express.Response)
         const currentRow = currentProductResult.rows[0];
         const oldStock = parseFloat(currentRow.stock || 0);
         const oldCost = parseFloat(currentRow.cost_price || 0);
-        const oldInventoryValue = oldStock * oldCost;
+        let lockedStock = oldStock;
+        let lockedCost = oldCost;
 
         const dbImageUrls = currentRow.image_urls;
         let currentImageUrls: string[] = [];
@@ -605,6 +606,17 @@ export const updateProduct = async (req: express.Request, res: express.Response)
         const client = await (db as any)._pool.connect();
         try {
             await client.query('BEGIN');
+            // Read the row again UNDER A LOCK. The figures read earlier were
+            // unlocked: a sale in between changed the stock, the stale value
+            // was written back over it, and the whole value difference —
+            // quantity included — was booked as a revaluation. Locked, an edit
+            // keeps the live stock and books only what the cost change did.
+            const lockedRow = (await client.query('SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE', [id, storeId])).rows[0];
+            if (lockedRow) {
+                values[8] = lockedRow.stock;
+                lockedStock = parseFloat(lockedRow.stock || 0);
+                lockedCost = parseFloat(lockedRow.cost_price || 0);
+            }
             const result = await client.query(queryText, values);
             if (result.rowCount === 0) {
                 await client.query('ROLLBACK');
@@ -612,10 +624,10 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             }
 
             const updatedProduct = result.rows[0];
-            const newStock = parseFloat(updatedProduct.stock || 0);
             const newCost = parseFloat(updatedProduct.cost_price || 0);
-            const newInventoryValue = newStock * newCost;
-            const valueDiff = newInventoryValue - oldInventoryValue;
+            // An edit never changes the quantity (see the stock column above),
+            // so the only value it can move is the cost of what is on hand.
+            const valueDiff = lockedStock * (newCost - lockedCost);
 
             if (Math.abs(valueDiff) > 0.01) {
                 // Editing a product changes what its stock is worth only through
@@ -623,12 +635,12 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 // the first time: that is opening stock, owner's equity. A cost
                 // that is corrected is a revaluation, on its own P&L line — it
                 // used to be buried in stock write-offs.
-                const firstValuation = oldCost <= 0.0001 && oldStock > 0;
+                const firstValuation = lockedCost <= 0.0001 && lockedStock > 0;
                 await accountingService.recordConsolidatedStockAdjustment(
                     valueDiff,
                     firstValuation
                         ? `Opening stock valued: ${updatedProduct.name}`
-                        : `Cost price corrected: ${updatedProduct.name} (${oldCost.toFixed(2)} -> ${newCost.toFixed(2)})`,
+                        : `Cost price corrected: ${updatedProduct.name} (${lockedCost.toFixed(2)} -> ${newCost.toFixed(2)})`,
                     client,
                     storeId,
                     firstValuation ? 'owner_equity' : 'stock_revaluation',
@@ -792,13 +804,21 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
         return res.status(400).json({ message: 'Enter the new stock count and say why it changed.' });
     }
 
+    const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
+    if (!storeId) {
+        return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
+    }
+    // One transaction, the product row locked: the stock change and its
+    // journal entry land together or not at all. They used to be two separate
+    // writes, so a posting refused (a closed period, a missing account) left
+    // the stock changed and the books not — and a sale between the read and
+    // the write was silently overwritten by the absolute value.
+    const client = await (db as any)._pool.connect();
     try {
-        const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
-        if (!storeId) {
-            return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
-        }
-        const productResult = await db.query('SELECT * FROM products WHERE id = $1 AND store_id = $2', [id, storeId]);
+        await client.query('BEGIN');
+        const productResult = await client.query('SELECT * FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE', [id, storeId]);
         if (productResult.rowCount === 0) {
+            await client.query('ROLLBACK');
             return res.status(404).json({ message: 'Product not found' });
         }
         const product = productResult.rows[0];
@@ -811,6 +831,7 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
         // (the desktop app always sends the absolute new stock, whatever the reason).
         if (mode === 'absolute') {
             if (newQuantity < 0) {
+                await client.query('ROLLBACK');
                 return res.status(400).json({ message: 'Absolute stock cannot be negative.' });
             }
             finalStock = newQuantity;
@@ -821,6 +842,7 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
         } else if (reason === 'Stock Count') {
             // Absolute set; must be non-negative
             if (newQuantity < 0) {
+                await client.query('ROLLBACK');
                 return res.status(400).json({ message: 'Stock Count cannot be negative.' });
             }
             finalStock = newQuantity;
@@ -836,10 +858,13 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
         }
 
         if (!Number.isFinite(finalStock)) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ message: 'That would leave an impossible stock count. Check the number and try again.' });
         }
 
-        const updateResult = await db.query('UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3 RETURNING *', [finalStock, id, storeId]);
+        const updateResult = await client.query('UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3 RETURNING *', [finalStock, id, storeId]);
+        await accountingService.recordStockAdjustment(updateResult.rows[0], oldQuantity, reason, client, storeId);
+        await client.query('COMMIT');
 
         const actionDetail = delta === null ? '' : ` | Change: ${delta >= 0 ? '+' : ''}${delta}`;
         await auditService.log(
@@ -847,8 +872,6 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
             'Stock Adjusted',
             `Product: "${product.name}" | From: ${oldQuantity} To: ${finalStock}${actionDetail} | Reason: ${reason}`
         );
-
-        await accountingService.recordStockAdjustment(updateResult.rows[0], oldQuantity, reason, undefined, storeId);
 
         // --- Low Stock Check ---
         const updated = updateResult.rows[0];
@@ -870,8 +893,12 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
 
         res.status(200).json(toCamelCase(updated));
     } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        if (sendIfBooksLocked(res, error)) return;
         console.error(`Error adjusting stock for product ${id}:`, error);
         res.status(500).json({ message: 'Error adjusting stock' });
+    } finally {
+        client.release();
     }
 };
 

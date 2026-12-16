@@ -1,6 +1,7 @@
 import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
+import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { auditService } from '../services/audit.service';
 import { sendEmail } from '../services/email.service';
 
@@ -266,10 +267,15 @@ export const createRedemption = async (req: express.Request, res: express.Respon
              VALUES ($1,$2,$3,$4,$5,$6)`,
             [id, storeId, customerId, points, value, req.user?.id || null],
         );
-        const updated = await client.query(
-            'UPDATE customers SET store_credit = COALESCE(store_credit, 0) + $1 WHERE id = $2 AND store_id = $3 RETURNING *',
-            [value, customerId, storeId],
+        // Store credit is a liability the shop now owes, so it is posted —
+        // against Marketing & Advertising, as the cost of the reward. (Whether
+        // a loyalty reward should instead reduce revenue is an open policy
+        // question; the posting lives in one place so it can be switched.)
+        await accountingService.recordStoreCreditChange(
+            { customerId, delta: value, reason: 'loyalty', description: `Loyalty points redeemed: ${points} pts for ${customer.name}`, sourceId: id },
+            storeId, client,
         );
+        const updated = await client.query('SELECT * FROM customers WHERE id = $1 AND store_id = $2', [customerId, storeId]);
 
         await client.query('COMMIT');
 
@@ -286,6 +292,7 @@ export const createRedemption = async (req: express.Request, res: express.Respon
         });
     } catch (error) {
         await client.query('ROLLBACK').catch(() => { /* already rolled back */ });
+        if (sendIfBooksLocked(res, error)) return;
         console.error('[crm] Error redeeming points:', error);
         return res.status(500).json({ message: 'Error redeeming points' });
     } finally {

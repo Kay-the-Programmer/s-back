@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
+import { creditVerifiedCollection } from '../services/lenco-credit';
 import LencoService from '../services/lenco.service';
 import db from '../db_client';
 
@@ -270,19 +271,15 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
                 return;
             }
 
-            // Computed from the row's own current value inside the statement,
-            // so two credits to one sale cannot read the same stale balance.
-            const credited = await client.query(
-                `UPDATE sales
-                    SET amount_paid = COALESCE(amount_paid, 0) + $2,
-                        payment_status = CASE
-                            WHEN COALESCE(amount_paid, 0) + $2 >= total THEN 'paid'
-                            ELSE 'partially_paid'
-                        END
-                  WHERE transaction_id = $1
-                  RETURNING amount_paid, total, payment_status`,
-                [row.sale_id, collected],
-            );
+            // Credited, and POSTED, under a lock on the sale: the customer's
+            // balance and the ledger move with it, and never past what is owed.
+            const credit = await creditVerifiedCollection(client, {
+                storeId: row.store_id,
+                saleId: row.sale_id,
+                amount: collected,
+                reference,
+            });
+            const credited = { rows: [{ amount_paid: credit.amountPaid, total: credit.total, payment_status: credit.paymentStatus }] };
 
             await client.query('COMMIT');
 

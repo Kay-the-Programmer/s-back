@@ -266,7 +266,13 @@ export const importProducts = async (req: express.Request, res: express.Response
         // sub-ledger `SUM(stock * cost_price)` climbed with each import while
         // the GL stayed put, and the accounting hub's inventoryMatch check
         // failed permanently for any store that built its catalogue by import.
+        // Changing an existing product moves its value two ways, booked apart:
+        // a different QUANTITY is a recount (found or lost stock, at the cost
+        // it was carried at), a different COST is a revaluation of everything
+        // now on hand. Booking the whole difference as a recount hid cost
+        // corrections inside shrinkage.
         let importValueDelta = 0;
+        let importRevaluation = 0;
         // Opening stock on NEW products is the owner bringing goods into the
         // business: it goes to Owner's Equity, exactly as the add-product form
         // does. It used to be credited to Inventory Adjustment Expense, which
@@ -299,10 +305,11 @@ export const importProducts = async (req: express.Request, res: express.Response
         for (const { id, value } of toUpdate) {
             const categoryId = value.categoryName ? await resolveCategory(value.categoryName) : null;
             const before = await client.query(
-                'SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2',
+                'SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE',
                 [id, storeId],
             );
-            const oldValue = (Number(before.rows[0]?.stock) || 0) * (Number(before.rows[0]?.cost_price) || 0);
+            const oldStock = Number(before.rows[0]?.stock) || 0;
+            const oldCost = Number(before.rows[0]?.cost_price) || 0;
             await client.query(
                 `UPDATE products SET
                     name = $1,
@@ -328,8 +335,10 @@ export const importProducts = async (req: express.Request, res: express.Response
                 'SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2',
                 [id, storeId],
             );
-            const newValue = (Number(after.rows[0]?.stock) || 0) * (Number(after.rows[0]?.cost_price) || 0);
-            importValueDelta += newValue - oldValue;
+            const newStock = Number(after.rows[0]?.stock) || 0;
+            const newCost = Number(after.rows[0]?.cost_price) || 0;
+            importValueDelta += (newStock - oldStock) * oldCost;
+            importRevaluation += newStock * (newCost - oldCost);
         }
 
         if (Math.abs(openingValue) > 0.01) {
@@ -348,6 +357,16 @@ export const importProducts = async (req: express.Request, res: express.Response
                 `Stock recount from product import (${summary.updated} updated)`,
                 client,
                 storeId,
+            );
+        }
+        // Changed cost on existing products is a revaluation, on its own line.
+        if (Math.abs(importRevaluation) > 0.01) {
+            await accountingService.recordConsolidatedStockAdjustment(
+                importRevaluation,
+                `Cost prices revalued by product import (${summary.updated} updated)`,
+                client,
+                storeId,
+                'stock_revaluation',
             );
         }
 
