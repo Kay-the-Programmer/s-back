@@ -6,8 +6,13 @@ WORKDIR /usr/src/app
 # Install dependencies from the lockfile before the source is copied, so a
 # source-only change reuses the installed layer. `npm ci` (not `npm install`)
 # keeps the image reproducible and skips dependency resolution entirely.
+#
+# --ignore-scripts matters here: package.json sets postinstall to `npm run
+# build`, and at this point the image holds package.json and nothing else, so
+# that compile would run with no tsconfig and no src and fail. The explicit
+# `npm run build` below does the compiling, once, after the source arrives.
 COPY package*.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 # Build the TypeScript code
 COPY . .
