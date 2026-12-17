@@ -1,30 +1,51 @@
-# One-command production deploy: package s-back, ship to the production VM, rebuild.
-#   .\deploy\deploy.ps1 -VmIp <gcp-static-ip>
-# Excludes node_modules/dist/.git/uploads and NEVER touches the server's .env.
-# Requires your SSH key to be on the VM (gcloud adds it on first `gcloud compute ssh`).
-# The git-based deploy (deploy/pull-and-rebuild.sh on the VM) is the primary path.
+# Deploy the backend to the production VM WITHOUT compiling on it.
+#
+#   powershell -File deploy\deploy.ps1            # deploys origin/main
+#   powershell -File deploy\deploy.ps1 -Ref abc123
+#
+# The image is built HERE (Docker Desktop) from a clean `git archive` of the
+# ref, so uncommitted local edits never ship. It is shipped to the VM as a
+# tarball and loaded; the VM only restarts the container (~10s), so the API
+# no longer goes down for minutes while an e2-micro runs tsc.
 param(
-    [Parameter(Mandatory = $true)][string]$VmIp,
-    [string]$SshUser = "ubuntu",
-    [string]$KeyPath = "$env:USERPROFILE\.ssh\gcp_key"
+    [string]$Ref = "origin/main",
+    [string]$Vm = "salepilot-prod",
+    [string]$Zone = "us-central1-a",
+    [string]$Project = "indigo-lotus-475519-b6"
 )
+$ErrorActionPreference = "Stop"
+Set-Location (Split-Path $PSScriptRoot -Parent)
 
-$ErrorActionPreference = 'Stop'
-$repoRoot = Split-Path -Parent (Split-Path -Parent $PSCommandPath)   # ...\s-back
-$parent = Split-Path -Parent $repoRoot                                # ...\salepilot (project root)
-$tgz = Join-Path $env:TEMP "s-back-deploy.tgz"
+git fetch origin --quiet
+$sha = (git rev-parse --short $Ref).Trim()
+$tar = Join-Path $env:TEMP "salepilot-backend-$sha.tar"
+Write-Host "Building $sha for linux/amd64..."
 
-Write-Host "[1/3] Packaging..." -ForegroundColor Cyan
-tar -czf $tgz --exclude=node_modules --exclude=dist --exclude=.git --exclude=.env --exclude=uploads --exclude=docker-compose.yml -C $parent s-back
-if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+$ctx = Join-Path $env:TEMP "sp-ctx-$sha.tar"
+git archive --format=tar -o $ctx $sha
+cmd /c "docker build --platform linux/amd64 -t salepilot-backend:latest -t salepilot-backend:$sha - < `"$ctx`""
+if ($LASTEXITCODE) { throw "docker build failed" }
+docker save -o $tar salepilot-backend:latest salepilot-backend:$sha
+if ($LASTEXITCODE) { throw "docker save failed" }
 
-Write-Host "[2/3] Uploading to $VmIp..." -ForegroundColor Cyan
-scp -o ConnectTimeout=15 -i $KeyPath $tgz "${SshUser}@${VmIp}:~/s-back.tgz"
-if ($LASTEXITCODE -ne 0) { throw "scp failed (network flap? just rerun)" }
+Write-Host "Uploading $([math]::Round((Get-Item $tar).Length/1MB)) MB..."
+gcloud compute scp $tar "${Vm}:/tmp/backend.tar" --zone $Zone --project $Project
+if ($LASTEXITCODE) { throw "upload failed" }
 
-Write-Host "[3/3] Rebuilding on the VM (npm install + tsc, be patient)..." -ForegroundColor Cyan
-ssh -o ConnectTimeout=15 -i $KeyPath "${SshUser}@${VmIp}" "tar -xzf ~/s-back.tgz -C ~/salepilot && cd ~/salepilot/s-back && sudo docker compose -f docker-compose.prod.yml up -d --build s-back 2>&1 | tail -4 && sleep 8 && curl -s -m 10 http://127.0.0.1:5000/api/health && echo '' && echo DEPLOY_OK"
-if ($LASTEXITCODE -ne 0) { throw "remote build failed — check: ssh -i $KeyPath ${SshUser}@$VmIp 'sudo docker logs --tail 50 salepilot-backend'" }
-
-Remove-Item $tgz -ErrorAction SilentlyContinue
-Write-Host "Deployed. https://api.salepilot.space/api/health" -ForegroundColor Green
+# Remote script goes over base64: PowerShell eats inner quotes on --command.
+$remote = @"
+set -e
+sudo docker load -i /tmp/backend.tar | tail -1 && rm /tmp/backend.tar
+cd ~/salepilot/s-back && git fetch -q origin && git checkout -q --detach $sha
+cp ~/salepilot/s-back/deploy/prod/docker-compose.prod.yml ~/salepilot/docker-compose.prod.yml
+cd ~/salepilot && sudo docker compose -f docker-compose.prod.yml config -q
+sudo docker compose -f docker-compose.prod.yml up -d --no-build --no-deps --force-recreate backend
+for i in `$(seq 1 30); do sudo docker exec salepilot-backend wget -qO- localhost:5000/api/health 2>/dev/null | grep -q '"database":"up"' && { echo DEPLOY_OK $sha; break; }; sleep 2; done
+sudo docker image prune -f >/dev/null
+"@
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($remote.Replace("`r", "")))
+$out = gcloud compute ssh $Vm --zone $Zone --project $Project --command "echo $b64 | base64 -d | bash"
+$out
+foreach ($f in $tar, $ctx) { try { [IO.File]::Delete($f) } catch {} }
+if (-not ($out -match "DEPLOY_OK $sha")) { throw "Health check did not pass after deploy - check: sudo docker logs salepilot-backend" }
+Write-Host "Live: $sha"

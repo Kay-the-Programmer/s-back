@@ -1,0 +1,4 @@
+api.salepilot.space {
+  reverse_proxy backend:5000
+  encode gzip
+}

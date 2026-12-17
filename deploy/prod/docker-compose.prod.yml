@@ -1,0 +1,78 @@
+# Production stack on the GCP VM (salepilot-prod). The live copy sits at
+# ~/salepilot/docker-compose.prod.yml, ONE level above this checkout, because
+# the backend's build context is ./s-back. deploy/deploy.ps1 copies this file
+# into place on every deploy, so edit it here, never on the VM.
+#
+# Secrets are not in this file:
+#   ~/salepilot/.env              POSTGRES_PASSWORD (read by compose itself)
+#   ~/salepilot/.env.production   the backend's environment (DATABASE_URL etc.)
+# Both are chmod 600 and exist only on the VM.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: salepilot-postgres
+    environment:
+      POSTGRES_USER: postgres
+      # Only used when the volume is first created; after that the password
+      # lives in the database and is changed with ALTER USER.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in ~/salepilot/.env}
+      POSTGRES_DB: salepilot_prod
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - salepilot-net
+
+  backend:
+    build:
+      context: ./s-back
+      dockerfile: Dockerfile
+    image: salepilot-backend:latest
+    container_name: salepilot-backend
+    env_file:
+      - ./.env.production
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: always
+    volumes:
+      # Uploaded images and store-deletion archives must survive a rebuild.
+      - uploads:/usr/src/app/uploads
+      - archives:/usr/src/app/archives
+    networks:
+      - salepilot-net
+    expose:
+      - "5000"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: salepilot-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: always
+    networks:
+      - salepilot-net
+    depends_on:
+      - backend
+
+networks:
+  salepilot-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+  uploads:
+  archives:

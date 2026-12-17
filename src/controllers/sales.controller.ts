@@ -382,15 +382,22 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         const cartSubtotal = round2(saleData.cart.reduce((a, i) => a + (Number(i.price) || 0) * (Number(i.quantity) || 0), 0));
         const discount = round2(Math.min(Math.max(Number(saleData.discount) || 0, 0), cartSubtotal));
 
+        // Everything the checks below need is read up front, in parallel —
+        // these are independent lookups, and a till waits on the slowest of
+        // them rather than on all of them one after another.
         let storeCreditUsed = round2(Math.max(Number(saleData.storeCreditUsed) || 0, 0));
-        if (storeCreditUsed > 0) {
-            if (!saleData.customerId) {
-                storeCreditUsed = 0;
-            } else {
-                const custRes = await db.query('SELECT store_credit FROM customers WHERE id = $1 AND store_id = $2', [saleData.customerId, storeId]);
-                const available = custRes.rowCount ? Math.max(0, Number(custRes.rows[0].store_credit) || 0) : 0;
-                storeCreditUsed = round2(Math.min(storeCreditUsed, available));
-            }
+        if (storeCreditUsed > 0 && !saleData.customerId) storeCreditUsed = 0;
+        const [custRes, markdown, settingsRes, classes] = await Promise.all([
+            storeCreditUsed > 0
+                ? db.query('SELECT store_credit FROM customers WHERE id = $1 AND store_id = $2', [saleData.customerId, storeId])
+                : Promise.resolve(null),
+            markdownBelowCatalogue(saleData.cart, storeId),
+            db.query('SELECT tax_rate, prices_include_tax FROM store_settings WHERE store_id = $1', [storeId]),
+            taxClassesFor(saleData.cart, storeId),
+        ]);
+        if (custRes) {
+            const available = custRes.rowCount ? Math.max(0, Number(custRes.rows[0].store_credit) || 0) : 0;
+            storeCreditUsed = round2(Math.min(storeCreditUsed, available));
         }
 
         // A discount past the store's limit is a manager's decision, not the
@@ -405,7 +412,6 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // price the catalogue itself offers for the item (unit, per-unit
         // carton price, any variant), so legitimate carton and variant pricing
         // never looks like a markdown. Only the shortfall below that counts.
-        const markdown = await markdownBelowCatalogue(saleData.cart, storeId);
         const discountPct = discountPercentOf(round2(discount + markdown), round2(cartSubtotal + markdown));
         if (!canSelfAuthorize(req.user?.role)) {
             const thresholds = await loadThresholds(storeId);
@@ -438,17 +444,12 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // Tax is always computed from the catalogue, whether or not the
         // client's own figure is accepted: the per-line classes are needed for
         // the sale items, and the breakdown for the receipt.
-        const settingsRes = await db.query(
-            'SELECT tax_rate, prices_include_tax FROM store_settings WHERE store_id = $1',
-            [storeId],
-        );
         const standardRatePct = settingsRes.rowCount ? Number(settingsRes.rows[0].tax_rate) || 0 : 0;
         const pricesIncludeTax = !!settingsRes.rows[0]?.prices_include_tax;
 
         // Classes come from the catalogue, never from the cart: a client that
         // could declare its own class could mark a taxable item zero-rated and
         // under-declare every sale it made.
-        const classes = await taxClassesFor(saleData.cart, storeId);
         const computed = computeTax(
             saleData.cart.map((i: any) => ({
                 price: Number(i.price) || 0,
@@ -521,6 +522,22 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         saleData.amountPaid = amountPaid;
         if (saleData.cashReceived != null) {
             saleData.changeDue = round2(Math.max(0, Number(saleData.cashReceived) - total));
+        }
+
+        // Mobile-money confirmations are checked BEFORE the transaction opens.
+        // It is a call to Lenco over the internet; made inside the
+        // transaction, every row this sale had locked (the products, the
+        // customer) stayed locked for as long as Lenco took to answer, and
+        // every other till selling those products queued behind it.
+        for (const payment of payments || []) {
+            if (String(payment.method || '').toLowerCase().includes('lenco') && payment.reference?.startsWith('ref-')) {
+                const verification = await LencoService.verifyTransaction(payment.reference).catch((err: any) => {
+                    throw new Error(`Payment verification failed: ${err.message}`);
+                });
+                if (!verification.status || verification.data.status !== 'successful') {
+                    throw new Error(`Payment verification failed: Lenco verification failed for ${payment.reference}`);
+                }
+            }
         }
 
         await client.query('BEGIN');
@@ -610,100 +627,101 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         ]);
         const newSale = saleResult.rows[0];
 
-        const productIds = saleData.cart.map(i => i.productId);
-        const productsResult = await client.query('SELECT id, name, cost_price, stock, reorder_point, track_stock FROM products WHERE id = ANY($1::text[]) AND store_id = $2', [productIds, storeId]);
+        // ---- Lines, stock and batches: a fixed number of statements per sale,
+        // however long the basket. Each line used to cost three or four round
+        // trips (insert the line, move the stock, look for batches), and a
+        // low-stock alert was sent — over the network — while this
+        // transaction held its locks.
+        //
+        // The products are locked FIRST, all together, in id order. Two tills
+        // selling the same items in a different order used to lock them in
+        // cart order and deadlock; a fixed order makes that impossible. Costs
+        // are read under the same lock, so the cost on the line is the cost at
+        // the moment of sale.
+        const productIds = [...new Set(saleData.cart.map(i => String(i.productId)))].sort();
+        const productsResult = await client.query(
+            `SELECT id, name, cost_price, stock, reorder_point, track_stock
+               FROM products WHERE id = ANY($1::text[]) AND store_id = $2
+              ORDER BY id FOR UPDATE`,
+            [productIds, storeId],
+        );
         const productMap = new Map<string, any>(productsResult.rows.map((p: any) => [p.id, p]));
+        const tracks = (id: string) => productMap.get(id)?.track_stock !== false;
 
+        /*
+         * A line that holds no stock carries NO cost of sale. Made-to-order
+         * food and a room night move no inventory, so crediting Inventory for
+         * them drained the balance sheet by the cost of every plate while the
+         * stock records stood still. Their real cost arrives as purchases and
+         * expenses. Zeroed here (not only in the journal) because
+         * `cost_at_sale` is what every report and the return reversal read.
+         */
         for (const item of saleData.cart) {
-            const product = productMap.get(item.productId);
-            const tracksStock = product?.track_stock !== false;
+            const id = String(item.productId);
+            item.costPrice = tracks(id) ? parseFloat(productMap.get(id)?.cost_price || 0) : 0;
+        }
 
-            /**
-             * A line that holds no stock carries NO cost of sale.
-             *
-             * Made-to-order food and a room night are sold without any stock
-             * moving, so there is no inventory to relieve: crediting the
-             * Inventory account for them drained the balance sheet by the cost
-             * of every plate served while the stock records stayed where they
-             * were, and the Accounting health check went — correctly — red.
-             *
-             * Their cost reaches the books where it is really incurred: the
-             * ingredients, the laundry and the power are bought as purchases
-             * and expenses. Charging it a second time per plate would
-             * double-count it.
-             *
-             * Zero HERE rather than only in the journal, because
-             * `cost_at_sale` is what every report, the P&L and the return
-             * reversal read. One number, so the ledger and the reports cannot
-             * disagree about what a dish cost.
-             */
-            const currentCostPrice = tracksStock ? parseFloat(product?.cost_price || 0) : 0;
+        // Every line kept as its own row — the receipt and returns work per line.
+        await client.query(
+            `INSERT INTO sale_items (sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class)
+             SELECT $1, v.product_id, v.quantity, v.price, v.cost, $2, v.tax_class
+               FROM unnest($3::text[], $4::numeric[], $5::numeric[], $6::numeric[], $7::text[])
+                    AS v(product_id, quantity, price, cost, tax_class)`,
+            [
+                transactionId, storeId,
+                saleData.cart.map(i => String(i.productId)),
+                saleData.cart.map(i => Number(i.quantity)),
+                saleData.cart.map(i => Number(i.price)),
+                saleData.cart.map(i => Number(i.costPrice) || 0),
+                saleData.cart.map(i => toTaxClass(classes.get(String(i.productId)))),
+            ],
+        );
 
-            await client.query(
-                'INSERT INTO sale_items(sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-                [transactionId, item.productId, item.quantity, item.price, currentCostPrice, storeId, toTaxClass(classes.get(String(item.productId)))]
+        // Stock moves per PRODUCT, not per line: the same item on two lines
+        // must come off twice, and an UPDATE … FROM applies one joined row
+        // only once — so quantities are summed first. Decremented RELATIVELY
+        // (`stock - qty`) so concurrent sales compose instead of overwriting.
+        const qtyByProduct = new Map<string, number>();
+        for (const item of saleData.cart) {
+            const id = String(item.productId);
+            if (!tracks(id)) continue;
+            qtyByProduct.set(id, (qtyByProduct.get(id) || 0) + Number(item.quantity));
+        }
+        const stockIds = [...qtyByProduct.keys()].sort();
+        const lowStock: { name: string; stock: number; reorderPoint: number }[] = [];
+        if (stockIds.length) {
+            const moved = await client.query(
+                `UPDATE products p SET stock = p.stock - v.qty
+                   FROM unnest($1::text[], $2::numeric[]) AS v(id, qty)
+                  WHERE p.id = v.id AND p.store_id = $3
+                  RETURNING p.id, p.stock`,
+                [stockIds, stockIds.map(id => qtyByProduct.get(id)), storeId],
             );
-
-            if (!tracksStock) {
-                item.costPrice = 0;
-                continue;
+            for (const row of moved.rows) {
+                const product = productMap.get(row.id);
+                const newStock = parseFloat(row.stock);
+                if (product && product.reorder_point !== null && newStock <= parseFloat(product.reorder_point)) {
+                    lowStock.push({ name: product.name, stock: newStock, reorderPoint: parseFloat(product.reorder_point) });
+                }
             }
 
-            // Decrement RELATIVELY and take the new level from the database.
-            // Computing `stock - qty` in JS from an unlocked SELECT lost a whole
-            // sale's worth of stock whenever two tills sold the same product at
-            // once: both read the same level, both wrote an absolute value, and
-            // the second write silently erased the first — leaving inventory
-            // permanently overstated. `stock = stock - $1` re-reads the row under
-            // the row lock, so concurrent sales compose.
-            const stockResult = await client.query(
-                'UPDATE products SET stock = stock - $1 WHERE id = $2 AND store_id = $3 RETURNING stock',
-                [item.quantity, item.productId, storeId]
-            );
-            const newStock = parseFloat(stockResult.rows[0]?.stock ?? '0');
             // Expiring lines sell from the batch that expires first (FEFO).
-            await consumeFefo(client, storeId, String(item.productId), Number(item.quantity));
-
-            if (product.reorder_point !== null && newStock <= parseFloat(product.reorder_point)) {
-                try {
-                    const title = "Low Stock Alert ⚠️";
-                    const message = `Low stock: ${product.name} (${newStock} left). Reorder at: ${product.reorder_point}.`;
-
-                    const { pushService } = await import('../services/push.service');
-                    await pushService.sendToStore(storeId, {
-                        title: title,
-                        body: message,
-                        url: `/inventory`
-                    }, ['admin', 'inventory_manager', 'staff']);
-
-                    // --- Trigger Low Stock Email (configurable engine) ---
-                    await notifyStoreOwner('LOW_STOCK_ALERT', storeId, {
-                        productName: product.name,
-                        currentStock: newStock,
-                        reorderPoint: parseFloat(product.reorder_point),
-                    });
-                    // --------------------------------
-                } catch (e) { console.error('Low stock notification failed', e); }
+            // One lookup finds which of these products have batches at all;
+            // only those pay for the per-batch walk.
+            const batched = await client.query(
+                `SELECT DISTINCT product_id FROM product_batches
+                  WHERE store_id = $1 AND product_id = ANY($2::text[]) AND qty_remaining > 0`,
+                [storeId, stockIds],
+            );
+            for (const id of batched.rows.map((r: any) => String(r.product_id)).sort()) {
+                await consumeFefo(client, storeId, id, qtyByProduct.get(id)!);
             }
-
-            item.costPrice = currentCostPrice;
         }
 
         const finalPayments = [] as any[];
         if (payments) {
             for (const payment of payments) {
-                // Server-side double-check for Lenco payments
-                if (payment.method.toLowerCase().includes('lenco') && payment.reference?.startsWith('ref-')) {
-                    try {
-                        const verification = await LencoService.verifyTransaction(payment.reference);
-                        if (!verification.status || verification.data.status !== 'successful') {
-                            throw new Error(`Lenco verification failed for ${payment.reference}`);
-                        }
-                    } catch (err: any) {
-                        throw new Error(`Payment verification failed: ${err.message}`);
-                    }
-                }
-
+                // (Lenco references were verified before the transaction opened.)
                 const paymentId = generateId('pay');
                 const pResult = await client.query(
                     'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
@@ -772,50 +790,75 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             payments: finalPayments
         });
 
-        // --- Push Notification for New Sale ---
-        try {
-            const { pushService } = await import('../services/push.service');
-            await pushService.sendToStore(storeId, {
-                title: 'New Sale Created! 💰',
-                body: `Transaction ${transactionId} for ${Number(saleData.total).toFixed(2)}`,
-                url: `/sales/history`
-            }, ['admin', 'staff', 'superadmin']);
-        } catch (pushError) {
-            console.error('Failed to send push notification for new sale:', pushError);
-        }
-        // --------------------------------------
-
-        // --- Order Confirmation email to the customer (configurable engine) ---
-        if (saleData.customerId) {
-            try {
-                const customerResult = await db.query('SELECT email, name FROM customers WHERE id = $1 AND store_id = $2', [saleData.customerId, storeId]);
-                if (customerResult.rowCount && customerResult.rows[0].email) {
-                    const customer = customerResult.rows[0];
-                    // The store name + currency are resolved by the engine's owner
-                    // helper; here the recipient is the customer, so pass them.
-                    const settingsRes = await db.query('SELECT name, currency FROM store_settings WHERE store_id = $1', [storeId]);
-                    await sendTemplatedEmail('ORDER_CONFIRMATION', customer.email, {
-                        storeName: settingsRes.rows[0]?.name || 'your store',
-                        currency: settingsRes.rows[0]?.currency?.symbol || 'K',
-                        userName: customer.name || 'Customer',
-                        transactionId,
-                        total: saleData.total,
-                    });
-                }
-            } catch (emailError) {
-                console.error('Failed to trigger order confirmation email:', emailError);
-            }
-        }
-        // ----------------------------------------------------
-
-        // Broadcast to store room for real-time updates
+        // Broadcast to store room for real-time updates (in-process, instant).
         try {
             SocketService.getInstance().emitToStore(storeId, 'new_sale', saleResponse);
         } catch (socketError) {
             console.error('Failed to broadcast new sale via socket:', socketError);
         }
 
+        // The till gets its answer now. Everything below talks to other
+        // services (push, email) and none of it changes the sale, so the
+        // cashier no longer waits on it — the next customer is already being
+        // served while these go out.
         res.status(201).json(saleResponse);
+
+        const customerId = saleData.customerId;
+        const saleTotal = Number(saleData.total);
+        setImmediate(() => {
+            void (async () => {
+                const { pushService } = await import('../services/push.service');
+
+                for (const low of lowStock) {
+                    try {
+                        await pushService.sendToStore(storeId, {
+                            title: 'Low Stock Alert ⚠️',
+                            body: `Low stock: ${low.name} (${low.stock} left). Reorder at: ${low.reorderPoint}.`,
+                            url: `/inventory`,
+                        }, ['admin', 'inventory_manager', 'staff']);
+                        await notifyStoreOwner('LOW_STOCK_ALERT', storeId, {
+                            productName: low.name,
+                            currentStock: low.stock,
+                            reorderPoint: low.reorderPoint,
+                        });
+                    } catch (e) { console.error('Low stock notification failed', e); }
+                }
+
+                try {
+                    await pushService.sendToStore(storeId, {
+                        title: 'New Sale Created! 💰',
+                        body: `Transaction ${transactionId} for ${saleTotal.toFixed(2)}`,
+                        url: `/sales/history`,
+                    }, ['admin', 'staff', 'superadmin']);
+                } catch (pushError) {
+                    console.error('Failed to send push notification for new sale:', pushError);
+                }
+
+                // Order confirmation email to the customer (configurable engine).
+                if (customerId) {
+                    try {
+                        const [customerResult, settingsRes2] = await Promise.all([
+                            db.query('SELECT email, name FROM customers WHERE id = $1 AND store_id = $2', [customerId, storeId]),
+                            db.query('SELECT name, currency FROM store_settings WHERE store_id = $1', [storeId]),
+                        ]);
+                        if (customerResult.rowCount && customerResult.rows[0].email) {
+                            const customer = customerResult.rows[0];
+                            await sendTemplatedEmail('ORDER_CONFIRMATION', customer.email, {
+                                storeName: settingsRes2.rows[0]?.name || 'your store',
+                                currency: settingsRes2.rows[0]?.currency?.symbol || 'K',
+                                userName: customer.name || 'Customer',
+                                transactionId,
+                                total: saleTotal,
+                            });
+                        }
+                    } catch (emailError) {
+                        console.error('Failed to trigger order confirmation email:', emailError);
+                    }
+                }
+            })().catch(e => console.error('Post-sale notifications failed', e));
+        });
+        return;
+
 
     } catch (error: any) {
         await client.query('ROLLBACK');

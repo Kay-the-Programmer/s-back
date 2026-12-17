@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
-# Nightly backup for the SalePilot backend (run on the VM via cron):
-#   0 2 * * * /home/ubuntu/salepilot/s-back/deploy/backup.sh >> /home/ubuntu/backups/backup.log 2>&1
-# Backs up BOTH the Postgres database and the uploads/ directory (product
-# images live on local disk when Cloudinary is not configured — losing them
-# is losing every product photo). Keeps 14 days locally. Optionally uploads
-# to Google Cloud Storage if the `gsutil` CLI is configured and BUCKET is set.
-# Set up offsite copies — local-only backups do not survive losing the VM.
+# Nightly backup for the SalePilot production VM. Installed as
+# /usr/local/bin/sp-backup.sh, run by /etc/cron.d/sp-backup at 02:30 UTC.
+#
+# Dumps Postgres and tars the uploads + archives volumes, keeps 7 days on the
+# VM and copies everything to Cloud Storage (the bucket deletes after 30 days).
+# Local copies alone do not survive losing the VM - that is how the OCI data
+# was lost in 2026-07.
+#
+# Restore:   gsutil cp gs://$BUCKET/db/<file>.sql.gz - | gunzip | \
+#              sudo docker exec -i salepilot-postgres psql -U postgres -d salepilot_prod
 set -euo pipefail
 
-BACKUP_DIR="${BACKUP_DIR:-$HOME/backups}"
-UPLOADS_DIR="${UPLOADS_DIR:-$HOME/salepilot/s-back/uploads}"
-BUCKET="${BUCKET:-}"   # e.g. salepilot-backups (leave empty to skip upload)
-STAMP="$(date +%F-%H%M)"
-FILE="$BACKUP_DIR/salepilot-$STAMP.sql.gz"
-UPLOADS_FILE="$BACKUP_DIR/uploads-$STAMP.tar.gz"
-
+BUCKET="${BUCKET:-salepilot-backups-indigo}"
+BACKUP_DIR="${BACKUP_DIR:-/var/backups/salepilot}"
+DB_CONTAINER="${DB_CONTAINER:-salepilot-postgres}"
+DB_NAME="${DB_NAME:-salepilot_prod}"
+STAMP="$(date -u +%F-%H%M)"
 mkdir -p "$BACKUP_DIR"
-docker exec salepilot-db pg_dump -U postgres salepilot | gzip > "$FILE"
-echo "$(date -Is) wrote $FILE ($(du -h "$FILE" | cut -f1))"
 
-# Uploaded images (best effort — don't fail the DB backup if the dir is empty)
-if [ -d "$UPLOADS_DIR" ]; then
-    tar -czf "$UPLOADS_FILE" -C "$(dirname "$UPLOADS_DIR")" "$(basename "$UPLOADS_DIR")" || echo "$(date -Is) WARN: uploads tar failed"
-    [ -f "$UPLOADS_FILE" ] && echo "$(date -Is) wrote $UPLOADS_FILE ($(du -h "$UPLOADS_FILE" | cut -f1))"
-fi
+DB_FILE="$BACKUP_DIR/db-$STAMP.sql.gz"
+docker exec "$DB_CONTAINER" pg_dump -U postgres --no-owner "$DB_NAME" | gzip > "$DB_FILE"
+# An empty or truncated dump must fail loudly, not overwrite good backups quietly.
+[ "$(gunzip -c "$DB_FILE" | tail -c 200 | grep -c 'PostgreSQL database dump complete')" = 1 ] \
+  || { echo "$(date -Is) ERROR: dump incomplete"; exit 1; }
+gsutil -q cp "$DB_FILE" "gs://$BUCKET/db/"
 
-# Prune local backups older than 14 days
-find "$BACKUP_DIR" -name 'salepilot-*.sql.gz' -mtime +14 -delete
-find "$BACKUP_DIR" -name 'uploads-*.tar.gz' -mtime +14 -delete
+for vol in uploads archives; do
+  src="/var/lib/docker/volumes/salepilot_${vol}/_data"
+  [ -d "$src" ] || continue
+  f="$BACKUP_DIR/$vol-$STAMP.tar.gz"
+  tar -czf "$f" -C "$src" .
+  gsutil -q cp "$f" "gs://$BUCKET/$vol/"
+done
 
-# Optional offsite copy (Google Cloud Storage, 5 GB Always Free in a US region)
-if [ -n "$BUCKET" ] && command -v gsutil >/dev/null 2>&1; then
-    gsutil cp "$FILE" "gs://$BUCKET/$(basename "$FILE")"
-    [ -f "$UPLOADS_FILE" ] && gsutil cp "$UPLOADS_FILE" "gs://$BUCKET/$(basename "$UPLOADS_FILE")"
-    echo "$(date -Is) uploaded to bucket $BUCKET"
-fi
+find "$BACKUP_DIR" -type f -mtime +7 -delete
+echo "$(date -Is) OK $(du -h "$DB_FILE" | cut -f1) -> gs://$BUCKET"
