@@ -3,7 +3,8 @@ import {
     getOnboardingState,
     completeAction,
     dismissHelper,
-    resetOnboarding
+    resetOnboarding,
+    getLauncherProgress
 } from '../controllers/onboarding.controller';
 import { protect } from '../middleware/auth.middleware';
 
@@ -25,6 +26,9 @@ router.use(protect);
  *         description: Onboarding state object
  */
 router.get('/state', getOnboardingState);
+
+/** Facts the launcher unlocks apps on — see getLauncherProgress. */
+router.get('/launcher', getLauncherProgress);
 
 /**
  * @openapi

@@ -1,3 +1,5 @@
+import { getDayStartHour } from '../utils/dayStart';
+import { consumeFefo } from '../services/inventory-depth.service';
 import express from 'express';
 import { queueSaleForZra } from '../services/zra/enqueueSale';
 import db from '../db_client';
@@ -58,7 +60,7 @@ export const getSales = async (req: express.Request, res: express.Response) => {
     // report asked for the same period cover the same instants. Full ISO
     // timestamps are honoured exactly; plain dates keep their old meaning.
     if (startDate || endDate) {
-        const [from, to] = periodBounds(startDate || '2000-01-01', endDate || new Date().toISOString());
+        const [from, to] = periodBounds(startDate || '2000-01-01', endDate || new Date().toISOString(), await getDayStartHour(storeId));
         if (startDate) {
             params.push(from);
             whereClauses.push(`s.timestamp >= $${params.length}`);
@@ -659,6 +661,8 @@ export const createSale = async (req: express.Request, res: express.Response) =>
                 [item.quantity, item.productId, storeId]
             );
             const newStock = parseFloat(stockResult.rows[0]?.stock ?? '0');
+            // Expiring lines sell from the batch that expires first (FEFO).
+            await consumeFefo(client, storeId, String(item.productId), Number(item.quantity));
 
             if (product.reorder_point !== null && newStock <= parseFloat(product.reorder_point)) {
                 try {
@@ -1104,6 +1108,16 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
             `UPDATE journal_entries SET date = $1
              WHERE store_id = $2 AND source_type = 'sale' AND source_id = $3
                AND date = (SELECT "timestamp" FROM sales WHERE transaction_id = $3 AND store_id = $2)`,
+            [nextTimestamp, storeId, id],
+        );
+
+        // Points earned BY the sale are dated with it (a backdated sale earns
+        // against its own date), so the customer's points history moves too.
+        // Points clawed back by a later return keep the return's date.
+        await client.query(
+            `UPDATE loyalty_points SET earned_at = $1
+             WHERE store_id = $2 AND sale_id = $3 AND reason IN ('sale','backfill')
+               AND earned_at = (SELECT "timestamp" FROM sales WHERE transaction_id = $3 AND store_id = $2)`,
             [nextTimestamp, storeId, id],
         );
 

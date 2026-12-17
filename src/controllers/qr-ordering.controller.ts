@@ -27,9 +27,12 @@ import {
     issueReward, listRewards, lookupReward, redeemReward,
 } from '../services/member-rewards.service';
 import {
-    cleanLabel, getSettings, getVenue, loadOrder, newCodeToken, presentOrder,
+    cleanLabel, getSettings, getVenue, loadOrder, newCodeToken, orderEarnable, presentOrder,
     DEFAULT_SETTINGS,
 } from '../services/qr-ordering.service';
+import {
+    awardPointsForCustomerOrder, settlePointsForFulfilledOrder, voidPointsForSale,
+} from '../services/loyalty.service';
 
 const storeOf = (req: express.Request): string | undefined =>
     (req as any).tenant?.storeId || req.user?.currentStoreId;
@@ -258,6 +261,12 @@ export const saveQrSettings = async (req: express.Request, res: express.Response
         joinOfferValidDays: body.joinOfferValidDays === undefined
             ? current.joinOfferValidDays
             : Math.min(Math.max(Math.trunc(num(body.joinOfferValidDays, 90)) || 90, 1), 730),
+        // Where the customer's menu comes from. Anything but the two known
+        // words reads as the deliberate menu: a typo must not silently publish
+        // a venue's whole stock list.
+        menuSource: body.menuSource === undefined
+            ? current.menuSource
+            : (body.menuSource === 'stock' ? 'stock' : 'menu'),
     };
 
     try {
@@ -265,9 +274,9 @@ export const saveQrSettings = async (req: express.Request, res: express.Response
             `INSERT INTO qr_order_settings
                 (store_id, enabled, welcome_message, show_points, birthday_discount_percent,
                  birthday_window_days, rooms_enabled, rooms_welcome_message, join_offer_enabled,
-                 join_offer_percent, join_offer_message, join_offer_valid_days,
+                 join_offer_percent, join_offer_message, join_offer_valid_days, menu_source,
                  updated_at, updated_by)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),$13)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),$14)
              ON CONFLICT (store_id) DO UPDATE SET
                 enabled = EXCLUDED.enabled,
                 welcome_message = EXCLUDED.welcome_message,
@@ -280,6 +289,7 @@ export const saveQrSettings = async (req: express.Request, res: express.Response
                 join_offer_percent = EXCLUDED.join_offer_percent,
                 join_offer_message = EXCLUDED.join_offer_message,
                 join_offer_valid_days = EXCLUDED.join_offer_valid_days,
+                menu_source = EXCLUDED.menu_source,
                 updated_at = NOW(),
                 updated_by = EXCLUDED.updated_by`,
             [
@@ -287,6 +297,7 @@ export const saveQrSettings = async (req: express.Request, res: express.Response
                 next.birthdayDiscountPercent, next.birthdayWindowDays,
                 next.roomsEnabled, next.roomsWelcomeMessage, next.joinOfferEnabled,
                 next.joinOfferPercent, next.joinOfferMessage, next.joinOfferValidDays,
+                next.menuSource,
                 req.user?.id || null,
             ],
         );
@@ -479,6 +490,25 @@ export const acceptOrder = async (req: express.Request, res: express.Response) =
             );
         }
 
+        /**
+         * The points for this order, now that the venue has taken it.
+         *
+         * Inside the same transaction as the acceptance, so there is no state
+         * where a customer has been served and the ledger disagrees. Best
+         * effort all the same: a loyalty problem must not cost the floor the
+         * order, so it is logged and the acceptance stands.
+         */
+        try {
+            await awardPointsForCustomerOrder({
+                storeId,
+                customerId: order.customer_id,
+                orderId: order.id,
+                total: orderEarnable(order, lines.rows),
+            }, client);
+        } catch (err) {
+            console.error('[qr-ordering] Could not award points for order', order.id, err);
+        }
+
         await client.query('COMMIT');
 
         const loaded = await loadOrder(db, storeId, order.id);
@@ -528,6 +558,10 @@ export const rejectOrder = async (req: express.Request, res: express.Response) =
         if (updated.rowCount === 0) {
             return res.status(409).json({ message: 'That order has already been dealt with.', code: 'ORDER_NOT_LIVE' });
         }
+        // An order turned down after it was accepted has already earned its
+        // points. Nothing was served, so they go back.
+        await voidPointsForSale({ storeId, saleId: req.params.id }).catch(() => { });
+
         const loaded = await loadOrder(db, storeId, req.params.id);
         const venue = await getVenue(storeId);
         auditService.log(req.user!, 'Table Order Rejected', `${updated.rows[0].table_label}: ${reason}`).catch(() => { });
@@ -621,6 +655,11 @@ export const fulfillOrder = async (req: express.Request, res: express.Response) 
             }
             return res.status(409).json({ message: 'That order has already been dealt with.', code: 'ORDER_NOT_LIVE' });
         }
+
+        // The bill is rung up. If the sale awarded this customer points of its
+        // own, the order's provisional points come back off: one spend, one
+        // award. If it did not, what the order earned is all they get.
+        await settlePointsForFulfilledOrder({ storeId, orderId: req.params.id, saleId }).catch(() => { });
 
         const loaded = await loadOrder(db, storeId, req.params.id);
         const venue = await getVenue(storeId);

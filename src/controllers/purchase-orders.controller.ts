@@ -1,3 +1,4 @@
+import { addBatch } from '../services/inventory-depth.service';
 import express from 'express';
 import db from '../db_client';
 import { PurchaseOrder, ReceptionEvent, SupplierInvoice } from '../types';
@@ -300,7 +301,7 @@ export const deletePurchaseOrder = async (req: express.Request, res: express.Res
 
 export const receiveItems = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
-    const rawItems: { productId: string, quantity: number }[] = req.body;
+    const rawItems: { productId: string, quantity: number, batchNo?: string, expiryDate?: string }[] = req.body;
     const client = await (db as any)._pool.connect();
 
     try {
@@ -352,6 +353,15 @@ export const receiveItems = async (req: express.Request, res: express.Response) 
             const q = Math.round((parseFloat(String(it?.quantity)) || 0) * 100) / 100;
             if (!it?.productId || !(q > 0)) continue;
             requested.set(it.productId, (requested.get(it.productId) || 0) + q);
+        }
+        // Batch number and expiry date per line, for stock that spoils.
+        const batchInfo = new Map<string, { batchNo: string | null; expiryDate: string | null }>();
+        for (const it of rawItems) {
+            const exp = it?.expiryDate ? String(it.expiryDate).slice(0, 10) : null;
+            const bn = it?.batchNo ? String(it.batchNo).trim().slice(0, 60) : null;
+            if (it?.productId && (bn || (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp))) && !batchInfo.has(it.productId)) {
+                batchInfo.set(it.productId, { batchNo: bn, expiryDate: exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) ? exp : null });
+            }
         }
         const receivedItems: { productId: string, quantity: number }[] = [];
         let capped = false;
@@ -407,6 +417,11 @@ export const receiveItems = async (req: express.Request, res: express.Response) 
                         'UPDATE products SET stock = stock + $1, cost_price = $2 WHERE id = $3 AND store_id = $4',
                         [incomingQty, newCost, item.productId, storeId]
                     );
+                    const info = batchInfo.get(item.productId);
+                    if (info) {
+                        await addBatch(client, { storeId, productId: item.productId, quantity: incomingQty, batchNo: info.batchNo,
+                                                 expiryDate: info.expiryDate, unitCost: incomingCost, source: 'purchase_order', sourceId: id });
+                    }
                 } else {
                     await client.query(
                         'UPDATE products SET cost_price = $1 WHERE id = $2 AND store_id = $3',

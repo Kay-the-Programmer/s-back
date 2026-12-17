@@ -192,6 +192,36 @@ const initializeQrOrderingSchema = async (client: SchemaClient): Promise<void> =
     await client.query(`ALTER TABLE qr_order_settings ADD COLUMN IF NOT EXISTS join_offer_percent DECIMAL(5,2) NOT NULL DEFAULT 10;`);
     await client.query(`ALTER TABLE qr_order_settings ADD COLUMN IF NOT EXISTS join_offer_message TEXT;`);
     await client.query(`ALTER TABLE qr_order_settings ADD COLUMN IF NOT EXISTS join_offer_valid_days INTEGER NOT NULL DEFAULT 90;`);
+
+    /*
+     * Where the customer's menu comes from.
+     *
+     * 'menu' — the deliberate list: only the categories somebody put on the
+     * menu in the Menu app. Right for a kitchen, which cooks eight things and
+     * files paraffin under Household.
+     *
+     * 'stock' — everything on the shelf that is actually there. Right for a
+     * bar, where the "menu" IS the fridge: two hundred lines that change by
+     * the crate, and keeping a second hand-made list in step with them is work
+     * nobody does twice. Out-of-stock lines are left off rather than greyed,
+     * and a category hidden in the Menu app stays off either way, which is how
+     * an owner keeps Cleaning out of it.
+     *
+     * 'menu' by default, including for every shop that already has one: a
+     * venue's published menu must not change shape because the server
+     * restarted.
+     */
+    await client.query(`ALTER TABLE qr_order_settings ADD COLUMN IF NOT EXISTS menu_source TEXT NOT NULL DEFAULT 'menu';`);
+    await client.query(`
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'qr_order_settings_menu_source_check') THEN
+                ALTER TABLE qr_order_settings
+                    ADD CONSTRAINT qr_order_settings_menu_source_check
+                    CHECK (menu_source IN ('menu','stock'));
+            END IF;
+        END $$;
+    `);
     // Shops whose settings row predates the line above hold FALSE, and a
     // column default never reaches a row that already exists. Applied once and
     // recorded, so a shop that later decides against the reward and turns it

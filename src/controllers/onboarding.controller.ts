@@ -166,3 +166,38 @@ export async function resetOnboarding(req: express.Request, res: express.Respons
         res.status(500).json({ message: 'Failed to reset onboarding', error: error.message });
     }
 }
+
+/**
+ * What this shop has done so far, for the launcher's progressive unlock.
+ *
+ * A new shop sees Till, Stock and Today only; the rest appear when the shop
+ * reaches the moment it needs them (first customer saved, two weeks of
+ * selling, a second person, a second shop). The server answers so all three
+ * clients unlock on the same facts instead of each guessing on its own.
+ */
+export async function getLauncherProgress(req: express.Request, res: express.Response) {
+    try {
+        const user = (req as any).user;
+        const storeId = (req as any).tenant?.storeId || user?.currentStoreId;
+        if (!user?.id) return res.status(401).json({ message: 'Unauthorized' });
+        if (!storeId) return res.json({ customers: 0, firstSaleAt: null, staff: 1, shops: 0 });
+        const r = await db.query(
+            `SELECT
+                (SELECT COUNT(*)::int FROM customers WHERE store_id = $1) AS customers,
+                (SELECT MIN("timestamp") FROM sales WHERE store_id = $1) AS first_sale_at,
+                (SELECT COUNT(*)::int FROM users WHERE current_store_id = $1) AS staff,
+                (SELECT COUNT(*)::int FROM stores WHERE owner_id = $2) AS shops`,
+            [storeId, user.id],
+        );
+        const row = r.rows[0] || {};
+        res.json({
+            customers: row.customers ?? 0,
+            firstSaleAt: row.first_sale_at ? new Date(row.first_sale_at).toISOString() : null,
+            staff: row.staff ?? 1,
+            shops: row.shops ?? 0,
+        });
+    } catch (error: any) {
+        console.error('Error fetching launcher progress:', error);
+        res.status(500).json({ message: 'Failed to fetch launcher progress' });
+    }
+}

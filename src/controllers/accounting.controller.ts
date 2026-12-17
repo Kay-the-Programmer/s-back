@@ -1,3 +1,5 @@
+import { getDayStartHour } from '../utils/dayStart';
+import { dayStartIso, dayEndIso } from '../utils/businessTime';
 import express from 'express';
 import db from '../db_client';
 import { Account, JournalEntry, SupplierInvoice, SupplierPayment, Sale, Customer } from '../types';
@@ -213,8 +215,9 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
 
         const { startDate, endDate } = req.query as { startDate?: string, endDate?: string };
-        const adjustedEndDate = endDate ? new Date(new Date(endDate).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString() : new Date().toISOString();
-        const start = startDate || new Date(0).toISOString(); // Default to beginning of time if no start date
+        const dayStartHour = await getDayStartHour(storeId);
+        const adjustedEndDate = endDate ? dayEndIso(endDate, dayStartHour) : new Date().toISOString();
+        const start = startDate ? dayStartIso(startDate, dayStartHour) : new Date(0).toISOString(); // Default to beginning of time if no start date
 
         // 1. Sub-ledger Stats
         const inventoryQuery = `SELECT COALESCE(SUM(cost_price * stock), 0) as "inventoryValue" FROM products WHERE store_id = $1 AND status = 'active'`;

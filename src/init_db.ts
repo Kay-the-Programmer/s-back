@@ -1,9 +1,10 @@
 import db from './db_client';
 import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
+import initializeInventoryDepthSchema from './init_inventory_depth';
 import initializeQrOrderingSchema from './init_qr_ordering';
 import initializeAgentSchema from './init_agent';
-import initializeLedgerIntegritySchema from './init_ledger_integrity';
+import { runPendingMigrations } from './migrations/runner';
 
 import { isDemoSeedEnabled } from './utils/seed-gate';
 
@@ -2275,6 +2276,16 @@ async function initializeDatabase() {
         await client.query(`CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_conversation_id ON whatsapp_messages(conversation_id);`);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_store_id ON whatsapp_messages(store_id);`);
 
+        // Why a message never arrived. Meta accepts an outbound call and only
+        // later reports the delivery failure on the status webhook, so without
+        // somewhere to keep the reason the inbox could show a red tick and
+        // nothing else - which is exactly how a wrongly-formatted recipient
+        // number looked: sent, then silently undeliverable.
+        await client.query(`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS error_code INTEGER;`);
+        await client.query(`ALTER TABLE whatsapp_messages ADD COLUMN IF NOT EXISTS error_message TEXT;`);
+        // Status updates arrive keyed on the wamid, on every delivery event.
+        await client.query(`CREATE INDEX IF NOT EXISTS idx_whatsapp_messages_wamid ON whatsapp_messages(whatsapp_message_id);`);
+
         // WhatsApp marketing campaigns (scheduled / recurring / triggered automations).
         await client.query(`
             CREATE TABLE IF NOT EXISTS whatsapp_campaigns (
@@ -2317,6 +2328,8 @@ async function initializeDatabase() {
         `);
         await client.query(`CREATE INDEX IF NOT EXISTS idx_wa_campaign_sends_lookup ON whatsapp_campaign_sends(campaign_id, customer_id);`);
 
+        // RETIRED 2026-12-17: the Facebook Marketing suite was removed (no shop used it).
+        // The table is still created so any old rows survive; nothing reads it now.
         // Facebook Page connection for the Social Marketing suite (one Page per store).
         await client.query(`
             CREATE TABLE IF NOT EXISTS facebook_config (
@@ -2766,6 +2779,10 @@ async function initializeDatabase() {
         //    that said so at registration are switched on just below, so
         //    nothing a store already uses disappears when this ships.
         await client.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS lodge_enabled BOOLEAN NOT NULL DEFAULT FALSE;`);
+        // Hour (0-11) the shop's trading day starts. NULL = not chosen: a bar or
+        // restaurant then defaults to 06:00 so after-midnight sales stay with
+        // the night before, a shop to the calendar day (utils/businessTime).
+        await client.query(`ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS day_start_hour SMALLINT CHECK (day_start_hour IS NULL OR (day_start_hour BETWEEN 0 AND 11));`);
         // The backfill waits until the lodge tables exist — see below.
 
         // --- Lodge: rooms, bookings and room revenue -------------------------
@@ -2787,6 +2804,7 @@ async function initializeDatabase() {
         // part of the same single boot-time pass and follows the same rules
         // (idempotent, additive, every constraint guarded).
         await initializeLodgeSchema(client);
+        await initializeInventoryDepthSchema(client);
 
         // Switch Rooms ON for the shops that are already using it, so shipping
         // the opt-in takes nothing away: a store that said "lodge" at
@@ -2828,18 +2846,25 @@ async function initializeDatabase() {
                 } catch (e: any) {
                     console.error(`❌ Deferred migration still failed (${label}):`, e.message);
                     throw e;
-        // Ledger integrity (2026-12-17): the columns the posting fixes read.
-        await initializeLedgerIntegritySchema(client);
-
                 }
             }
             console.log(`✅ Applied ${deferredMigrations.length} deferred migration(s) on a fresh schema: `
                 + deferredMigrations.map(d => d.label).join(', '));
         }
 
-        console.log('✅ Database schema verified/updated successfully');
+        console.log('✅ Baseline schema verified');
+
+        // ── FROZEN ABOVE THIS LINE ─────────────────────────────────────────
+        // Do not add schema changes to this file. Every change from 2026-12-17
+        // on is a versioned file in src/migrations/ (see runner.ts), applied
+        // once, in order, in its own transaction, and recorded.
+        await runPendingMigrations(client);
+        console.log('✅ Database schema up to date');
     } catch (error) {
+        // Fail the boot. This used to log and carry on, so a broken migration
+        // left the API serving a half-built schema and 500ing at random.
         console.error('❌ Error initializing database:', error);
+        throw error;
     } finally {
         client.release(); // Release the client back to the pool, but don't end the pool
     }

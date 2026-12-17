@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { computeTax, toTaxClass } from './tax';
+import { settlePointsForFulfilledOrder, voidPointsForSale } from './loyalty.service';
 
 /** Anything that can run a query: the pool, or a client inside a transaction. */
 export interface Queryable {
@@ -39,6 +40,32 @@ export const newMemberToken = (): string => crypto.randomBytes(32).toString('bas
 
 export const hashMemberToken = (raw: string): string =>
     crypto.createHash('sha256').update(String(raw)).digest('hex');
+
+/**
+ * The ticket a GUEST holds for the order they just sent.
+ *
+ * Ordering no longer needs a name and a number, so there is no member token to
+ * say "this order is mine" when the phone asks whether the bar has seen it, or
+ * taps Cancel. This is that proof: an HMAC of the order's id under the server's
+ * own secret, handed to the phone once when the order is created. It is not
+ * stored — there is nothing to look up and nothing to leak — and it cannot be
+ * made by anyone who does not hold the secret, so an order id guessed from the
+ * car park still reads nobody's order.
+ */
+const ORDER_TOKEN_SECRET = process.env.JWT_SECRET || 'CHANGE_ME_DEV_ONLY';
+
+export const signOrderToken = (orderId: string): string =>
+    crypto.createHmac('sha256', ORDER_TOKEN_SECRET).update(`order:${orderId}`).digest('base64url');
+
+export const verifyOrderToken = (orderId: string, raw: unknown): boolean => {
+    const given = String(raw ?? '');
+    if (!given) return false;
+    const want = signOrderToken(orderId);
+    // Same length, compared in constant time: a plain === on a MAC leaks it
+    // one byte at a time to anybody patient enough to measure.
+    if (given.length !== want.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(want));
+};
 
 // --- Small shared rules ------------------------------------------------------
 
@@ -122,7 +149,18 @@ export interface QrOrderSettings {
     joinOfferPercent: number;
     joinOfferMessage: string | null;
     joinOfferValidDays: number;
+    /**
+     * Where the customer's menu comes from.
+     *
+     * 'menu': the deliberate list — the sections somebody put on the menu.
+     * 'stock': everything on the shelf that is actually in stock, which is
+     * what a bar wants, where the fridge IS the menu.
+     */
+    menuSource: MenuSource;
 }
+
+/** @see QrOrderSettings.menuSource */
+export type MenuSource = 'menu' | 'stock';
 
 const presentSettings = (row: any): QrOrderSettings => ({
     enabled: row.enabled === true,
@@ -136,6 +174,7 @@ const presentSettings = (row: any): QrOrderSettings => ({
     joinOfferPercent: num(row.join_offer_percent, 10),
     joinOfferMessage: row.join_offer_message ?? null,
     joinOfferValidDays: Math.trunc(num(row.join_offer_valid_days, 90)) || 90,
+    menuSource: row.menu_source === 'stock' ? 'stock' : 'menu',
 });
 
 export const DEFAULT_SETTINGS: QrOrderSettings = {
@@ -153,6 +192,9 @@ export const DEFAULT_SETTINGS: QrOrderSettings = {
     joinOfferPercent: 10,
     joinOfferMessage: null,
     joinOfferValidDays: 90,
+    // The deliberate list, for every shop that has not said otherwise: a menu
+    // that opens with the whole stock list on it is nobody's menu.
+    menuSource: 'menu',
 };
 
 /**
@@ -479,31 +521,69 @@ const NOT_A_ROOM_NIGHT = `NOT EXISTS (
             SELECT 1 FROM rooms r WHERE r.store_id = p.store_id AND r.product_id = p.id
         )`;
 
-export const buildMenu = async (storeId: string, client: Queryable = db): Promise<MenuSection[]> => {
-    // Only the sections the venue PUT on its menu. A shop's catalogue holds
-    // everything it has ever sold — Cleaning, Packaging, Gas refills — and
-    // none of that belongs on a phone at table four. A section reaches the
-    // menu because somebody added it in the Menu app, and for no other reason.
+/**
+ * The menu a customer's phone shows.
+ *
+ * Two shapes, because two kinds of venue sell in two different ways.
+ *
+ * `'menu'` — the deliberate list. A kitchen cooks eight things and files
+ * paraffin under Household, so a section reaches the menu because somebody
+ * added it in the Menu app and for no other reason.
+ *
+ * `'stock'` — the shelf. A bar's menu IS the fridge: two hundred lines that
+ * change by the crate, and keeping a hand-made copy of them in step is work
+ * nobody does twice. Everything sellable and actually in stock is offered, and
+ * a line that has run out is left OFF rather than greyed — a customer reading
+ * a bar list on their phone should be reading what they can have.
+ *
+ * Either way: never an archived product, never a hidden category (that is how
+ * an owner keeps Cleaning off the list in stock mode), and never a room night.
+ */
+export const buildMenu = async (
+    storeId: string,
+    client: Queryable = db,
+    source: MenuSource = 'menu',
+): Promise<MenuSection[]> => {
+    const everything = source === 'stock';
+
+    // In 'menu' mode, only the sections the venue PUT on its menu. A shop's
+    // catalogue holds everything it has ever sold — Cleaning, Packaging, Gas
+    // refills — and none of that belongs on a phone at table four.
     const cats = await client.query(
         `SELECT id, name FROM categories
-          WHERE store_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE AND on_menu
+          WHERE store_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE
+            AND ($2 OR on_menu)
           ORDER BY COALESCE(sort_order, 999999), name`,
-        [storeId],
+        [storeId, everything],
     );
-    if (cats.rows.length === 0) return [];
+    if (cats.rows.length === 0 && !everything) return [];
 
+    /*
+     * In stock mode the join is LEFT: a bar that never filed its beers under
+     * anything would otherwise have an empty menu and no way of telling why.
+     * Those lines gather under one plain heading at the end.
+     *
+     * The in-stock test is the same one `available` applies below, moved into
+     * SQL so a venue with a long catalogue is not sent the half of it that is
+     * empty.
+     */
     const prods = await client.query(
         `SELECT p.id, p.name, p.price, p.category_id, p.description, p.image_urls, p.stock, p.track_stock,
                 p.sold_out
            FROM products p
-           JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
+           ${everything ? 'LEFT JOIN' : 'JOIN'} categories c
+                  ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.store_id = $1
             AND COALESCE(p.status, 'active') <> 'archived'
             AND COALESCE(c.is_hidden, FALSE) = FALSE
-            AND c.on_menu
+            AND ($2 OR c.on_menu)
+            AND (NOT $2 OR (
+                    COALESCE(p.sold_out, FALSE) = FALSE
+                    AND (p.track_stock = FALSE OR COALESCE(p.stock, 0) > 0)
+                ))
             AND ${NOT_A_ROOM_NIGHT}
           ORDER BY p.name`,
-        [storeId],
+        [storeId, everything],
     );
 
     const items: MenuItem[] = prods.rows.map((p: any) => ({
@@ -521,13 +601,23 @@ export const buildMenu = async (storeId: string, client: Queryable = db): Promis
     }));
 
     // An empty section is left out rather than printed with nothing under it.
-    // No "More" bucket either: it used to sweep up everything uncategorised,
-    // which on a real catalogue meant offering paraffin after the puddings.
-    return cats.rows.map((c: any) => ({
+    // In 'menu' mode there is no "More" bucket either: it used to sweep up
+    // everything uncategorised, which on a real catalogue meant offering
+    // paraffin after the puddings.
+    const sections: MenuSection[] = cats.rows.map((c: any) => ({
         id: c.id,
         name: c.name,
         items: items.filter(i => i.categoryId === c.id),
     })).filter((section: MenuSection) => section.items.length > 0);
+
+    if (everything) {
+        // Stock mode offers the whole shelf, so stock filed under nothing is
+        // still stock a customer can buy. One heading, last.
+        const loose = items.filter(i => !i.categoryId);
+        if (loose.length > 0) sections.push({ id: 'uncategorised', name: 'More', items: loose });
+    }
+
+    return sections;
 };
 
 // --- Rooms, as a guest's phone sees them -------------------------------------
@@ -677,16 +767,25 @@ export const soldOutAmong = async (
     storeId: string,
     items: unknown,
     client: Queryable = db,
+    source: MenuSource = 'menu',
 ): Promise<string[]> => {
     const ids = Array.isArray(items)
         ? [...new Set(items.map((i: any) => String(i?.productId || '')).filter(Boolean))]
         : [];
     if (ids.length === 0) return [];
+    // In stock mode a line that has run out is as finished as one the kitchen
+    // marked sold out, and the customer should be told WHICH drink rather than
+    // being sent back to a menu with no explanation.
+    const everything = source === 'stock';
     const res = await client.query(
         `SELECT name FROM products
-          WHERE id = ANY($1::text[]) AND store_id = $2 AND COALESCE(sold_out, FALSE) = TRUE
+          WHERE id = ANY($1::text[]) AND store_id = $2
+            AND (
+                COALESCE(sold_out, FALSE) = TRUE
+                OR ($3 AND track_stock <> FALSE AND COALESCE(stock, 0) <= 0)
+            )
           ORDER BY name`,
-        [ids, storeId],
+        [ids, storeId, everything],
     );
     return res.rows.map((r: any) => String(r.name));
 };
@@ -704,6 +803,7 @@ export const snapshotLines = async (
     storeId: string,
     raw: unknown,
     client: Queryable = db,
+    source: MenuSource = 'menu',
 ): Promise<SnapshotLine[]> => {
     if (!Array.isArray(raw) || raw.length === 0) return [];
 
@@ -719,22 +819,32 @@ export const snapshotLines = async (
         .slice(0, 60);
     if (wanted.length === 0) return [];
 
-    // The join to `categories … AND c.on_menu` is the gate, not a tidy-up: the
-    // menu a customer is shown and the things a customer may order have to be
-    // the same list. Filtering only the display would leave every other
-    // product in the shop orderable by id — a phone could ask the kitchen for
-    // a bottle of bleach.
+    /*
+     * This WHERE clause is the gate, not a tidy-up: the menu a customer is
+     * shown and the things a customer may order have to be the same list.
+     * Filtering only the display would leave every other product in the shop
+     * orderable by id — a phone could ask the kitchen for a bottle of bleach.
+     *
+     * So it mirrors `buildMenu` exactly, including which source the venue
+     * chose. In stock mode the in-stock test is repeated HERE as well as in
+     * the display, which is the point: a beer that ran out while the customer
+     * was deciding is refused at send, and nobody is promised a drink the
+     * fridge has not got.
+     */
+    const everything = source === 'stock';
     const products = await client.query(
         `SELECT p.id, p.name, p.sku, p.price, p.cost_price, p.unit_of_measure, p.tax_class, p.track_stock
            FROM products p
-           JOIN categories c ON c.id = p.category_id AND c.store_id = p.store_id
+           ${everything ? 'LEFT JOIN' : 'JOIN'} categories c
+                  ON c.id = p.category_id AND c.store_id = p.store_id
           WHERE p.id = ANY($1::text[]) AND p.store_id = $2
             AND COALESCE(p.status, 'active') <> 'archived'
             AND COALESCE(p.sold_out, FALSE) = FALSE
             AND COALESCE(c.is_hidden, FALSE) = FALSE
-            AND c.on_menu
+            AND ($3 OR c.on_menu)
+            AND (NOT $3 OR p.track_stock = FALSE OR COALESCE(p.stock, 0) > 0)
             AND ${NOT_A_ROOM_NIGHT}`,
-        [wanted.map(w => w.productId), storeId],
+        [wanted.map(w => w.productId), storeId, everything],
     );
     const byId = new Map<string, any>(products.rows.map((p: any) => [p.id, p]));
 
@@ -809,6 +919,22 @@ export const quoteOrder = (
     };
 };
 
+/**
+ * What an order earns points on: the menu lines, less any offer, before tax.
+ *
+ * Tax is left out deliberately. Points are a share of what the customer spends
+ * with the venue, and a shop that switches on VAT should not quietly start
+ * paying out 16% more loyalty on the same basket.
+ */
+export const orderEarnable = (
+    order: { offer_discount_percent?: unknown },
+    lines: { price: unknown; quantity: unknown }[],
+): number => {
+    const menuTotal = round2(lines.reduce((sum, l) => sum + num(l.price) * num(l.quantity), 0));
+    const pct = Math.min(Math.max(num(order.offer_discount_percent, 0), 0), 100);
+    return round2(menuTotal - (menuTotal * pct) / 100);
+};
+
 // --- Settling ----------------------------------------------------------------
 
 /**
@@ -833,6 +959,13 @@ export const markOrdersFulfilledForTab = async (
           RETURNING id`,
         [storeId, tabId, saleId],
     );
+    // One spend, one award: an order earned its points when it was accepted,
+    // so if the sale that settled this bill awarded the same customer points
+    // of its own, the order's are taken back.
+    for (const row of res.rows) {
+        await settlePointsForFulfilledOrder({ storeId, orderId: row.id, saleId }, client)
+            .catch(() => { /* the bill is settled; the ledger is tidied, not blocking */ });
+    }
     return res.rowCount ?? 0;
 };
 
@@ -850,6 +983,10 @@ export const markOrdersCancelledForTab = async (
           RETURNING id`,
         [storeId, tabId, cleanLabel(reason, 300) || 'Bill written off'],
     );
+    // Nobody was served, so the points those orders earned go back too.
+    for (const row of res.rows) {
+        await voidPointsForSale({ storeId, saleId: row.id }, client).catch(() => { });
+    }
     return res.rowCount ?? 0;
 };
 

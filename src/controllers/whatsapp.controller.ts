@@ -1,7 +1,7 @@
 
 import express from 'express';
 import crypto from 'crypto';
-import whatsAppService from '../services/whatsapp.service';
+import whatsAppService, { explainWhatsAppError, normalizeWhatsAppNumber } from '../services/whatsapp.service';
 import whatsAppAIService from '../services/whatsapp-ai.service';
 import db from '../db_client';
 import { MODULES, isModuleEnabled } from '../services/entitlements.service';
@@ -242,7 +242,20 @@ export const handleWebhook = async (req: express.Request, res: express.Response)
                     } else if (value.statuses) {
                         // Handle message status updates (sent, delivered, read, failed)
                         for (const status of value.statuses) {
-                            await whatsAppService.updateMessageStatus(status.id, status.status);
+                            // A failure arrives here and nowhere else: the send
+                            // itself returned 200. Keep the reason with the
+                            // message so the inbox can say why it never landed.
+                            const err = status.errors?.[0];
+                            await whatsAppService.updateMessageStatus(
+                                status.id,
+                                status.status,
+                                err
+                                    ? {
+                                        code: Number(err.code) || null,
+                                        message: explainWhatsAppError(err.code, err.title || err.message || err.error_data?.details),
+                                    }
+                                    : undefined,
+                            );
                         }
                     }
                 }
@@ -335,6 +348,61 @@ export const getStatus = async (req: express.Request, res: express.Response) => 
     }
 };
 
+/**
+ * GET /api/whatsapp/test — ask Meta whether these credentials actually work.
+ *
+ * "I filled everything in" and "it can send" are different claims: a token can
+ * be expired, a phone number id can belong to another app, and the shop has no
+ * way to tell the two apart from a failed message. This asks the Graph API for
+ * the number behind the saved credentials and reports exactly what it says.
+ */
+export const testConnection = async (req: express.Request, res: express.Response) => {
+    try {
+        const storeId = req.user?.currentStoreId;
+        if (!storeId) return res.status(400).json({ ok: false, message: 'Store ID required' });
+
+        const config = await whatsAppService.getStoreConfig(storeId);
+        if (!config?.access_token || !config?.phone_number_id) {
+            return res.json({ ok: false, message: 'WhatsApp is not connected yet — add your Phone number ID and access token.' });
+        }
+
+        const version = process.env.WHATSAPP_GRAPH_API_VERSION || 'v21.0';
+        const url = `https://graph.facebook.com/${version}/${config.phone_number_id}`;
+        const axios = (await import('axios')).default;
+        try {
+            const { data } = await axios.get(url, {
+                params: { fields: 'display_phone_number,verified_name,quality_rating,code_verification_status' },
+                headers: { Authorization: `Bearer ${config.access_token}` },
+                timeout: 15000,
+            });
+            // Keep the number Meta reports, so the UI stops showing a stale one.
+            if (data?.display_phone_number && data.display_phone_number !== config.display_phone_number) {
+                await whatsAppService.updateStoreConfig(storeId, { display_phone_number: data.display_phone_number });
+            }
+            return res.json({
+                ok: true,
+                message: `Connected as ${data?.verified_name || 'your business'} on ${data?.display_phone_number || 'this number'}.`,
+                number: data?.display_phone_number || null,
+                name: data?.verified_name || null,
+                quality: data?.quality_rating || null,
+                appSecretSet: !!config.app_secret,
+                enabled: !!config.is_enabled,
+            });
+        } catch (err: any) {
+            const apiErr = err.response?.data?.error;
+            return res.json({
+                ok: false,
+                message: apiErr
+                    ? explainWhatsAppError(apiErr.code, apiErr.message)
+                    : (err.message || 'Could not reach Meta.'),
+                code: apiErr?.code ?? null,
+            });
+        }
+    } catch (error: any) {
+        res.status(500).json({ ok: false, message: 'Could not test the WhatsApp connection.' });
+    }
+};
+
 // --- Conversation Endpoints ---
 
 export const getConversations = async (req: express.Request, res: express.Response) => {
@@ -346,10 +414,35 @@ export const getConversations = async (req: express.Request, res: express.Respon
 
         const targetStoreId = (isSystemRequest ? 'system' : storeId) as string;
 
+        // The list carries what a chat list has to show without opening a
+        // thread: the last line, who wrote it, how many unread, and when the
+        // customer last wrote - the 24h service window the inbox warns about.
         const result = await db.query(
-            `SELECT * FROM whatsapp_conversations 
-             WHERE store_id = $1 
-             ORDER BY last_message_at DESC LIMIT 50`,
+            `SELECT c.*,
+                    last.content      AS last_message,
+                    last.direction    AS last_direction,
+                    last.status       AS last_status,
+                    inb.last_inbound_at,
+                    COALESCE(unread.n, 0)::int AS unread_count
+             FROM whatsapp_conversations c
+             LEFT JOIN LATERAL (
+                 SELECT m.content, m.direction, m.status FROM whatsapp_messages m
+                 WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1
+             ) last ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT MAX(m.created_at) AS last_inbound_at FROM whatsapp_messages m
+                 WHERE m.conversation_id = c.id AND m.direction = 'inbound'
+             ) inb ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT COUNT(*) AS n FROM whatsapp_messages m
+                 WHERE m.conversation_id = c.id AND m.direction = 'inbound'
+                   AND m.created_at > COALESCE((
+                       SELECT MAX(o.created_at) FROM whatsapp_messages o
+                       WHERE o.conversation_id = c.id AND o.direction = 'outbound'
+                   ), TIMESTAMPTZ '-infinity')
+             ) unread ON TRUE
+             WHERE c.store_id = $1
+             ORDER BY c.last_message_at DESC NULLS LAST LIMIT 100`,
             [targetStoreId]
         );
         res.json(result.rows);
@@ -422,10 +515,20 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
         if (convId) {
             const conv = await db.query('SELECT customer_phone FROM whatsapp_conversations WHERE id = $1 AND store_id = $2', [convId, targetStoreId]);
             if (conv.rows.length === 0) return res.status(404).json({ success: false, message: 'Conversation not found' });
-            recipient = conv.rows[0].customer_phone;
+            // A thread opened before numbers were normalised still holds the
+            // local spelling; put it right as we reply, so the chat list and
+            // the message agree on who this is.
+            const stored = conv.rows[0].customer_phone as string;
+            recipient = normalizeWhatsAppNumber(stored);
+            if (!recipient) return res.status(400).json({ success: false, message: 'This chat has no usable phone number.' });
+            if (recipient !== stored) {
+                await db.query('UPDATE whatsapp_conversations SET customer_phone = $1 WHERE id = $2', [recipient, convId])
+                    .catch(() => { /* cosmetic - the send below is what matters */ });
+            }
         } else {
             if (!to || !to.trim()) return res.status(400).json({ success: false, message: 'A recipient phone number is required.' });
-            recipient = to.trim();
+            recipient = normalizeWhatsAppNumber(to);
+            if (!recipient) return res.status(400).json({ success: false, message: 'That phone number does not look like a number WhatsApp can reach.' });
             convId = await whatsAppService.getOrCreateConversation(targetStoreId, recipient);
             // Link the CRM customer if the caller knows it (don't clobber an existing link).
             if (customerId) {
@@ -436,7 +539,22 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             }
         }
 
-        const apiResp = await whatsAppService.sendTextMessage(targetStoreId, recipient, body);
+        let apiResp: any;
+        try {
+            apiResp = await whatsAppService.sendTextMessage(targetStoreId, recipient, body);
+        } catch (sendErr: any) {
+            // Keep the rejected message in the thread, marked failed and with
+            // the reason attached, so the shop can read it and try again
+            // instead of watching its reply disappear.
+            if (convId) {
+                await whatsAppService
+                    .logMessage(convId, targetStoreId, 'outbound', 'text', body, undefined, 'failed', false, {
+                        message: sendErr?.message || 'WhatsApp rejected this message.',
+                    })
+                    .catch(() => { /* the error below is what matters */ });
+            }
+            throw sendErr;
+        }
         const waMessageId = apiResp?.messages?.[0]?.id;
         await whatsAppService.logMessage(convId!, targetStoreId, 'outbound', 'text', body, waMessageId, 'sent', false);
 

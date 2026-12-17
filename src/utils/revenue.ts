@@ -1,3 +1,5 @@
+import { dayStartIso, dayEndIso } from './businessTime';
+
 /**
  * The platform's ONE definition of revenue, as SQL fragments.
  *
@@ -105,14 +107,16 @@ export const RETURNED_QUANTITY = `ri.quantity`;
  * and those are used verbatim. Plain dates keep the previous behaviour so
  * existing callers and hand-built API requests are unaffected.
  */
-export const periodBounds = (startDate: string, endDate: string): [string, string] => {
+export const periodBounds = (startDate: string, endDate: string, dayStartHour = 0): [string, string] => {
     const exact = (v: string) => typeof v === 'string' && v.includes('T');
-    const start = exact(startDate) ? new Date(startDate).toISOString() : startDate;
+    // A plain date is a LOCAL trading day (see utils/businessTime): a sale at
+    // 00:30 belongs to the day that just started, not the UTC day before it.
+    const start = exact(startDate) ? new Date(startDate).toISOString() : dayStartIso(startDate, dayStartHour);
     // An exact upper bound is EXCLUSIVE (it is the start of the next period),
     // so step back a millisecond for the inclusive BETWEEN. A plain date is an
     // inclusive calendar day, so it runs to that day's last millisecond.
     const end = exact(endDate)
         ? new Date(new Date(endDate).getTime() - 1).toISOString()
-        : new Date(new Date(endDate).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString();
+        : dayEndIso(endDate, dayStartHour);
     return [start, end];
 };

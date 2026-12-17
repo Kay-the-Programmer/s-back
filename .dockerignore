@@ -8,3 +8,11 @@ dist
 Dockerfile
 docker-compose.yml
 README.md
+# Secrets and runtime data must never enter an image layer
+*.env
+.env.*
+!.env.example
+!.env.production.example
+prod.env
+uploads
+archives

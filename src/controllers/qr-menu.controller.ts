@@ -22,12 +22,14 @@ import { generateId } from '../utils/helpers';
 import {
     activePromotions, birthdayOffer, buildMenu, buildRooms, cleanLabel, getSettings, getVenue,
     joinMember, loadOrder, memberByToken, nightsBetween, noteScan, parseDateOnly, pointsBalance,
-    presentOrder, quoteOrder, resolveCode, roomDateRange, snapshotLines, soldOutAmong, todayISO,
+    presentOrder, quoteOrder, resolveCode, roomDateRange, signOrderToken, snapshotLines,
+    soldOutAmong, todayISO, verifyOrderToken, orderEarnable,
     venueCanTakeOrders,
     MemberRecord, Offer, QrOrderSettings, ResolvedCode, Venue,
 } from '../services/qr-ordering.service';
 import { issueJoinReward, rewardsForMember, Reward } from '../services/member-rewards.service';
 import { pushService } from '../services/push.service';
+import { awardPointsForCustomerOrder } from '../services/loyalty.service';
 
 /** How many orders one member may have waiting at once. A tap-happy phone is not a kitchen queue. */
 const MAX_PENDING_PER_MEMBER = 3;
@@ -132,7 +134,9 @@ export const getPublicMenu = async (req: express.Request, res: express.Response)
         const stay = rooms ? roomDateRange(req.query.from, req.query.to) : null;
 
         const [menu, roomList, promotions] = await Promise.all([
-            rooms ? Promise.resolve([]) : buildMenu(code.storeId),
+            // The venue's own choice: its deliberate menu, or everything on
+            // the shelf (what a bar wants). See QrOrderSettings.menuSource.
+            rooms ? Promise.resolve([]) : buildMenu(code.storeId, db, settings.menuSource),
             stay ? buildRooms(code.storeId, stay.from, stay.to) : Promise.resolve([]),
             activePromotions(code.storeId),
         ]);
@@ -285,9 +289,14 @@ export const getMemberSelf = async (req: express.Request, res: express.Response)
 /**
  * POST /order/:token/orders — send the order to the till.
  *
- * Membership is required HERE and not earlier: this is the point at which the
- * venue needs to know who it is serving, and it is the deal the customer
- * accepted (details for points and birthday offers).
+ * Membership is NOT required. A customer at a table wants a drink, not an
+ * account, and a form standing between them and the bar is a form that loses
+ * the order — the venue would rather serve an anonymous table than not serve
+ * it. So an order may be placed by anyone holding the code, and the phone is
+ * handed an `orderToken` to prove the order is theirs afterwards.
+ *
+ * The details are asked for AFTER, once, and may be declined: see `claimOrder`
+ * below, which attaches the order to a member and pays out its points.
  */
 export const placeOrder = async (req: express.Request, res: express.Response) => {
     const ctx = await context(req, res);
@@ -296,18 +305,22 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
 
     try {
         const member = await currentMember(req, code.storeId);
-        if (!member) {
-            return res.status(401).json({
-                message: 'Sign up with your name and number to order.',
-                code: 'MEMBER_REQUIRED',
-            });
-        }
 
-        const waiting = await db.query(
-            `SELECT COUNT(*)::int AS n FROM customer_orders
-              WHERE store_id = $1 AND customer_id = $2 AND status = 'pending'`,
-            [code.storeId, member.id],
-        );
+        // A cap on orders left waiting, so one tap-happy phone is not a
+        // kitchen queue. Counted per member where there is one, and otherwise
+        // per CODE — one table's worth of anonymous orders, which is the
+        // closest thing to "this phone" that a guest order has.
+        const waiting = member
+            ? await db.query(
+                `SELECT COUNT(*)::int AS n FROM customer_orders
+                  WHERE store_id = $1 AND customer_id = $2 AND status = 'pending'`,
+                [code.storeId, member.id],
+            )
+            : await db.query(
+                `SELECT COUNT(*)::int AS n FROM customer_orders
+                  WHERE store_id = $1 AND code_id = $2 AND customer_id IS NULL AND status = 'pending'`,
+                [code.storeId, code.id],
+            );
         if ((waiting.rows[0]?.n || 0) >= MAX_PENDING_PER_MEMBER) {
             return res.status(429).json({
                 message: 'You already have orders waiting. The till will have them in a moment.',
@@ -318,7 +331,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
         // Said before the order is built, so a table that has been reading the
         // menu for half an hour is told the fish is finished rather than handed
         // an order with the fish quietly missing from it.
-        const finished = await soldOutAmong(code.storeId, req.body?.items);
+        const finished = await soldOutAmong(code.storeId, req.body?.items, db, settings.menuSource);
         if (finished.length > 0) {
             return res.status(409).json({
                 message: finished.length === 1
@@ -329,7 +342,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
             });
         }
 
-        const lines = await snapshotLines(code.storeId, req.body?.items);
+        const lines = await snapshotLines(code.storeId, req.body?.items, db, settings.menuSource);
         if (lines.length === 0) {
             return res.status(400).json({ message: 'Choose something from the menu first.' });
         }
@@ -337,7 +350,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
         // The offer is worked out and FROZEN now. A birthday that passes
         // between ordering and paying, or a percentage the owner edits at
         // closing time, must not change what this customer was promised.
-        const offer = birthdayOffer(member, settings);
+        const offer = member ? birthdayOffer(member, settings) : null;
         const quote = quoteOrder(lines, offer?.discountPercent ?? null, venue);
 
         const client = await (db as any)._pool.connect();
@@ -350,7 +363,8 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
                      status, note, subtotal, offer_label, offer_discount_percent)
                  VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10,$11)`,
                 [
-                    orderId, code.storeId, code.id, code.label, member.id, member.name, member.phone,
+                    orderId, code.storeId, code.id, code.label,
+                    member?.id ?? null, member?.name ?? null, member?.phone ?? null,
                     req.body?.note ? cleanLabel(req.body.note, 300) : null,
                     quote.menuTotal,
                     offer ? `Birthday ${offer.discountPercent}% off` : null,
@@ -400,7 +414,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
                 code.storeId,
                 {
                     title: `New order · ${code.label}`,
-                    body: `${member.name} — ${what} · ${venue.currency.symbol}${quote.estimatedTotal.toFixed(2)}`,
+                    body: `${member?.name || code.label} — ${what} · ${venue.currency.symbol}${quote.estimatedTotal.toFixed(2)}`,
                     url: '/pos/orders',
                 },
                 // Staff and owners. Not suppliers, not customers, not the
@@ -410,7 +424,10 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
 
             return res.status(201).json({
                 order: presentOrder(loaded!.row, loaded!.items, venue),
-                points: settings.showPoints ? await pointsBalance(code.storeId, member.id) : null,
+                // The phone's proof that this order is its own, for asking
+                // after it and for cancelling it. A guest has no member token.
+                orderToken: signOrderToken(orderId),
+                points: settings.showPoints && member ? await pointsBalance(code.storeId, member.id) : null,
             });
         } catch (error) {
             await client.query('ROLLBACK').catch(() => { });
@@ -424,6 +441,24 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
     }
 };
 
+/**
+ * May the phone asking about this order see it?
+ *
+ * Either because the order is theirs as a MEMBER, or because they hold the
+ * `orderToken` the order was created with. An order id on its own is never
+ * enough — it is an identifier, not a password, and one table must not be
+ * able to read the next table's order by counting.
+ */
+const mayTouchOrder = (
+    req: express.Request,
+    row: { id: string; customer_id: string | null },
+    member: MemberRecord | null,
+): boolean => {
+    if (member && row.customer_id === member.id) return true;
+    const ticket = req.get('X-Order-Token') || (typeof req.query.order === 'string' ? req.query.order : '');
+    return verifyOrderToken(row.id, ticket);
+};
+
 /** GET /order/:token/orders/:id — has the till taken it yet? Polled by the phone. */
 export const getOrderStatus = async (req: express.Request, res: express.Response) => {
     try {
@@ -431,12 +466,8 @@ export const getOrderStatus = async (req: express.Request, res: express.Response
         if (!code) return gone(res);
 
         const member = await currentMember(req, code.storeId);
-        if (!member) return res.status(401).json({ message: 'Sign up again to see your order.', code: 'MEMBER_UNKNOWN' });
-
         const loaded = await loadOrder(db, code.storeId, req.params.id);
-        // Scoped to the member as well as the store: an order id is not a
-        // password, and one customer must not be able to read another's.
-        if (!loaded || loaded.row.customer_id !== member.id) {
+        if (!loaded || !mayTouchOrder(req, loaded.row, member)) {
             return res.status(404).json({ message: 'That order is no longer here.' });
         }
 
@@ -460,15 +491,18 @@ export const cancelOwnOrder = async (req: express.Request, res: express.Response
         if (!code) return gone(res);
 
         const member = await currentMember(req, code.storeId);
-        if (!member) return res.status(401).json({ message: 'Sign up again to manage your order.', code: 'MEMBER_UNKNOWN' });
+        const existing = await loadOrder(db, code.storeId, req.params.id);
+        if (!existing || !mayTouchOrder(req, existing.row, member)) {
+            return res.status(404).json({ message: 'That order is no longer here.' });
+        }
 
         const updated = await db.query(
             `UPDATE customer_orders
                 SET status = 'cancelled', decided_reason = 'Cancelled by the customer',
                     closed_at = NOW(), updated_at = NOW()
-              WHERE id = $1 AND store_id = $2 AND customer_id = $3 AND status = 'pending'
+              WHERE id = $1 AND store_id = $2 AND status = 'pending'
               RETURNING id`,
-            [req.params.id, code.storeId, member.id],
+            [req.params.id, code.storeId],
         );
         if ((updated.rowCount ?? 0) === 0) {
             return res.status(409).json({
@@ -483,6 +517,104 @@ export const cancelOwnOrder = async (req: express.Request, res: express.Response
     } catch (error) {
         console.error('[qr-menu] Error cancelling order:', error);
         return res.status(500).json({ message: 'Could not cancel that order.' });
+    }
+};
+
+/**
+ * POST /order/:token/orders/:id/claim — "that was me".
+ *
+ * The step the venue actually wants, asked at the moment it is worth
+ * answering: after the order has gone, when the customer is waiting anyway and
+ * has something to gain by saying who they are. It is OPTIONAL — nothing on
+ * the phone depends on it, and an order that is never claimed is served just
+ * the same.
+ *
+ * Claiming does three things, in one transaction so they cannot disagree:
+ * it creates (or recognises) the member, puts them on the order so the till
+ * and the bill know who is at the table, and pays out the order's points.
+ */
+export const claimOrder = async (req: express.Request, res: express.Response) => {
+    const ctx = await context(req, res);
+    if (!ctx) return;
+    const { code, venue, settings } = ctx;
+
+    try {
+        const existing = await loadOrder(db, code.storeId, req.params.id);
+        if (!existing) return res.status(404).json({ message: 'That order is no longer here.' });
+        if (!verifyOrderToken(existing.row.id, req.get('X-Order-Token') || req.body?.orderToken)) {
+            return res.status(403).json({ message: 'That is not your order.', code: 'ORDER_NOT_YOURS' });
+        }
+        if (existing.row.customer_id) {
+            return res.status(409).json({
+                message: 'This order already has someone on it.',
+                code: 'ORDER_CLAIMED',
+            });
+        }
+
+        const client = await (db as any)._pool.connect();
+        try {
+            await client.query('BEGIN');
+            const joined = await joinMember(code.storeId, {
+                name: req.body?.name,
+                phone: req.body?.phone,
+                birthMonth: req.body?.birthMonth ?? null,
+                birthDay: req.body?.birthDay ?? null,
+                optIn: typeof req.body?.optIn === 'boolean' ? req.body.optIn : undefined,
+            }, client, { existingToken: req.get('X-Member-Token') || '' });
+
+            await client.query(
+                `UPDATE customer_orders
+                    SET customer_id = $3, customer_name = $4, customer_phone = $5, updated_at = NOW()
+                  WHERE id = $1 AND store_id = $2 AND customer_id IS NULL`,
+                [existing.row.id, code.storeId, joined.member.id, joined.member.name, joined.member.phone],
+            );
+
+            // A bill the order has already been put on belongs to them too,
+            // otherwise the till settles Table 4 against nobody and the points
+            // for the rest of the evening go nowhere.
+            if (existing.row.tab_id) {
+                await client.query(
+                    `UPDATE open_tabs SET customer_id = COALESCE(customer_id, $3), updated_at = NOW()
+                      WHERE id = $1 AND store_id = $2`,
+                    [existing.row.tab_id, code.storeId, joined.member.id],
+                );
+            }
+
+            // The points for what they have just ordered. Only once the venue
+            // has taken it — a pending order earns when it is accepted, by the
+            // same ledger call, and the unique index makes that a no-op here.
+            if (existing.row.status === 'accepted' || existing.row.status === 'fulfilled') {
+                await awardPointsForCustomerOrder({
+                    storeId: code.storeId,
+                    customerId: joined.member.id,
+                    orderId: existing.row.id,
+                    total: orderEarnable(existing.row, existing.items),
+                }, client).catch(() => { });
+            }
+
+            const welcome = joined.isNew
+                ? await issueJoinReward(code.storeId, joined.member.id, settings, client).catch(() => null)
+                : null;
+
+            await client.query('COMMIT');
+
+            const loaded = await loadOrder(db, code.storeId, existing.row.id);
+            return res.status(200).json({
+                memberToken: joined.token,
+                ...await memberView(joined.member, code.storeId, settings),
+                welcomeReward: welcome,
+                order: presentOrder(loaded!.row, loaded!.items, venue),
+            });
+        } catch (error) {
+            await client.query('ROLLBACK').catch(() => { });
+            throw error;
+        } finally {
+            client.release();
+        }
+    } catch (error: any) {
+        if (error?.statusCode === 400) return res.status(400).json({ message: error.message });
+        console.error('[qr-menu] Error claiming order:', error);
+        return res.status(500).json({ message: 'Could not save your details. Try again in a moment.' });
     }
 };
 

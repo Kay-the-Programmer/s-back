@@ -1,3 +1,5 @@
+import { clampDayStartHour } from '../utils/businessTime';
+import { forgetDayStartHour } from '../utils/dayStart';
 import express from 'express';
 import db from '../db_client';
 import { auditService } from '../services/audit.service';
@@ -288,9 +290,15 @@ export const updateSettings = async (req: express.Request, res: express.Response
             if (!senderDecision.changed) senderDecision = null;
         }
 
+        const rawDayStart = (newSettings as any).dayStartHour;
+        const dayStartHourIn: number | null | undefined = rawDayStart === undefined
+            ? undefined
+            : rawDayStart === null || rawDayStart === '' ? null : clampDayStartHour(rawDayStart);
+        forgetDayStartHour(storeId);
+
         const query = `
-            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode, lodge_enabled)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'), COALESCE($28, FALSE))
+            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode, lodge_enabled, day_start_hour)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'), COALESCE($28, FALSE), $29::smallint)
             ON CONFLICT (store_id) DO UPDATE SET
                                            name = EXCLUDED.name,
                                            address = EXCLUDED.address,
@@ -324,6 +332,8 @@ export const updateSettings = async (req: express.Request, res: express.Response
                                            -- it alone, so an older settings screen cannot switch a
                                            -- lodge's rooms off by saving its tax rate.
                                            lodge_enabled = COALESCE($28, store_settings.lodge_enabled),
+                                           -- When the trading day starts. Undefined leaves it alone.
+                                           day_start_hour = CASE WHEN $30 THEN $29::smallint ELSE store_settings.day_start_hour END,
                                            -- When a manager must be asked. Undefined leaves the
                                            -- stored limits alone; a settings screen that does not
                                            -- know the field must not quietly switch the control off.
@@ -377,6 +387,9 @@ export const updateSettings = async (req: express.Request, res: express.Response
             typeof (newSettings as any).lodgeEnabled === 'boolean'
                 ? (newSettings as any).lodgeEnabled
                 : null,
+            // Trading-day start hour, 0-11. null clears it back to the default.
+            dayStartHourIn === undefined ? null : dayStartHourIn,
+            dayStartHourIn !== undefined,
         ];
 
         const result = await db.query(query, values);

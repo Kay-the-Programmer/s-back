@@ -1,3 +1,4 @@
+import { getDayStartHour } from '../utils/dayStart';
 /**
  * GET /reports/scorecard — the figures a role is allowed to see.
  * --------------------------------------------------------------------------
@@ -92,7 +93,7 @@ export const getScorecard = async (req: express.Request, res: express.Response) 
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
-    const [start, end] = periodBounds(startDate, endDate);
+    const [start, end] = periodBounds(startDate, endDate, await getDayStartHour(storeId));
     const role = req.user?.role as Role | undefined;
     const userId = req.user?.id as string;
 
@@ -300,7 +301,7 @@ export const getByCashier = async (req: express.Request, res: express.Response) 
     if (!storeId) {
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
-    const [start, end] = periodBounds(startDate, endDate);
+    const [start, end] = periodBounds(startDate, endDate, await getDayStartHour(storeId));
 
     try {
         const { rows } = await db.query(

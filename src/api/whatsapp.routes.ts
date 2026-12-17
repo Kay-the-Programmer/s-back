@@ -1,6 +1,6 @@
 
 import express from 'express';
-import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact, getPublicSupportContact } from '../controllers/whatsapp.controller';
+import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, testConnection, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact, getPublicSupportContact } from '../controllers/whatsapp.controller';
 import { getCampaigns, postCampaign, patchCampaignStatus, removeCampaign, runCampaign } from '../controllers/whatsapp-campaign.controller';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 
@@ -97,6 +97,20 @@ router.put('/config', requirePermission('messaging:manage'), updateConfiguration
  *         description: "{ configured, enabled, entitled, displayPhoneNumber }"
  */
 router.get('/status', requirePermission('messaging:read'), getStatus);
+
+/**
+ * @openapi
+ * /whatsapp/test:
+ *   get:
+ *     tags: [WhatsApp]
+ *     summary: Check the saved credentials against Meta
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: "{ ok, message, number, name, quality }"
+ */
+router.get('/test', requirePermission('messaging:read'), testConnection);
 
 /**
  * @openapi

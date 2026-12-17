@@ -32,6 +32,8 @@
     "test:entitlements": "node tests/entitlement-gates.test.mjs",
     "test:paid-only": "node tests/paid-only-plans.test.mjs",
     "test:reorder": "npm run build && node tests/reorder.test.mjs",
+    "test:automation": "npm run build && node tests/automation.test.mjs",
+    "test:automation-e2e": "node tests/automation-e2e.test.mjs",
     "test:po-receive": "node tests/po-receive.test.mjs",
     "reconcile:po-bills": "ts-node src/scripts/reconcile_po_bills.ts",
     "test:po-bills": "node tests/po-bills.test.mjs",
@@ -56,10 +58,14 @@
     "test:zra": "node tests/zra-bridge.test.mjs",
     "test:lenco-webhook": "npm run build && node tests/lenco-webhook.test.mjs",
     "test:errors": "npm run build && node tests/error-reporting.test.mjs",
+    "test:whatsapp": "npm run build && node tests/whatsapp-delivery.test.mjs",
     "test:ledger": "npm run build && node tests/ledger-integrity.test.mjs",
     "ledger:drift": "npm run build && node dist/scripts/ledger_drift.js",
-    "test:whatsapp": "node tests/whatsapp-webhook.test.mjs",
-    "test:all": "node scripts/run-all-tests.mjs"
+    "test:inventory-depth": "node tests/inventory-depth.test.mjs",
+    "test:all": "node scripts/run-all-tests.mjs",
+    "migrate": "npm run build && node dist/scripts/migrate.js",
+    "migrate:status": "npm run build && node dist/scripts/migrate.js --status",
+    "test:migrations": "npm run build && node tests/migrations.test.mjs"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

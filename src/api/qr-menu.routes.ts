@@ -14,10 +14,10 @@
  * to be typed by hand when a camera will not focus.
  */
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import {
     getPublicMenu, joinFromCode, getMemberSelf, placeOrder, getOrderStatus, cancelOwnOrder,
-    bookRoomFromCode, listOwnBookings,
+    claimOrder, bookRoomFromCode, listOwnBookings,
 } from '../controllers/qr-menu.controller';
 
 const router = express.Router();
@@ -37,6 +37,21 @@ const joinLimiter = rateLimit({
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { message: 'Too many sign-ups from this connection. Try again in a few minutes.' },
+});
+
+/**
+ * Writes a guest can make (orders, cancellations, room bookings) ring the
+ * venue's till, so an unlimited stream of them would bury real orders. Keyed
+ * on connection AND code: a venue's shared wifi spreads across its tables,
+ * while one abuser hammering one code is capped.
+ */
+const guestWriteLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    limit: 40,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: (req) => `${ipKeyGenerator(req.ip || '')}|${req.params.token || ''}`,
+    message: { message: 'Too many orders from this table. Please ask a member of staff.' },
 });
 
 /**
@@ -116,7 +131,7 @@ router.get('/:token/me', getMemberSelf);
  *       401: { description: Not a member yet }
  *       429: { description: Too many orders already waiting }
  */
-router.post('/:token/orders', placeOrder);
+router.post('/:token/orders', guestWriteLimiter, placeOrder);
 
 /**
  * @openapi
@@ -136,7 +151,29 @@ router.get('/:token/orders/:id', getOrderStatus);
  *     responses:
  *       409: { description: Already accepted — the kitchen may have started }
  */
-router.post('/:token/orders/:id/cancel', cancelOwnOrder);
+router.post('/:token/orders/:id/cancel', guestWriteLimiter, cancelOwnOrder);
+
+/**
+ * @openapi
+ * /order/{token}/orders/{id}/claim:
+ *   post:
+ *     tags: [QR Ordering (public)]
+ *     summary: Put your name on the order you have just sent, and collect its points
+ *     description: >
+ *       Optional, and asked only after the order has gone. Proof is the
+ *       `orderToken` the order was created with, not membership — the person
+ *       claiming is by definition not a member yet.
+ *     parameters:
+ *       - in: header
+ *         name: X-Order-Token
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Joined, attached to the order, and points awarded }
+ *       403: { description: Not your order }
+ *       409: { description: Somebody is already on this order }
+ */
+router.post('/:token/orders/:id/claim', joinLimiter, claimOrder);
 
 /**
  * @openapi
@@ -164,6 +201,6 @@ router.post('/:token/orders/:id/cancel', cancelOwnOrder);
  *       409: { description: Those nights have just been taken }
  */
 router.get('/:token/bookings', listOwnBookings);
-router.post('/:token/bookings', bookRoomFromCode);
+router.post('/:token/bookings', guestWriteLimiter, bookRoomFromCode);
 
 export default router;

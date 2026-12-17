@@ -82,3 +82,14 @@ yarn start
 ```
 
 The server will start and listen for requests on the configured port.
+## Schema changes (migrations)
+
+`src/init_db.ts` is the frozen **baseline**. Do not add schema changes to it.
+Every change goes in a new file `src/migrations/NNNN_short_name.ts` exporting
+`up(client)`. It runs once per database, in name order, in its own transaction,
+and is recorded in `schema_migrations`. A failed migration rolls back and stops
+the boot.
+
+- `npm run migrate`: apply the baseline and any pending migrations, then exit
+- `npm run migrate:status`: list applied and pending migrations
+- `npm run test:migrations`: runner tests (no database needed)

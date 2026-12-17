@@ -1,6 +1,8 @@
 import express from 'express';
 import db from '../db_client';
 import { toCamelCase } from '../utils/helpers';
+import { getDayStartHour } from '../utils/dayStart';
+import { sqlTradingDay } from '../utils/businessTime';
 import { LINE_REVENUE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
 import { roleHasPermission, Role } from '../auth/rbac';
 
@@ -23,13 +25,16 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         return res.status(400).json({ message: 'Choose the dates this report should cover.' });
     }
 
-    const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate);
 
     try {
         const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
+        // Trading day, not calendar day: a bar's after-midnight sales stay
+        // with the night they belong to (see utils/businessTime).
+        const dayStartHour = await getDayStartHour(storeId);
+        const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate, dayStartHour);
         // --- Sales Calculations ---
         // Basis: ACCRUAL, matching the general ledger and /accounting/summary —
         // revenue is recognised when the sale occurs (all non-cancelled sales),
@@ -141,12 +146,12 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         // 1. Daily Gross Sales
         const trendGrossQuery = `
             SELECT
-                DATE(s.timestamp)::text as date,
+                ${sqlTradingDay('s.timestamp', dayStartHour)}::text as date,
                 COALESCE(SUM(s.subtotal - COALESCE(s.discount, 0)), 0) as gross_revenue
             FROM sales s
             WHERE s.timestamp BETWEEN $1 AND $2 AND ${saleFilter} AND s.store_id = $3
             ${channelClause('s')}
-            GROUP BY DATE(s.timestamp)
+            GROUP BY ${sqlTradingDay('s.timestamp', dayStartHour)}
             ORDER BY date ASC;
         `;
         const trendGrossResult = await db.query(trendGrossQuery, channelParams);
@@ -154,20 +159,20 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         // 2. Daily COGS (full cost by sale date; restock reversals by return date)
         const trendCogsQuery = `
             SELECT
-                DATE(s.timestamp)::text as date,
+                ${sqlTradingDay('s.timestamp', dayStartHour)}::text as date,
                 COALESCE(SUM(si.cost_at_sale * si.quantity), 0) as cogs
             FROM sale_items si
             JOIN sales s ON si.sale_id = s.transaction_id AND s.store_id = $3
             WHERE s.timestamp BETWEEN $1 AND $2 AND ${saleFilter} AND si.store_id = $3
                 ${channelClause('s')}
-            GROUP BY DATE(s.timestamp)
+            GROUP BY ${sqlTradingDay('s.timestamp', dayStartHour)}
             ORDER BY date ASC;
         `;
         const trendCogsResult = await db.query(trendCogsQuery, channelParams);
 
         const trendCogsReversalQuery = `
             SELECT
-                DATE(r.timestamp)::text as date,
+                ${sqlTradingDay('r.timestamp', dayStartHour)}::text as date,
                 COALESCE(SUM(si.cost_at_sale * ri.quantity), 0) as cogs_reversed
             FROM return_items ri
             JOIN returns r ON ri.return_id = r.id AND r.store_id = $3
@@ -175,7 +180,7 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
             JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $3
             WHERE r.timestamp BETWEEN $1 AND $2 AND ri.add_to_stock = true AND ri.store_id = $3
                 ${channelClause('s')}
-            GROUP BY DATE(r.timestamp)
+            GROUP BY ${sqlTradingDay('r.timestamp', dayStartHour)}
             ORDER BY date ASC;
         `;
         const trendCogsReversalResult = await db.query(trendCogsReversalQuery, channelParams);
@@ -183,13 +188,13 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         // 3. Daily Refunds
         const trendRefundsQuery = `
             SELECT
-                DATE(r.timestamp)::text as date,
+                ${sqlTradingDay('r.timestamp', dayStartHour)}::text as date,
                 COALESCE(SUM(r.subtotal_amount), 0) as refunds
             FROM returns r
             JOIN sales s ON r.original_sale_id = s.transaction_id AND s.store_id = r.store_id
             WHERE r.timestamp BETWEEN $1 AND $2 AND r.store_id = $3
             ${channelClause('s')}
-            GROUP BY DATE(r.timestamp)
+            GROUP BY ${sqlTradingDay('r.timestamp', dayStartHour)}
             ORDER BY date ASC;
         `;
         const trendRefundsResult = await db.query(trendRefundsQuery, channelParams);
@@ -523,16 +528,19 @@ export const getDailySalesWithProducts = async (req: express.Request, res: expre
     if (!startDate || !endDate) {
         return res.status(400).json({ message: 'Choose the dates this report should cover.' });
     }
-    const adjustedEndDate = new Date(new Date(endDate).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString();
 
     try {
         const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
+        // Trading day, not calendar day: a bar's after-midnight sales stay
+        // with the night they belong to (see utils/businessTime).
+        const dayStartHour = await getDayStartHour(storeId);
+        const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate, dayStartHour);
         const dailyItemsQuery = `
         SELECT
-        DATE(s.timestamp):: text as date,
+        ${sqlTradingDay('s.timestamp', dayStartHour)}:: text as date,
             p.name as product_name,
             SUM(si.quantity) as quantity,
             SUM(${LINE_REVENUE}) as revenue
@@ -540,11 +548,11 @@ export const getDailySalesWithProducts = async (req: express.Request, res: expre
             JOIN products p ON si.product_id = p.id AND p.store_id = $3
             JOIN sales s ON si.sale_id = s.transaction_id AND s.store_id = $3
             WHERE s.timestamp BETWEEN $1 AND $2 AND s.fulfillment_status IS DISTINCT FROM 'cancelled' AND s.store_id = $3 AND si.store_id = $3
-            GROUP BY DATE(s.timestamp), p.name
+            GROUP BY ${sqlTradingDay('s.timestamp', dayStartHour)}, p.name
             HAVING SUM(si.quantity) > 0
-            ORDER BY DATE(s.timestamp) ASC, revenue DESC;
+            ORDER BY ${sqlTradingDay('s.timestamp', dayStartHour)} ASC, revenue DESC;
         `;
-        const result = await db.query(dailyItemsQuery, [startDate, adjustedEndDate, storeId]);
+        const result = await db.query(dailyItemsQuery, [periodStart, adjustedEndDate, storeId]);
 
         const grouped: Record<string, { date: string; totalRevenue: number; totalQuantity: number; items: { name: string; quantity: number; revenue: number }[] }> = {};
         for (const row of result.rows) {
@@ -583,7 +591,6 @@ export const getProductSales = async (req: express.Request, res: express.Respons
     if (!startDate || !endDate) {
         return res.status(400).json({ message: 'Choose the dates this report should cover.' });
     }
-    const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate);
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
 
     // Whitelisted so the sort can be interpolated safely.
@@ -608,6 +615,10 @@ export const getProductSales = async (req: express.Request, res: express.Respons
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
+        // Trading day, not calendar day: a bar's after-midnight sales stay
+        // with the night they belong to (see utils/businessTime).
+        const dayStartHour = await getDayStartHour(storeId);
+        const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate, dayStartHour);
 
         const params: any[] = [periodStart, adjustedEndDate, storeId];
         let extra = '';
@@ -753,13 +764,16 @@ export const getPersonalUseAdjustments = async (req: express.Request, res: expre
     if (!startDate || !endDate) {
         return res.status(400).json({ message: 'Choose the dates this report should cover.' });
     }
-    const adjustedEndDate = new Date(new Date(endDate).getTime() + 24 * 60 * 60 * 1000 - 1).toISOString();
 
     try {
         const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
+        // Trading day, not calendar day: a bar's after-midnight sales stay
+        // with the night they belong to (see utils/businessTime).
+        const dayStartHour = await getDayStartHour(storeId);
+        const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate, dayStartHour);
         const q = `
             SELECT id, "timestamp", user_name, action, details
             FROM audit_logs
@@ -769,7 +783,7 @@ export const getPersonalUseAdjustments = async (req: express.Request, res: expre
               AND "timestamp" BETWEEN $2 AND $3
             ORDER BY "timestamp" DESC;
         `;
-        const result = await db.query(q, [storeId, startDate, adjustedEndDate]);
+        const result = await db.query(q, [storeId, periodStart, adjustedEndDate]);
 
         const parseEntry = (row: any) => {
             const details: string = row.details || '';

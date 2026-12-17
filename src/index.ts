@@ -35,6 +35,10 @@ const isProduction = process.env.NODE_ENV === 'production';
 // (otherwise every request appears to come from the proxy container).
 app.set('trust proxy', 1);
 
+if (isProduction && !process.env.LENCO_WEBHOOK_SECRET) {
+  console.warn('[security] LENCO_WEBHOOK_SECRET is not set — Lenco webhook signatures are NOT checked; only the call back to Lenco protects payment crediting. Set it from the Lenco dashboard.');
+}
+
 // --- Security headers & response compression ---
 app.use(helmet({
   // This server is a JSON API; CSP is for HTML documents and would only
@@ -99,7 +103,7 @@ const corsOptions: cors.CorsOptions = {
   // 'x-member-token' is how a customer's phone identifies itself on the public
   // QR-ordering routes. It MUST be allowed here or the CORS preflight fails and
   // every member request from the web menu is blocked by the browser.
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', CSRF_HEADER],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', 'x-order-token', CSRF_HEADER],
   credentials: true,
 };
 app.use(cors(corsOptions));
@@ -277,6 +281,14 @@ const startServer = async () => {
     setInterval(() => {
       runDueCampaigns().catch(err => console.error('[wa-campaign] interval error:', err));
     }, 5 * 60 * 1000);
+
+    // End-of-day owner summary: hourly check, sends once per store per local
+    // day after the summary hour (deduped by notification reference_id).
+    const { runDaySummaries } = await import('./services/automation.service');
+    setInterval(() => {
+      runDaySummaries().then(n => { if (n) console.log(`[day-summary] Sent ${n} summaries`); })
+        .catch(err => console.error('[day-summary] interval error:', err));
+    }, 60 * 60 * 1000);
 
     // Use httpServer.listen instead of app.listen
     httpServer.listen(port, () => {

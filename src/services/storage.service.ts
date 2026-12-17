@@ -2,6 +2,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import streamifier from 'streamifier';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -37,7 +38,8 @@ const saveToLocalDisk = async (file: Express.Multer.File, folder: string): Promi
     const ALLOWED_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif']);
     const rawExt = path.extname(file.originalname || '').toLowerCase();
     const ext = ALLOWED_EXT.has(rawExt) ? rawExt : '.jpg';
-    const name = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}${ext}`;
+    // Unguessable: /uploads is public, and this folder also holds ID documents.
+    const name = `${Date.now()}-${crypto.randomBytes(16).toString("hex")}${ext}`;
 
     await fs.promises.writeFile(path.join(dir, name), file.buffer);
     const url = `/uploads/${safeFolder}/${name}`;

@@ -69,6 +69,88 @@ export const awardPointsForSale = async (
 };
 
 /**
+ * Award points for an order sent from a table and TAKEN by the venue.
+ *
+ * Points used to appear only when the bill was finally settled at the till,
+ * and only if the cashier happened to ring that sale up against the customer.
+ * A member could order all evening and watch their balance sit at zero, which
+ * is the one promise the sign-up form makes.
+ *
+ * So the order itself earns, the moment a waiter accepts it: the venue has
+ * agreed to serve it, and `customer_orders.id` goes in the ledger's `sale_id`
+ * — the unique index on it makes a second accept, or a retried call, a no-op.
+ * `settlePointsForFulfilledOrder` below is the other half: when the bill is
+ * rung up and the till DOES award points for the same spend, the provisional
+ * row is taken back so nothing is counted twice.
+ */
+export const awardPointsForCustomerOrder = async (
+    opts: { storeId: string; customerId?: string | null; orderId: string; total: number },
+    client: Queryable = db,
+): Promise<number> => {
+    if (!opts.customerId || !opts.storeId) return 0;
+    const amount = Number(opts.total) || 0;
+    if (amount <= 0) return 0;
+
+    const rate = await getEarnRate(opts.storeId, client);
+    if (rate <= 0) return 0;
+
+    const points = Math.floor(amount / rate);
+    if (points <= 0) return 0;
+
+    await client.query(
+        `INSERT INTO loyalty_points (id, store_id, customer_id, sale_id, reason, points, earn_spend_per_point, basis_amount)
+         VALUES ($1,$2,$3,$4,'sale',$5,$6,$7)
+         ON CONFLICT DO NOTHING`,
+        [generateId('lpt'), opts.storeId, opts.customerId, opts.orderId, points, rate, amount],
+    );
+    return points;
+};
+
+/**
+ * The bill has been settled. If the sale that settled it awarded this customer
+ * points of its own, take back what the order was given on account — the spend
+ * is the same spend, and a customer who ordered from the table must not earn
+ * twice for it. If the sale earned nothing (rung up with no customer on it,
+ * which is the usual case at a busy till), the order's points stand.
+ */
+export const settlePointsForFulfilledOrder = async (
+    opts: { storeId: string; orderId: string; saleId: string },
+    client: Queryable = db,
+): Promise<number> => {
+    const provisional = await client.query(
+        `SELECT customer_id, points, earn_spend_per_point FROM loyalty_points
+          WHERE store_id = $1 AND sale_id = $2 AND reason = 'sale'`,
+        [opts.storeId, opts.orderId],
+    );
+    if (provisional.rowCount === 0) return 0;
+    const row = provisional.rows[0];
+    const given = Number(row.points) || 0;
+    if (given <= 0) return 0;
+
+    const fromSale = await client.query(
+        `SELECT 1 FROM loyalty_points
+          WHERE store_id = $1 AND sale_id = $2 AND customer_id = $3 AND reason IN ('sale','backfill')`,
+        [opts.storeId, opts.saleId, row.customer_id],
+    );
+    if (fromSale.rowCount === 0) return 0;
+
+    const already = await client.query(
+        `SELECT COALESCE(SUM(-points), 0) AS back FROM loyalty_points
+          WHERE store_id = $1 AND sale_id = $2 AND reason = 'adjustment'`,
+        [opts.storeId, opts.orderId],
+    );
+    const outstanding = given - (Number(already.rows[0].back) || 0);
+    if (outstanding <= 0) return 0;
+
+    await client.query(
+        `INSERT INTO loyalty_points (id, store_id, customer_id, sale_id, reason, points, earn_spend_per_point, basis_amount)
+         VALUES ($1,$2,$3,$4,'adjustment',$5,$6,0)`,
+        [generateId('lpt'), opts.storeId, row.customer_id, opts.orderId, -outstanding, row.earn_spend_per_point],
+    );
+    return outstanding;
+};
+
+/**
  * Reverse points when a sale is refunded, in proportion to the refund and at
  * the ORIGINAL sale's rate (read from its own earn row), so a rate change
  * between the sale and the return cannot make a refund claw back more — or

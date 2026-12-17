@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
+import { BUSINESS_TZ } from './utils/businessTime';
+
 // NUMERIC/DECIMAL (OID 1700) arrives as a string by default. Every money column
 // (sales.subtotal, accounts.balance, …) is NUMERIC, and consumers sum these values
 // with `+` — with strings that concatenates instead of adds, silently corrupting
@@ -51,6 +53,12 @@ const pool = new Pool({
     connectionTimeoutMillis: num(process.env.DB_CONNECT_TIMEOUT_MS, 10_000),
 
     idleTimeoutMillis: num(process.env.DB_IDLE_TIMEOUT_MS, 30_000),
+
+    // Every session reckons calendar days in the shop's timezone, not UTC, so
+    // DATE(s.timestamp), '2026-12-17'::date bounds and NOW()::date all put a
+    // sale rung at 00:30 on the day it was actually rung. Instants are
+    // unaffected: timestamptz values still round-trip exactly.
+    options: `-c TimeZone=${BUSINESS_TZ}`,
 });
 
 // A dropped/errored idle client emits 'error' on the pool; without a handler

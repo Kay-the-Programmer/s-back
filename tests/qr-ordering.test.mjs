@@ -38,6 +38,12 @@ const OFF_SECTION_ID = `cat-off-${RUN}`;
 const OFF_PRODUCT_ID = `prod-off-${RUN}`;
 const DRINK_ID = `prod-drink-${RUN}`;
 const FOOD_ID = `prod-food-${RUN}`;
+// For the bar's menu, where the shelf IS the list: a drink that has run out,
+// a drink filed under nothing, and a section the owner hid.
+const EMPTY_ID = `prod-empty-${RUN}`;
+const LOOSE_ID = `prod-loose-${RUN}`;
+const HIDDEN_SECTION_ID = `cat-hidden-${RUN}`;
+const HIDDEN_PRODUCT_ID = `prod-hidden-${RUN}`;
 const EMAIL = `${RUN}@test.local`;
 const STAFF_EMAIL = `staff-${RUN}@test.local`;
 const PASSWORD = 'qrtest-password-1';
@@ -147,6 +153,28 @@ const seed = async () => {
         `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
          VALUES ($1, 'Beef Stew & Nshima', $2, 95.00, 40.00, 0, 'active', $3, '{}', 'standard', $4, false)`,
         [FOOD_ID, `FOOD-${RUN}`, STORE_ID, FOOD_SECTION_ID],
+    );
+    // A bar's shelf, for the 'stock' menu. None of this is on the menu the
+    // owner built, which is the whole point of the setting.
+    await db.query(
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Castle Lite 330ml', $2, 20.00, 12.00, 0, 'active', $3, '{}', 'standard', $4, true)`,
+        [EMPTY_ID, `EMPTY-${RUN}`, STORE_ID, OFF_SECTION_ID],
+    );
+    await db.query(
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Savanna Dry 330ml', $2, 30.00, 18.00, 24, 'active', $3, '{}', 'standard', NULL, true)`,
+        [LOOSE_ID, `LOOSE-${RUN}`, STORE_ID],
+    );
+    await db.query(
+        `INSERT INTO categories (id, name, attributes, store_id, sort_order, is_hidden)
+         VALUES ($1, 'Staff supplies', '[]', $2, 40, TRUE)`,
+        [HIDDEN_SECTION_ID, STORE_ID],
+    );
+    await db.query(
+        `INSERT INTO products (id, name, sku, price, cost_price, stock, status, store_id, image_urls, tax_class, category_id, track_stock)
+         VALUES ($1, 'Till rolls', $2, 15.00, 8.00, 50, 'active', $3, '{}', 'standard', $4, true)`,
+        [HIDDEN_PRODUCT_ID, `HID-${RUN}`, STORE_ID, HIDDEN_SECTION_ID],
     );
     await db.query(
         `INSERT INTO customers (id, name, phone, created_at, store_credit, account_balance, store_id)
@@ -269,12 +297,106 @@ const main = async () => {
         `sections=${(menu.data?.menu || []).map(sec => sec.name).join(',')}`);
     check('nobody is a member until they join', menu.data?.member === null, JSON.stringify(menu.data?.member));
 
-    const noMember = await req('POST', `/order/${table1.token}/orders`, {
-        items: [{ productId: DRINK_ID, quantity: 2 }],
+    // ------------------------------------- the bar's menu: the shelf ---
+    //
+    // A kitchen keeps a deliberate menu. A bar's menu IS the fridge, so the
+    // venue can say "everything in stock" and stop keeping a second list.
+
+    const toStock = await req('PUT', '/qr-ordering/settings', { menuSource: 'stock' }, H);
+    check('the owner can serve the whole shelf instead of a built menu',
+        toStock.status === 200 && toStock.data?.settings?.menuSource === 'stock',
+        `status=${toStock.status} source=${toStock.data?.settings?.menuSource}`);
+
+    const nonsense = await req('PUT', '/qr-ordering/settings', { menuSource: 'everything' }, H);
+    check('a word the server does not know falls back to the built menu, not the whole catalogue',
+        nonsense.data?.settings?.menuSource === 'menu', `source=${nonsense.data?.settings?.menuSource}`);
+    await req('PUT', '/qr-ordering/settings', { menuSource: 'stock' }, H);
+
+    const shelf = await req('GET', `/order/${table1.token}`);
+    const onShelf = (shelf.data?.menu || []).flatMap(sec => sec.items.map(i => i.id));
+    check('stock the venue never put on its menu is now orderable',
+        onShelf.includes(OFF_PRODUCT_ID), `items=${onShelf.length}`);
+    check('a line that has run out is left off rather than shown greyed',
+        !onShelf.includes(EMPTY_ID), `items=${onShelf.length}`);
+    check('stock filed under nothing still reaches the customer',
+        onShelf.includes(LOOSE_ID)
+        && (shelf.data?.menu || []).some(sec => sec.name === 'More'),
+        `sections=${(shelf.data?.menu || []).map(sec => sec.name).join(',')}`);
+    check('a hidden section stays off the shelf, which is how Cleaning is kept out',
+        !onShelf.includes(HIDDEN_PRODUCT_ID)
+        && !(shelf.data?.menu || []).some(sec => sec.name === 'Staff supplies'),
+        `sections=${(shelf.data?.menu || []).map(sec => sec.name).join(',')}`);
+    check('a made-to-order dish with no stock is still on the shelf',
+        onShelf.includes(FOOD_ID), `items=${onShelf.length}`);
+
+    // The gate on sending has to be the same list as the gate on showing,
+    // or the bar publishes a shelf nobody can order from.
+    const shelfOrder = await req('POST', `/order/${table1.token}/orders`, {
+        items: [{ productId: OFF_PRODUCT_ID, quantity: 1 }],
     });
-    check('an order without joining is refused',
-        noMember.status === 401 && noMember.data?.code === 'MEMBER_REQUIRED',
-        `status=${noMember.status} code=${noMember.data?.code}`);
+    check('what the shelf shows is what a phone may actually send',
+        shelfOrder.status === 201
+        && (shelfOrder.data?.order?.items || []).some(i => i.productId === OFF_PRODUCT_ID),
+        `status=${shelfOrder.status}`);
+
+    const emptyOrder = await req('POST', `/order/${table1.token}/orders`, {
+        items: [{ productId: EMPTY_ID, quantity: 1 }],
+    });
+    check('ordering a drink that has run out names it instead of failing blankly',
+        emptyOrder.status === 409 && /Castle Lite/.test(emptyOrder.data?.message || ''),
+        `status=${emptyOrder.status} ${emptyOrder.data?.message || ''}`);
+
+    // Back to the deliberate menu for the rest of the run.
+    const toMenu = await req('PUT', '/qr-ordering/settings', { menuSource: 'menu' }, H);
+    check('a venue can go back to its built menu', toMenu.data?.settings?.menuSource === 'menu',
+        `source=${toMenu.data?.settings?.menuSource}`);
+    const back = await req('GET', `/order/${table1.token}`);
+    check('and the shelf leaves the menu again',
+        !(back.data?.menu || []).flatMap(sec => sec.items.map(i => i.id)).includes(OFF_PRODUCT_ID),
+        `sections=${(back.data?.menu || []).map(sec => sec.name).join(',')}`);
+
+    // --------------------------------- ordering as a stranger ---
+    //
+    // Nothing is asked before the order. What proves the order is this
+    // phone's afterwards is the ticket the server hands back, and an order id
+    // on its own must still read nobody's order.
+
+    const guest = await req('POST', `/order/${table1.token}/orders`, {
+        items: [{ productId: DRINK_ID, quantity: 1 }],
+    });
+    check('a stranger can order without giving any details',
+        guest.status === 201 && typeof guest.data?.orderToken === 'string' && guest.data.orderToken.length > 20,
+        `status=${guest.status} token=${typeof guest.data?.orderToken}`);
+    const guestId = guest.data?.order?.id;
+    const TICKET = { 'X-Order-Token': guest.data?.orderToken };
+
+    const peeked = await req('GET', `/order/${table1.token}/orders/${guestId}`);
+    check('an order id alone does not open the order', peeked.status === 404, `status=${peeked.status}`);
+    const forged = await req('GET', `/order/${table1.token}/orders/${guestId}`, undefined,
+        { 'X-Order-Token': 'not-the-right-ticket' });
+    check('nor does a made-up ticket', forged.status === 404, `status=${forged.status}`);
+    const withTicket = await req('GET', `/order/${table1.token}/orders/${guestId}`, undefined, TICKET);
+    check('the phone that sent it can follow it with its ticket',
+        withTicket.status === 200 && withTicket.data?.order?.id === guestId, `status=${withTicket.status}`);
+
+    // The venue takes it, and only then is the guest asked who they are.
+    await req('POST', `/qr-ordering/orders/${guestId}/accept`, { intoTab: false }, WAITER);
+
+    const claimed = await req('POST', `/order/${table1.token}/orders/${guestId}/claim`, {
+        name: 'Walk In Wanga', phone: '0955111222', optIn: false,
+    }, TICKET);
+    check('the details asked for AFTER the order sign the guest up',
+        claimed.status === 200 && typeof claimed.data?.memberToken === 'string' && !!claimed.data?.member?.id,
+        `status=${claimed.status} ${claimed.data?.message || ''}`);
+    check('and that order earns them points straight away',
+        claimed.data?.points === 2, `points=${claimed.data?.points} (K25 at 1 per K10)`);
+
+    const reclaim = await req('POST', `/order/${table1.token}/orders/${guestId}/claim`, {
+        name: 'Someone Cheeky', phone: '0955999888',
+    }, TICKET);
+    check('an order already claimed cannot be claimed again',
+        reclaim.status === 409 && reclaim.data?.code === 'ORDER_CLAIMED',
+        `status=${reclaim.status} code=${reclaim.data?.code}`);
 
     // -------------------------------------------------- joining ---
 
@@ -293,9 +415,12 @@ const main = async () => {
         joined.data?.member?.id === REGULAR_ID && joined.data?.isNew === false,
         `id=${joined.data?.member?.id} isNew=${joined.data?.isNew}`);
 
+    // Counted by PHONE, not by store: a guest who claimed their order
+    // earlier in this run is a customer of this store too, and rightly so.
     const custCount = await db.query(
-        'SELECT COUNT(*)::int AS n FROM customers WHERE store_id = $1',
-        [STORE_ID],
+        `SELECT COUNT(*)::int AS n FROM customers
+          WHERE store_id = $1 AND regexp_replace(phone, '\\D', '', 'g') LIKE '%' || $2`,
+        [STORE_ID, REGULAR_PHONE.replace(/\D/g, '').slice(-9)],
     );
     check('no second customer record was opened for them',
         custCount.rows[0].n === 1, `customers=${custCount.rows[0].n}`);
@@ -387,8 +512,8 @@ const main = async () => {
         told.rows.some(r => r.title.includes('Table 1')),
         JSON.stringify(told.rows.map(r => r.title)));
     check('and what was asked for, by name and quantity',
-        told.rows.every(r => /4 × Mosi Lager/.test(r.message) && /Beef Stew/.test(r.message)),
-        told.rows[0]?.message);
+        told.rows.some(r => /4 × Mosi Lager/.test(r.message) && /Beef Stew/.test(r.message)),
+        told.rows.map(r => r.message).join(' | '));
     check('and lands on the queue when it is tapped',
         told.rows.every(r => r.link === '/pos/orders'),
         JSON.stringify([...new Set(told.rows.map(r => r.link))]));
@@ -435,6 +560,12 @@ const main = async () => {
         accepted.status === 200 && !!accepted.data?.tabId && accepted.data?.order?.status === 'accepted',
         `status=${accepted.status} tab=${accepted.data?.tabId}`);
     const tabId = accepted.data.tabId;
+
+    // Taking the order is what earns its points: a member must not have to
+    // wait for the bill to be settled to see their balance move.
+    const onAccept = await req('GET', `/order/${table1.token}/me`, undefined, MEMBER);
+    check('accepting the order pays its points to the member at once',
+        onAccept.data?.points === 17, `points=${onAccept.data?.points} (K195 less 10% at 1 per K10)`);
 
     const raced = await req('POST', `/qr-ordering/orders/${order.id}/accept`, {}, H);
     check('a second till cannot take the same order',
@@ -513,7 +644,7 @@ const main = async () => {
         'SELECT COALESCE(SUM(points),0)::int AS p FROM loyalty_points WHERE store_id = $1 AND customer_id = $2',
         [STORE_ID, REGULAR_ID],
     );
-    check('the member earned points from the sale that settled their order',
+    check('the member is not paid twice for the same spend once the bill settles',
         points.rows[0].p === 19, `points=${points.rows[0].p} (K198 at 1 per K10)`);
 
     const afterSale = await req('GET', `/order/${table1.token}/me`, undefined, MEMBER);

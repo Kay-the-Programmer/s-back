@@ -68,6 +68,44 @@ const INVISIBLE_CHARS = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2
 /** A pasted identifier or secret, with what the clipboard added taken off. */
 export const stripInvisible = (value: string): string => String(value ?? '').replace(INVISIBLE_CHARS, '').trim();
 
+/**
+ * The country code assumed for a number typed the local way (`09…`).
+ *
+ * Falls back to the SMS default so one shop setting covers both channels.
+ */
+const defaultCountryCode = (): string =>
+    (process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || process.env.AT_DEFAULT_COUNTRY_CODE || '260').replace(/\D/g, '');
+
+/**
+ * A recipient in the form Meta's Cloud API actually delivers to: country code
+ * first, digits only, no `+` and no leading zero.
+ *
+ * This is the difference between a message arriving and a message vanishing.
+ * The API does NOT reject a national number like `0979124278`: it answers 200
+ * with a `wamid`, we file the message as sent, and the only sign of trouble is
+ * a `failed` status webhook minutes later. Every number is put in this shape
+ * before it is sent to, so a phone saved off a till receipt works the same as
+ * one typed in full.
+ */
+export const normalizeWhatsAppNumber = (phone: string): string => {
+    const raw = stripInvisible(String(phone ?? ''));
+    if (!raw) return '';
+    const hadPlus = raw.startsWith('+');
+    const digits = raw.replace(/\D/g, '');
+    if (!digits) return '';
+    const cc = defaultCountryCode();
+    if (hadPlus) return digits;
+    if (digits.startsWith('00')) return digits.slice(2);
+    if (digits.startsWith(cc)) return digits;
+    if (digits.startsWith('0')) return `${cc}${digits.slice(1)}`;
+    // A bare national number (9XXXXXXXX) - prefix the country code.
+    return `${cc}${digits}`;
+};
+
+/** The last 9 digits, which is what two spellings of one number share. */
+export const phoneKey = (phone: string): string =>
+    String(phone ?? '').replace(/\D/g, '').slice(-9);
+
 /** Columns that hold an id, a token or a secret - never prose. */
 const SANITIZED_COLUMNS: WritableColumn[] = [
     'phone_number_id', 'business_account_id', 'webhook_verify_token',
@@ -199,10 +237,15 @@ export class WhatsAppService {
         const version = process.env.WHATSAPP_GRAPH_API_VERSION || 'v21.0';
         const url = `https://graph.facebook.com/${version}/${config.phone_number_id}/messages`;
 
+        // Meta takes a national number without complaint and then never
+        // delivers it, so normalising here means no caller can get this wrong.
+        const recipient = normalizeWhatsAppNumber(to);
+        if (!recipient) throw new Error('No valid recipient phone number for WhatsApp.');
+
         try {
             const response = await axios.post(url, {
                 messaging_product: 'whatsapp',
-                to: to,
+                to: recipient,
                 ...messageData
             }, {
                 headers: {
@@ -269,14 +312,26 @@ export class WhatsAppService {
     // --- Conversation & Message Storage ---
 
     async getOrCreateConversation(storeId: string, customerPhone: string, customerName?: string): Promise<string> {
-        // Check if exists
+        const phone = normalizeWhatsAppNumber(customerPhone) || customerPhone;
+        const key = phoneKey(phone);
+
+        // Match on the last nine digits so `0979124278`, `+260979124278` and
+        // `260979124278` are one thread rather than three.
         const existing = await db.query(
-            'SELECT id FROM whatsapp_conversations WHERE store_id = $1 AND customer_phone = $2',
-            [storeId, customerPhone]
+            `SELECT id, customer_phone FROM whatsapp_conversations
+             WHERE store_id = $1 AND regexp_replace(customer_phone, '\\D', '', 'g') LIKE $2
+             ORDER BY last_message_at DESC NULLS LAST LIMIT 1`,
+            [storeId, `%${key}`],
         );
 
         if (existing.rows.length > 0) {
-            return existing.rows[0].id;
+            const row = existing.rows[0];
+            // Heal a thread opened with a local-format number, so its next
+            // reply goes out in the shape Meta delivers.
+            if (row.customer_phone !== phone) {
+                await db.query('UPDATE whatsapp_conversations SET customer_phone = $1 WHERE id = $2', [phone, row.id]);
+            }
+            return row.id;
         }
 
         // Create new
@@ -285,8 +340,10 @@ export class WhatsAppService {
         // Try to link to existing customer
         // Note: Basic exact match on phone. Ideally normalize phone formats.
         const customerSearch = await db.query(
-            'SELECT id, name FROM customers WHERE store_id = $1 AND (phone = $2 OR phone LIKE $3)',
-            [storeId, customerPhone, `%${customerPhone.slice(-8)}`] // Simple loose match
+            `SELECT id, name FROM customers WHERE store_id = $1
+               AND regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE $2
+             LIMIT 1`,
+            [storeId, `%${key}`],
         );
 
         let customerId = null;
@@ -301,7 +358,7 @@ export class WhatsAppService {
             `INSERT INTO whatsapp_conversations (
                 id, store_id, customer_phone, customer_name, customer_id, status, created_at, last_message_at
             ) VALUES ($1, $2, $3, $4, $5, 'active', NOW(), NOW())`,
-            [id, storeId, customerPhone, finalName, customerId]
+            [id, storeId, phone, finalName, customerId]
         );
 
         return id;
@@ -315,15 +372,17 @@ export class WhatsAppService {
         content: string,
         whatsappMessageId?: string,
         status: string = 'sent',
-        isAiGenerated: boolean = false
+        isAiGenerated: boolean = false,
+        error?: { code?: number | null; message?: string | null },
     ): Promise<string> {
         const id = `msg_${Math.random().toString(36).substr(2, 9)}`;
 
         await db.query(
             `INSERT INTO whatsapp_messages (
-                id, conversation_id, store_id, direction, message_type, content, whatsapp_message_id, status, is_ai_generated, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
-            [id, conversationId, storeId, direction, messageType, content, whatsappMessageId, status, isAiGenerated]
+                id, conversation_id, store_id, direction, message_type, content, whatsapp_message_id, status, is_ai_generated, error_code, error_message, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())`,
+            [id, conversationId, storeId, direction, messageType, content, whatsappMessageId, status, isAiGenerated,
+             error?.code ?? null, error?.message ?? null]
         );
 
         // Update conversation timestamp
@@ -340,17 +399,52 @@ export class WhatsAppService {
      * event (sent → delivered → read, or failed). Keyed on the WhatsApp message
      * id (`wamid.*`) returned when we sent it. Best-effort — never throws.
      */
-    async updateMessageStatus(whatsappMessageId: string, status: string): Promise<void> {
+    async updateMessageStatus(
+        whatsappMessageId: string,
+        status: string,
+        error?: { code?: number | null; message?: string | null },
+    ): Promise<void> {
         if (!whatsappMessageId || !status) return;
         try {
             await db.query(
-                'UPDATE whatsapp_messages SET status = $1 WHERE whatsapp_message_id = $2',
-                [status, whatsappMessageId]
+                `UPDATE whatsapp_messages
+                 SET status = $1,
+                     error_code = COALESCE($3, error_code),
+                     error_message = COALESCE($4, error_message)
+                 WHERE whatsapp_message_id = $2`,
+                [status, whatsappMessageId, error?.code ?? null, error?.message ?? null],
             );
         } catch (error: any) {
             console.warn('[whatsapp] failed to update message status (non-fatal):', error.message);
         }
     }
 }
+
+/**
+ * What a Meta error code means to the shopkeeper, in their words.
+ *
+ * Meta's own text ("Message undeliverable") says nothing a shop can act on,
+ * and these four codes cover nearly every failure a connected store sees.
+ */
+export const explainWhatsAppError = (code?: number | null, fallback?: string | null): string => {
+    switch (Number(code)) {
+        case 131026:
+            return 'That number is not on WhatsApp, or it was typed without its country code.';
+        case 131047:
+            return 'More than 24 hours have passed since this customer last wrote. Wait for their reply, or send an approved template.';
+        case 131051:
+            return 'That kind of message is not supported on this number.';
+        case 131053:
+            return 'WhatsApp could not fetch the attached media.';
+        case 130472:
+            return 'This customer is in a WhatsApp experiment group and cannot receive business messages right now.';
+        case 131030:
+            return 'Your Meta app is still in test mode, so it only messages numbers on its test-recipient list.';
+        case 190:
+            return 'The access token has expired. Reconnect with a permanent token in WhatsApp → Connect.';
+        default:
+            return fallback || 'WhatsApp could not deliver this message.';
+    }
+};
 
 export default new WhatsAppService();
