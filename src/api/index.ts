@@ -1,4 +1,5 @@
 import express from 'express';
+import backupRoutes from './backups.routes';
 import db from '../db_client';
 import authRoutes from './auth.routes';
 import productRoutes from './products.routes';
@@ -74,6 +75,7 @@ router.use('/cash-sessions', cashSessionRoutes);
 router.use('/overrides', overrideRoutes);
 router.use('/accounting', accountingRoutes);
 router.use('/settings', settingsRoutes);
+router.use('/backups', backupRoutes);
 router.use('/reports', reportRoutes);
 router.use('/metrics', metricsRoutes);
 router.use('/audit', auditRoutes);

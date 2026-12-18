@@ -103,7 +103,7 @@ const corsOptions: cors.CorsOptions = {
   // 'x-member-token' is how a customer's phone identifies itself on the public
   // QR-ordering routes. It MUST be allowed here or the CORS preflight fails and
   // every member request from the web menu is blocked by the browser.
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', 'x-order-token', CSRF_HEADER],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', 'x-order-token', 'x-confirm-store', CSRF_HEADER],
   credentials: true,
 };
 app.use(cors(corsOptions));
@@ -288,6 +288,14 @@ const startServer = async () => {
     setInterval(() => {
       runDaySummaries().then(n => { if (n) console.log(`[day-summary] Sent ${n} summaries`); })
         .catch(err => console.error('[day-summary] interval error:', err));
+    }, 60 * 60 * 1000);
+
+    // Google Drive backups: hourly check, each connected shop backed up once
+    // per BACKUP_INTERVAL_HOURS (default 24), failures retried with backoff.
+    const { runDueBackups } = await import('./services/backup/backup.service');
+    setInterval(() => {
+      runDueBackups().then(n => { if (n) console.log(`[backup] Backed up ${n} store(s) to Google Drive`); })
+        .catch(err => console.error('[backup] interval error:', err));
     }, 60 * 60 * 1000);
 
     // Use httpServer.listen instead of app.listen

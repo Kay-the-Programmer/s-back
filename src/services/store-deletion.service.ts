@@ -58,7 +58,7 @@ export interface StoreDeletionPlan {
 }
 
 /** Every table with a store_id column, straight from the catalogue. */
-const storeScopedTables = async (): Promise<string[]> => {
+export const storeScopedTables = async (): Promise<string[]> => {
     const { rows } = await db.query(
         `SELECT table_name FROM information_schema.columns
           WHERE column_name = 'store_id' AND table_schema = 'public'
@@ -68,7 +68,7 @@ const storeScopedTables = async (): Promise<string[]> => {
 };
 
 /** child → parents, for the tables being deleted. */
-const foreignKeyEdges = async (tables: string[]): Promise<Map<string, Set<string>>> => {
+export const foreignKeyEdges = async (tables: string[]): Promise<Map<string, Set<string>>> => {
     const { rows } = await db.query(
         `SELECT tc.table_name AS child, ccu.table_name AS parent
            FROM information_schema.table_constraints tc

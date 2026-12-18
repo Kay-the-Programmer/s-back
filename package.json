@@ -67,6 +67,7 @@
     "ledger:drift": "npm run build && node dist/scripts/ledger_drift.js",
     "test:inventory-depth": "node tests/inventory-depth.test.mjs",
     "test:sale-speed": "node tests/sale-speed.test.mjs",
+    "test:store-backup": "node tests/store-backup.test.mjs",
     "test:all": "node scripts/run-all-tests.mjs",
     "migrate": "npm run build && node dist/scripts/migrate.js",
     "migrate:status": "npm run build && node dist/scripts/migrate.js --status",
