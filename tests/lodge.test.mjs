@@ -156,14 +156,16 @@ const main = async () => {
     const H = await login(EMAIL);
 
     /** A two-night room sale, the shape the charge sheet posts. */
-    const roomSale = (productId, guest, tabLabel) => req('POST', '/sales', {
+    // A room night is sold only against a booking (item kinds, 2026-12-18),
+    // so the charge sheet names the stay it is paying for.
+    const roomSale = (productId, guest, tabLabel, bookingId) => req('POST', '/sales', {
         cart: [{
             productId, name: tabLabel, sku: '',
             price: 450, quantity: 2, stock: 0, trackStock: false, returnedQuantity: 0,
         }],
         subtotal: 900, tax: 144, total: 1044, discount: 0,
         refundStatus: 'none', paymentStatus: 'paid', amountPaid: 1044,
-        customerName: guest, tabLabel,
+        customerName: guest, tabLabel, bookingId,
         payments: [{ id: String(Date.now()), amount: 1044, method: 'CASH', date: new Date().toISOString() }],
     }, H);
 
@@ -239,8 +241,15 @@ const main = async () => {
         roomAccount.rows[0]?.type === 'revenue', show(roomAccount.rows[0]));
 
     const execCost = await db.query('SELECT cost_price FROM products WHERE id = $1', [exec.data.productId]);
-    check('a servicing cost per night is kept, so room margin can be real',
-        near(execCost.rows[0]?.cost_price, 60), `cost=${execCost.rows[0]?.cost_price}`);
+    // Changed 2026-12-18 (item kinds): a room night has NO cost of sale.
+    // Cleaning, laundry and amenities are running costs, recorded as expenses;
+    // a per-night "cost" on the product was posted nowhere and misled margins.
+    check('a room night carries no cost price, even if one is sent',
+        near(execCost.rows[0]?.cost_price, 0), `cost=${execCost.rows[0]?.cost_price}`);
+    const execKind = await db.query('SELECT item_kind, track_stock FROM products WHERE id = $1', [exec.data.productId]);
+    check('the room-night product is filed as a room, not a dish',
+        execKind.rows[0]?.item_kind === 'room' && execKind.rows[0]?.track_stock === false,
+        show(execKind.rows[0]));
 
     // ------------------------------------------------- no double-booking ---
 
@@ -406,6 +415,7 @@ const main = async () => {
         customerName: 'Jane Mwale',
         customerPhone: '0977000111',
         tabLabel: 'Room 101 · Jane Mwale',
+        bookingId: first.data.id,
         payments: [{ id: '1', amount: 1044, method: 'CASH', date: new Date().toISOString() }],
     }, H);
     const saleId = sale.data?.transactionId;
@@ -567,7 +577,7 @@ const main = async () => {
 
     // 101 is free again, so the next guest can be let in — paying on arrival
     // like anybody else.
-    const turnSale = await roomSale(roomA.data.productId, 'Next Guest', 'Room 101 · Next Guest');
+    const turnSale = await roomSale(roomA.data.productId, 'Next Guest', 'Room 101 · Next Guest', turnover.data.id);
     const turnSaleId = turnSale.data?.transactionId;
     const foreign = await req('POST', `/lodge/bookings/${turnover.data.id}/check-in`,
         { saleId: turnSaleId }, H);
@@ -593,7 +603,7 @@ const main = async () => {
     const legacy = await req('POST', '/lodge/bookings', {
         roomId: roomB.data.id, guestName: 'Old Ways', checkIn: day(50), checkOut: day(51),
     }, H);
-    const legacySale = await roomSale(roomB.data.productId, 'Old Ways', 'Room 102 · Old Ways');
+    const legacySale = await roomSale(roomB.data.productId, 'Old Ways', 'Room 102 · Old Ways', legacy.data.id);
     const legacySaleId = legacySale.data?.transactionId;
     const legacyIn = await req('POST', `/lodge/bookings/${legacy.data.id}/check-in`,
         { saleId: legacySaleId }, H);

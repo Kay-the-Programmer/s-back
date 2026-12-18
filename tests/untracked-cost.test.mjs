@@ -108,25 +108,36 @@ const main = async () => {
         const NSHIMA = nshima.data?.id;
         check('the dish is saved as made-to-order', nshima.data?.trackStock === false, `trackStock=${nshima.data?.trackStock}`);
 
-        // ── receiving: the beer becomes stock, the dish becomes a cost ─────
+        // ── a dish is not bought (item kinds, 2026-12-18) ──────────────────
+        // It used to be allowed onto an order and expensed on arrival. Now a
+        // dish cannot be ordered at all: what is bought is its ingredients
+        // (as stock of kind `ingredient`) or a kitchen expense. See
+        // tests/item-kinds.test.mjs for where that cost lands.
+        const dishPo = await req('POST', '/purchase-orders', {
+            supplierId: SUPPLIER_ID, supplierName: 'Soweto Market', status: 'ordered',
+            items: [{ productId: NSHIMA, productName: 'Beef Stew & Nshima', sku: 'N', quantity: 10, costPrice: 20, receivedQuantity: 0 }],
+            createdAt: new Date().toISOString(), orderedAt: new Date().toISOString(), shippingCost: 0, tax: 0,
+        }, H);
+        check('a dish cannot be put on a purchase order', dishPo.status === 409 && dishPo.data?.code === 'ITEM_NOT_PURCHASABLE',
+            `status=${dishPo.status}`);
+
+        // ── receiving: the beer becomes stock ──────────────────────────────
         const po = await req('POST', '/purchase-orders', {
             id: `new_${Date.now()}`, poNumber: 'PO-1', supplierId: SUPPLIER_ID, supplierName: 'Soweto Market', status: 'ordered',
             items: [
                 { productId: BEER, productName: 'Mosi Lager 375ml', sku: 'B', quantity: 10, costPrice: 18, receivedQuantity: 0 },
-                { productId: NSHIMA, productName: 'Beef Stew & Nshima', sku: 'N', quantity: 10, costPrice: 20, receivedQuantity: 0 },
             ],
             createdAt: new Date().toISOString(), orderedAt: new Date().toISOString(),
-            subtotal: 380, shippingCost: 0, tax: 0, total: 380,
+            subtotal: 180, shippingCost: 0, tax: 0, total: 180,
         }, H);
         const rcv = await req('POST', `/purchase-orders/${po.data?.id}/receive`, [
             { productId: BEER, quantity: 10 },
-            { productId: NSHIMA, quantity: 10 },
         ], H);
         check('the order is received', rcv.status === 200, `po=${po.status} receive=${rcv.status} ${JSON.stringify(rcv.data).slice(0, 140)}`);
 
         let acc = await accounts();
         check('only the beer is in Inventory (10 × 18)', near(bal(acc, 'inventory'), 180), `inventory=${bal(acc, 'inventory')}`);
-        check('the dish’s 200 is a cost on arrival, not an asset', near(bal(acc, 'cogs'), 200), `cogs=${bal(acc, 'cogs')}`);
+        check('nothing reaches cost of sales on receipt', near(bal(acc, 'cogs'), 0), `cogs=${bal(acc, 'cogs')}`);
         check('the beer’s stock went up to 10', (await stockOf(BEER)) === 10, `stock=${await stockOf(BEER)}`);
         check('the dish holds no stock to go up', (await stockOf(NSHIMA)) === 0, `stock=${await stockOf(NSHIMA)}`);
 
@@ -140,7 +151,7 @@ const main = async () => {
         check('the beer sells', beerSale.status === 201, `status=${beerSale.status}`);
         acc = await accounts();
         check('the beer relieves Inventory (180 − 18)', near(bal(acc, 'inventory'), 162), `inventory=${bal(acc, 'inventory')}`);
-        check('…and adds its 18 to cost of sales (200 + 18)', near(bal(acc, 'cogs'), 218), `cogs=${bal(acc, 'cogs')}`);
+        check('…and adds its 18 to cost of sales', near(bal(acc, 'cogs'), 18), `cogs=${bal(acc, 'cogs')}`);
         check('the beer’s stock came down to 9', (await stockOf(BEER)) === 9, `stock=${await stockOf(BEER)}`);
 
         // ── selling the dish: revenue yes, inventory no ────────────────────
@@ -153,7 +164,7 @@ const main = async () => {
         check('the dish sells', dishSale.status === 201, `status=${dishSale.status} ${JSON.stringify(dishSale.data).slice(0, 140)}`);
         acc = await accounts();
         check('the dish does not touch Inventory', near(bal(acc, 'inventory'), 162), `inventory=${bal(acc, 'inventory')}`);
-        check('…and does not post cost of sales a second time', near(bal(acc, 'cogs'), 218), `cogs=${bal(acc, 'cogs')}`);
+        check('…and posts no cost of sales of its own', near(bal(acc, 'cogs'), 18), `cogs=${bal(acc, 'cogs')}`);
         check('the dish’s revenue is recognised in full (30 + 90)', near(bal(acc, 'sales_revenue'), 120), `revenue=${bal(acc, 'sales_revenue')}`);
 
         // ── the one number every report reads ─────────────────────────────
@@ -182,7 +193,7 @@ const main = async () => {
         check('the balance sheet balances', st?.balanceSheet?.balanced === true, `diff=${st?.balanceSheet?.difference}`);
         check('the trial balance balances', st?.trialBalance?.balanced === true,
             `${st?.trialBalance?.totalDebit} / ${st?.trialBalance?.totalCredit}`);
-        check('the ledger’s cost of sales is the 218 really incurred', near(st?.profitAndLoss?.totalCogs, 218),
+        check('the ledger’s cost of sales is the 18 really incurred', near(st?.profitAndLoss?.totalCogs, 18),
             `cogs=${st?.profitAndLoss?.totalCogs}`);
 
         // ── the dashboard a shop actually looks at ────────────────────────

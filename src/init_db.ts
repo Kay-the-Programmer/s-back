@@ -1,6 +1,7 @@
 import db from './db_client';
 import bcrypt from 'bcryptjs';
 import initializeLodgeSchema from './init_lodge';
+import initializeItemKindSchema from './init_item_kinds';
 import initializeInventoryDepthSchema from './init_inventory_depth';
 import initializeQrOrderingSchema from './init_qr_ordering';
 import initializeAgentSchema from './init_agent';
@@ -2805,6 +2806,9 @@ async function initializeDatabase() {
         // (idempotent, additive, every constraint guarded).
         await initializeLodgeSchema(client);
         await initializeInventoryDepthSchema(client);
+        // Every product says what it is: stock, made to order, ingredient or
+        // room. After the lodge block because the backfill reads `rooms`.
+        await initializeItemKindSchema(client);
 
         // Switch Rooms ON for the shops that are already using it, so shipping
         // the opt-in takes nothing away: a store that said "lodge" at

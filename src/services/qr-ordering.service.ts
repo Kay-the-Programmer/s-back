@@ -517,9 +517,12 @@ export interface MenuSection {
  *
  * Written against the alias `p` on `products`.
  */
-const NOT_A_ROOM_NIGHT = `NOT EXISTS (
-            SELECT 1 FROM rooms r WHERE r.store_id = p.store_id AND r.product_id = p.id
-        )`;
+// By item kind (services/itemKind): only stock and made-to-order items may
+// reach a menu. That keeps out room nights AND ingredients — kitchen stock
+// that is cooked, not sold, which a bar's "serve the whole shelf" mode would
+// otherwise have offered by the kilo. The kind is kept in step with `rooms`
+// by the Rooms app, so this no longer needs to look at that table.
+const NOT_A_ROOM_NIGHT = `p.item_kind IN ('stock','made_to_order')`;
 
 /**
  * The menu a customer's phone shows.

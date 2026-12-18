@@ -12,6 +12,8 @@
 import express from 'express';
 import db from '../db_client';
 import { accountingService } from '../services/accounting.service';
+import { causesFor, HealthCause } from '../services/booksHealthCauses';
+import { moneyFormatter } from '../utils/storeMoney';
 
 const storeOf = (req: express.Request): string | undefined =>
     (req as any).tenant?.storeId || req.user?.currentStoreId;
@@ -73,8 +75,12 @@ export const getStatements = async (req: express.Request, res: express.Response)
         const line = (a: typeof accts[number], natural: number) => ({ id: a.id, number: a.number, name: a.name, subType: a.subType, amount: round2(natural) });
         const revenue = accts.filter(a => a.type === 'revenue').map(a => line(a, -a.periodNet)).filter(l => Math.abs(l.amount) >= 0.005);
         const expenses = accts.filter(a => a.type === 'expense').map(a => line(a, a.periodNet)).filter(l => Math.abs(l.amount) >= 0.005);
-        const cogs = expenses.filter(e => e.subType === 'cogs');
-        const operating = expenses.filter(e => e.subType !== 'cogs');
+        // Cost of sales is what was sold AND what the kitchen used to make
+        // it. Kitchen Cost sat under running costs before it existed as its
+        // own line, which made every restaurant's gross margin look perfect.
+        const COST_OF_SALES = new Set(['cogs', 'kitchen_cost']);
+        const cogs = expenses.filter(e => COST_OF_SALES.has(String(e.subType)));
+        const operating = expenses.filter(e => !COST_OF_SALES.has(String(e.subType)));
         const totalRevenue = round2(revenue.reduce((s, l) => s + l.amount, 0));
         const totalCogs = round2(cogs.reduce((s, l) => s + l.amount, 0));
         const totalOperating = round2(operating.reduce((s, l) => s + l.amount, 0));
@@ -133,72 +139,79 @@ export const getStatements = async (req: express.Request, res: express.Response)
  * VAT on sales by class (standard / zero / exempt), less VAT refunded, less VAT
  * paid on purchases (VAT Input) = VAT to pay.
  */
+/**
+ * The VAT position for [from, to] — shared by GET /accounting/tax-report and
+ * the `vat_due` metric, so the Books screen and every strip read one figure.
+ */
+export const computeVatReport = async (storeId: string, from: string, to: string) => {
+    const sales = await db.query(
+        `SELECT subtotal, discount, tax, tax_breakdown FROM sales
+          WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)
+            AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
+        [storeId, from, to],
+    );
+    const byClass = new Map<string, { taxClass: string; ratePct: number; net: number; tax: number }>();
+    for (const s of sales.rows) {
+        let rows: any = s.tax_breakdown;
+        if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = null; } }
+        if (Array.isArray(rows) && rows.length) {
+            for (const r of rows) {
+                const k = String(r.taxClass || 'standard');
+                const e = byClass.get(k) || { taxClass: k, ratePct: Number(r.ratePct) || 0, net: 0, tax: 0 };
+                e.net += Number(r.net) || 0;
+                e.tax += Number(r.tax) || 0;
+                if (k === 'standard') e.ratePct = Math.max(e.ratePct, Number(r.ratePct) || 0);
+                byClass.set(k, e);
+            }
+        } else {
+            // Older sales without a breakdown: all standard-rated.
+            const e = byClass.get('standard') || { taxClass: 'standard', ratePct: 0, net: 0, tax: 0 };
+            e.net += (Number(s.subtotal) || 0) - (Number(s.discount) || 0);
+            e.tax += Number(s.tax) || 0;
+            byClass.set('standard', e);
+        }
+    }
+    const order = ['standard', 'zero', 'exempt'];
+    const output = [...byClass.values()]
+        .map(e => ({ ...e, net: round2(e.net), tax: round2(e.tax) }))
+        .sort((a, b) => order.indexOf(a.taxClass) - order.indexOf(b.taxClass));
+    const outputTax = round2(output.reduce((s, e) => s + e.tax, 0));
+
+    const refunds = await db.query(
+        `SELECT COALESCE(SUM(tax_amount), 0) AS tax, COALESCE(SUM(subtotal_amount), 0) AS net
+           FROM returns WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)`,
+        [storeId, from, to],
+    );
+    const refundsTax = round2(refunds.rows[0].tax);
+    const refundsNet = round2(refunds.rows[0].net);
+
+    const input = await db.query(
+        `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
+           FROM journal_entry_lines l
+           JOIN journal_entries je ON je.id = l.journal_entry_id AND je.store_id = l.store_id
+           JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
+          WHERE l.store_id = $1 AND a.sub_type = 'vat_input'
+            AND je.date >= $2::date AND je.date < ($3::date + 1)`,
+        [storeId, from, to],
+    );
+    const inputTax = round2(input.rows[0].net);
+
+    return {
+        period: { from, to },
+        salesCount: sales.rowCount,
+        output, outputTax,
+        refundsTax, refundsNet,
+        inputTax,
+        netPayable: round2(outputTax - refundsTax - inputTax),
+    };
+};
+
 export const getTaxReport = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = storeOf(req);
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
         const { from, to } = periodOf(req);
-
-        const sales = await db.query(
-            `SELECT subtotal, discount, tax, tax_breakdown FROM sales
-              WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)
-                AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
-            [storeId, from, to],
-        );
-        const byClass = new Map<string, { taxClass: string; ratePct: number; net: number; tax: number }>();
-        for (const s of sales.rows) {
-            let rows: any = s.tax_breakdown;
-            if (typeof rows === 'string') { try { rows = JSON.parse(rows); } catch { rows = null; } }
-            if (Array.isArray(rows) && rows.length) {
-                for (const r of rows) {
-                    const k = String(r.taxClass || 'standard');
-                    const e = byClass.get(k) || { taxClass: k, ratePct: Number(r.ratePct) || 0, net: 0, tax: 0 };
-                    e.net += Number(r.net) || 0;
-                    e.tax += Number(r.tax) || 0;
-                    if (k === 'standard') e.ratePct = Math.max(e.ratePct, Number(r.ratePct) || 0);
-                    byClass.set(k, e);
-                }
-            } else {
-                // Older sales without a breakdown: all standard-rated.
-                const e = byClass.get('standard') || { taxClass: 'standard', ratePct: 0, net: 0, tax: 0 };
-                e.net += (Number(s.subtotal) || 0) - (Number(s.discount) || 0);
-                e.tax += Number(s.tax) || 0;
-                byClass.set('standard', e);
-            }
-        }
-        const order = ['standard', 'zero', 'exempt'];
-        const output = [...byClass.values()]
-            .map(e => ({ ...e, net: round2(e.net), tax: round2(e.tax) }))
-            .sort((a, b) => order.indexOf(a.taxClass) - order.indexOf(b.taxClass));
-        const outputTax = round2(output.reduce((s, e) => s + e.tax, 0));
-
-        const refunds = await db.query(
-            `SELECT COALESCE(SUM(tax_amount), 0) AS tax, COALESCE(SUM(subtotal_amount), 0) AS net
-               FROM returns WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)`,
-            [storeId, from, to],
-        );
-        const refundsTax = round2(refunds.rows[0].tax);
-        const refundsNet = round2(refunds.rows[0].net);
-
-        const input = await db.query(
-            `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
-               FROM journal_entry_lines l
-               JOIN journal_entries je ON je.id = l.journal_entry_id AND je.store_id = l.store_id
-               JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
-              WHERE l.store_id = $1 AND a.sub_type = 'vat_input'
-                AND je.date >= $2::date AND je.date < ($3::date + 1)`,
-            [storeId, from, to],
-        );
-        const inputTax = round2(input.rows[0].net);
-
-        res.json({
-            period: { from, to },
-            salesCount: sales.rowCount,
-            output, outputTax,
-            refundsTax, refundsNet,
-            inputTax,
-            netPayable: round2(outputTax - refundsTax - inputTax),
-        });
+        res.json(await computeVatReport(storeId, from, to));
     } catch (e: any) {
         console.error('getTaxReport failed:', e?.message);
         res.status(500).json({ message: 'Could not build the tax report.' });
@@ -228,7 +241,9 @@ export const getJournalPage = async (req: express.Request, res: express.Response
         }
         if (q) {
             params.push(`%${q}%`);
-            where.push(`je.description ILIKE $${params.length}`);
+            // An entry id (from a books-health link) finds that one entry.
+            params.push(q);
+            where.push(`(je.description ILIKE $${params.length - 1} OR je.id = $${params.length})`);
         }
         const whereSql = where.join(' AND ');
 
@@ -341,60 +356,78 @@ export const getTakings = async (req: express.Request, res: express.Response) =>
  * Do the books agree with the records behind them? Each control account is
  * compared with its own records; any gap is shown with what to do about it.
  */
+export const computeBooksHealth = async (storeId: string, opts: { withCauses?: boolean } = {}) => {
+    await accountingService.ensureCoreAccounts(storeId);
+
+    const gl = async (sub: string, creditNormal = false) => {
+        const r = await db.query(
+            `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
+               FROM journal_entry_lines l JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
+              WHERE l.store_id = $1 AND a.sub_type = $2`, [storeId, sub]);
+        const n = Number(r.rows[0].net) || 0;
+        return round2(creditNormal ? -n : n);
+    };
+    const one = async (sql: string) => round2(Number(Object.values((await db.query(sql, [storeId])).rows[0])[0]) || 0);
+
+    const checks = [
+        {
+            key: 'inventory', label: 'Stock value',
+            ledger: await gl('inventory'),
+            // Untracked items (room nights, made-to-order dishes) never enter
+            // the stock account, so their stock figure is not stock value.
+            records: await one(`SELECT COALESCE(SUM(stock * cost_price), 0) FROM products WHERE store_id = $1 AND status = 'active' AND track_stock IS NOT FALSE`),
+            hint: 'Stock was added or valued without a matching entry (for example before costs were set). Do a stock take, or post an opening-stock adjustment.',
+        },
+        {
+            key: 'receivables', label: 'Customers owe you',
+            ledger: await gl('accounts_receivable'),
+            records: await one(`SELECT COALESCE(SUM(account_balance), 0) FROM customers WHERE store_id = $1`),
+            hint: 'A customer balance was changed outside an invoice, payment or refund. Check recent manual entries.',
+        },
+        {
+            key: 'payables', label: 'You owe suppliers',
+            ledger: await gl('accounts_payable', true),
+            // What is really owed: an overpaid bill owes nothing (it does not
+            // owe a negative amount), so an overpayment shows as a difference
+            // here instead of quietly netting against other bills.
+            records: await one(`SELECT COALESCE(SUM(GREATEST(amount - amount_paid, 0)), 0) FROM supplier_invoices WHERE store_id = $1`),
+            hint: 'A bill paid more than once, or a bill from before 16 Nov 2026 still at the full order value. Void any duplicate payment; run the bill reconciliation for old bills.',
+        },
+        {
+            key: 'store_credit', label: 'Store credit held for customers',
+            ledger: await gl('store_credit_payable', true),
+            records: await one(`SELECT COALESCE(SUM(store_credit), 0) FROM customers WHERE store_id = $1`),
+            hint: 'Store credit was changed on a customer without a matching entry.',
+        },
+    ].map(c => ({ ...c, difference: round2(c.ledger - c.records), ok: Math.abs(c.ledger - c.records) < 0.01 }));
+
+    const unbalanced = Number((await db.query(
+        `SELECT COUNT(*) FROM (SELECT journal_entry_id FROM journal_entry_lines WHERE store_id = $1
+           GROUP BY journal_entry_id HAVING ABS(SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END)) > 0.01) x`,
+        [storeId])).rows[0].count) || 0;
+
+    // The records behind each flag, each with a link that opens it, so an
+    // owner can see WHY a check is off instead of just by how much.
+    const money = moneyFormatter((await db.query('SELECT currency FROM store_settings WHERE store_id = $1', [storeId])).rows[0]?.currency);
+    const withCauses = await Promise.all(checks.map(async c => ({
+        ...c,
+        causes: c.ok || opts.withCauses === false ? [] as HealthCause[] : await causesFor(storeId, c.key, money),
+    })));
+
+    return {
+        checks: withCauses,
+        unbalancedEntries: unbalanced,
+        unbalancedCauses: unbalanced > 0 && opts.withCauses !== false ? await causesFor(storeId, 'unbalanced', money) : [],
+        allOk: unbalanced === 0 && checks.every(c => c.ok),
+        lockedUntil: await accountingService.booksLockedUntil(storeId),
+    };
+};
+
 export const getBooksHealth = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = storeOf(req);
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
-        await accountingService.ensureCoreAccounts(storeId);
-
-        const gl = async (sub: string, creditNormal = false) => {
-            const r = await db.query(
-                `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
-                   FROM journal_entry_lines l JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
-                  WHERE l.store_id = $1 AND a.sub_type = $2`, [storeId, sub]);
-            const n = Number(r.rows[0].net) || 0;
-            return round2(creditNormal ? -n : n);
-        };
-        const one = async (sql: string) => round2(Number(Object.values((await db.query(sql, [storeId])).rows[0])[0]) || 0);
-
-        const checks = [
-            {
-                key: 'inventory', label: 'Stock value',
-                ledger: await gl('inventory'),
-                records: await one(`SELECT COALESCE(SUM(stock * cost_price), 0) FROM products WHERE store_id = $1 AND status = 'active'`),
-                hint: 'Stock was added or valued without a matching entry (for example before costs were set). Do a stock take, or post an opening-stock adjustment.',
-            },
-            {
-                key: 'receivables', label: 'Customers owe you',
-                ledger: await gl('accounts_receivable'),
-                records: await one(`SELECT COALESCE(SUM(account_balance), 0) FROM customers WHERE store_id = $1`),
-                hint: 'A customer balance was changed outside an invoice, payment or refund. Check recent manual entries.',
-            },
-            {
-                key: 'payables', label: 'You owe suppliers',
-                ledger: await gl('accounts_payable', true),
-                records: await one(`SELECT COALESCE(SUM(amount - amount_paid), 0) FROM supplier_invoices WHERE store_id = $1`),
-                hint: 'Supplier bills from before 16 Nov 2026 may still be at the full order value. Run the bill reconciliation.',
-            },
-            {
-                key: 'store_credit', label: 'Store credit held for customers',
-                ledger: await gl('store_credit_payable', true),
-                records: await one(`SELECT COALESCE(SUM(store_credit), 0) FROM customers WHERE store_id = $1`),
-                hint: 'Store credit was changed on a customer without a matching entry.',
-            },
-        ].map(c => ({ ...c, difference: round2(c.ledger - c.records), ok: Math.abs(c.ledger - c.records) < 0.01 }));
-
-        const unbalanced = Number((await db.query(
-            `SELECT COUNT(*) FROM (SELECT journal_entry_id FROM journal_entry_lines WHERE store_id = $1
-               GROUP BY journal_entry_id HAVING ABS(SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END)) > 0.01) x`,
-            [storeId])).rows[0].count) || 0;
-
-        res.json({
-            checks,
-            unbalancedEntries: unbalanced,
-            allOk: unbalanced === 0 && checks.every(c => c.ok),
-            lockedUntil: await accountingService.booksLockedUntil(storeId),
-        });
+        res.json(await computeBooksHealth(storeId));
     } catch (e: any) {
         console.error('getBooksHealth failed:', e?.message);
         res.status(500).json({ message: 'Could not check the books.' });

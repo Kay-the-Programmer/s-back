@@ -220,7 +220,7 @@ const insertItems = async (
     if (wanted.length === 0) return 0;
 
     const products = await client.query(
-        `SELECT id, name, sku, price, cost_price, unit_of_measure, tax_class, track_stock
+        `SELECT id, name, sku, price, cost_price, unit_of_measure, tax_class, track_stock, item_kind
            FROM products WHERE id = ANY($1::text[]) AND store_id = $2`,
         [wanted.map(w => w.productId), storeId],
     );
@@ -232,6 +232,11 @@ const insertItems = async (
         // An item that isn't in this store's catalog is skipped rather than
         // invented: there is no price we could honestly charge for it.
         if (!product) continue;
+        // Only what a table can order goes on its bill: never kitchen stock
+        // (ingredients are cooked, not sold) and never a room night (that is
+        // sold against a booking). Skipped like an unknown item, so a bill
+        // can still be settled at the till — where the sale would refuse it.
+        if (product.item_kind === 'ingredient' || product.item_kind === 'room') continue;
 
         // Repeat rounds merge into the existing line, so a table that orders
         // four more Mosis reads "6 × Mosi" and not six separate lines.

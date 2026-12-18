@@ -226,14 +226,22 @@ const ensureRoomTypeProduct = async (
           LIMIT 1`,
         [storeId, categoryId, roomType],
     );
-    if (existing.rowCount > 0) return existing.rows[0].id;
+    if (existing.rowCount > 0) {
+        // Whatever it was filed as before, the product a room charges through
+        // IS a room night from now on (services/itemKind).
+        await client.query(
+            `UPDATE products SET item_kind = 'room' WHERE id = $1 AND store_id = $2 AND item_kind <> 'room'`,
+            [existing.rows[0].id, storeId],
+        );
+        return existing.rows[0].id;
+    }
 
     const id = generateId('prod');
     await client.query(
         `INSERT INTO products
             (id, name, description, sku, category_id, price, cost_price, stock, unit_of_measure,
-             status, store_id, tax_class, track_stock)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'unit', 'active', $8, 'standard', FALSE)`,
+             status, store_id, tax_class, track_stock, item_kind)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'unit', 'active', $8, 'standard', FALSE, 'room')`,
         [
             id,
             roomType,
@@ -241,7 +249,9 @@ const ensureRoomTypeProduct = async (
             await freeRoomTypeSku(storeId, roomType, client),
             categoryId,
             rate,
-            costPrice ?? 0,
+            // A room night has no cost of sale: cleaning, laundry and
+            // amenities are running costs, recorded as expenses.
+            0,
             storeId,
         ],
     );
@@ -410,9 +420,7 @@ export const updateRoom = async (req: express.Request, res: express.Response) =>
         // The rate lives on the room, but the room-night product carries the
         // price the till would charge, so keep the type's list price in step
         // when the owner reprices the only room of that type.
-        if (costPrice !== null) {
-            await client.query('UPDATE products SET cost_price = $1 WHERE id = $2 AND store_id = $3', [costPrice, productId, storeId]);
-        }
+        // (A room night carries no cost price: see ensureRoomTypeProduct.)
 
         const result = await client.query(
             `UPDATE rooms

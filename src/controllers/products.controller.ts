@@ -7,6 +7,7 @@ import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { storageService } from '../services/storage.service';
 import { limitsForStore, withinLimit } from '../services/plan-limits';
+import { resolveKind, kindOf, rulesFor, isCounted, KIND_ERRORS, sendKindError, parseItemKind } from '../services/itemKind';
 import path from "path";
 import fs from "fs";
 
@@ -72,7 +73,7 @@ export const getProducts = async (req: express.Request, res: express.Response) =
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
-        const { name, sku, categoryId, supplierId, stockStatus, excludeRoomNights } = req.query as any;
+        const { name, sku, categoryId, supplierId, stockStatus, excludeRoomNights, kind } = req.query as any;
         const where: string[] = [];
         const params: any[] = [];
         // Enforce tenant boundary first
@@ -101,9 +102,12 @@ export const getProducts = async (req: express.Request, res: express.Response) =
          * stock list. The web keeps them, because its till does settle stays.
          */
         if (String(excludeRoomNights) === 'true') {
-            where.push(`NOT EXISTS (
-                SELECT 1 FROM rooms r WHERE r.store_id = p.store_id AND r.product_id = p.id
-            )`);
+            where.push(`item_kind <> 'room'`);
+        }
+        // `?kind=stock,ingredient` — only items of these kinds.
+        if (kind) {
+            const kinds = String(kind).split(',').map(k => parseItemKind(k)).filter(Boolean) as string[];
+            if (kinds.length) { params.push(kinds); where.push(`item_kind = ANY($${params.length}::text[])`); }
         }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
         // `isRoomNight` marks the products that exist only to charge a stay.
@@ -118,11 +122,7 @@ export const getProducts = async (req: express.Request, res: express.Response) =
         // The filters above name columns of `products` only, and the EXISTS
         // has its own scope, so they still resolve unqualified.
         const result = await db.query(
-            `SELECT p.*,
-                    EXISTS (
-                        SELECT 1 FROM rooms r
-                         WHERE r.store_id = p.store_id AND r.product_id = p.id
-                    ) AS is_room_night
+            `SELECT p.*, (p.item_kind = 'room') AS is_room_night
                FROM products p
              ${whereSql}
               ORDER BY p.name ASC`,
@@ -212,6 +212,13 @@ export const createProduct = async (req: express.Request, res: express.Response)
             return res.status(400).json({ message: 'Missing required field: name is required' });
         }
 
+        // What the item is decides which of the fields below mean anything.
+        // Rooms are the Rooms app's: they cannot be made here.
+        const resolved = resolveKind(req.body, null);
+        if ('error' in resolved) return sendKindError(res, resolved.error);
+        const kind = resolved.kind;
+        if (kind === 'room') return sendKindError(res, KIND_ERRORS.roomNotCreatable());
+
         // For new products, we only handle direct file uploads.
         const allImageUrls = await processImageUrls(files || []);
         // Handle null/undefined values properly with better validation
@@ -224,11 +231,12 @@ export const createProduct = async (req: express.Request, res: express.Response)
             supplierId: supplier_id?.trim() || null,
             price: price && price.toString().trim() ? parseFloat(price.toString()) : 0,
             costPrice: cost_price && cost_price.toString().trim() ? parseFloat(cost_price.toString()) : null,
-            stock: stock && stock.toString().trim() ? parseFloat(stock.toString()) : 0,
+            // Only a counted kind starts with stock; a dish has none to start with.
+            stock: isCounted(kind) && stock && stock.toString().trim() ? parseFloat(stock.toString()) : 0,
             imageUrls: allImageUrls,
             brand: brand?.trim() || '',
             status: status || 'active',
-            reorderPoint: reorder_point && reorder_point.toString().trim() ? parseInt(reorder_point.toString(), 10) : null,
+            reorderPoint: isCounted(kind) && reorder_point && reorder_point.toString().trim() ? parseInt(reorder_point.toString(), 10) : null,
             customAttributes: custom_attributes ?
                 (typeof custom_attributes === 'string' ? JSON.parse(custom_attributes) : custom_attributes) : {},
             unitOfMeasure: (unit_of_measure || unitOfMeasure || 'unit').toString().toLowerCase() === 'kg' ? 'kg' : 'unit',
@@ -260,8 +268,8 @@ export const createProduct = async (req: express.Request, res: express.Response)
         }
 
         const queryText = `
-            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock, sold_out)
-            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock, sold_out, item_kind)
+            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
             RETURNING *;
         `;
         const values = [
@@ -296,9 +304,12 @@ export const createProduct = async (req: express.Request, res: express.Response)
             // till must not refuse to sell them. Tracking stays ON unless the
             // caller says otherwise, which is what every product did before the
             // field existed. Sent as a string by the multipart product form.
-            parseTrackStock((req.body as any)?.trackStock ?? (req.body as any)?.track_stock),
+            // Kept equal to the kind by a trigger; written here so the row reads
+            // right even where that trigger does not exist yet.
+            isCounted(kind),
             // Nothing arrives on the menu already sold out.
             parseSoldOut((req.body as any)?.soldOut ?? (req.body as any)?.sold_out),
+            kind,
         ];
 
         console.log('Executing query with values:', values);
@@ -459,6 +470,17 @@ export const updateProduct = async (req: express.Request, res: express.Response)
         }
 
         const currentRow = currentProductResult.rows[0];
+
+        // A room night is the Rooms app's: its price is the room's rate, its
+        // name is the room type, and changing either here would make the
+        // till and the booking disagree about what a night costs.
+        const currentKind = kindOf(currentRow);
+        if (currentKind === 'room') return sendKindError(res, KIND_ERRORS.roomManaged(currentRow.name));
+        const resolved = resolveKind(body, currentKind);
+        if ('error' in resolved) return sendKindError(res, resolved.error);
+        const nextKind = resolved.kind;
+        if (nextKind === 'room') return sendKindError(res, KIND_ERRORS.roomNotCreatable());
+
         const oldStock = parseFloat(currentRow.stock || 0);
         const oldCost = parseFloat(currentRow.cost_price || 0);
         let lockedStock = oldStock;
@@ -516,7 +538,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 cost_price = $8, stock = $9, unit_of_measure = $10, image_urls = $11, brand = $12, status = $13, reorder_point = $14,
                 custom_attributes = $15, weight = $16, dimensions = $17, safety_stock = $18, variants = $19,
                 carton_price = $20, units_per_carton = $21, cartons_received = $22,
-                tax_class = $23, track_stock = $26, sold_out = $27
+                tax_class = $23, track_stock = $26, sold_out = $27, item_kind = $28
             WHERE id = $24 AND store_id = $25
             RETURNING *;
         `;
@@ -593,14 +615,15 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             // Omitted leaves tracking as it is: a partial update from the
             // desktop client or a price edit must not silently switch stock
             // control back on for a menu of made-to-order food.
-            track_stock === undefined || track_stock === null || track_stock === ''
-                ? currentRow.track_stock !== false
-                : parseTrackStock(track_stock),
+            // Follows the kind (see resolveKind): a partial update that says
+            // nothing about either leaves the product exactly as it was.
+            isCounted(nextKind),
             // Same rule: a price edit that says nothing about tonight's supply
             // leaves the dish exactly as the kitchen last set it.
             sold_out === undefined || sold_out === null || sold_out === ''
                 ? currentRow.sold_out === true
                 : parseSoldOut(sold_out),
+            nextKind,
         ];
 
         const client = await (db as any)._pool.connect();
@@ -617,6 +640,13 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 lockedStock = parseFloat(lockedRow.stock || 0);
                 lockedCost = parseFloat(lockedRow.cost_price || 0);
             }
+            // Counted -> uncounted with stock still on hand would make that
+            // stock vanish from the stock records while its value stays in
+            // Inventory. Checked under the lock, against the live count.
+            if (isCounted(currentKind) && !isCounted(nextKind) && lockedStock > 0) {
+                await client.query('ROLLBACK');
+                return sendKindError(res, KIND_ERRORS.kindHasStock(currentRow.name, lockedStock));
+            }
             const result = await client.query(queryText, values);
             if (result.rowCount === 0) {
                 await client.query('ROLLBACK');
@@ -627,7 +657,9 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             const newCost = parseFloat(updatedProduct.cost_price || 0);
             // An edit never changes the quantity (see the stock column above),
             // so the only value it can move is the cost of what is on hand.
-            const valueDiff = lockedStock * (newCost - lockedCost);
+            // A made-to-order item's cost is a plate-cost ESTIMATE with no stock
+            // behind it: changing it values nothing.
+            const valueDiff = isCounted(nextKind) ? lockedStock * (newCost - lockedCost) : 0;
 
             if (Math.abs(valueDiff) > 0.01) {
                 // Editing a product changes what its stock is worth only through
@@ -719,11 +751,12 @@ export const deleteProduct = async (req: express.Request, res: express.Response)
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
-        const productInfoResult = await db.query('SELECT name, sku FROM products WHERE id = $1 AND store_id = $2', [id, storeId]);
+        const productInfoResult = await db.query('SELECT name, sku, item_kind FROM products WHERE id = $1 AND store_id = $2', [id, storeId]);
         if (productInfoResult.rowCount === 0) {
             return res.status(404).json({ message: 'Product not found' });
         }
         const deletedProductInfo = productInfoResult.rows[0];
+        if (kindOf(deletedProductInfo) === 'room') return sendKindError(res, KIND_ERRORS.roomManaged(deletedProductInfo.name));
 
         // Check for associated sales or purchase orders
         const saleUse = await db.query('SELECT COUNT(*)::int AS count FROM sale_items WHERE product_id = $1', [id]);
@@ -751,12 +784,15 @@ export const archiveProduct = async (req: express.Request, res: express.Response
         if (!storeId) {
             return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
         }
-        const productResult = await db.query('SELECT status, name FROM products WHERE id = $1 AND store_id = $2', [id, storeId]);
+        const productResult = await db.query('SELECT status, name, item_kind FROM products WHERE id = $1 AND store_id = $2', [id, storeId]);
         if (productResult.rowCount === 0) {
             return res.status(404).json({ message: 'Product not found' });
         }
 
         const product = productResult.rows[0];
+        // A room is retired by archiving the ROOM, which also keeps the
+        // booking calendar honest about which rooms still exist.
+        if (kindOf(product) === 'room') return sendKindError(res, KIND_ERRORS.roomManaged(product.name));
 
         // Idempotency: clients can pass `targetStatus` in the body to set an
         // absolute state instead of relying on a toggle. This makes the call
@@ -822,6 +858,11 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
             return res.status(404).json({ message: 'Product not found' });
         }
         const product = productResult.rows[0];
+        const adjustKind = kindOf(product);
+        if (!rulesFor(adjustKind).stockAdjustable) {
+            await client.query('ROLLBACK');
+            return sendKindError(res, KIND_ERRORS.notCounted(product.name, adjustKind));
+        }
         const oldQuantity: number = Number(product.stock) || 0;
 
         let finalStock: number;
@@ -863,6 +904,8 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
         }
 
         const updateResult = await client.query('UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3 RETURNING *', [finalStock, id, storeId]);
+        // The kind travels with the row: an ingredient's shortfall was cooked,
+        // so it is Kitchen Cost rather than stock loss.
         await accountingService.recordStockAdjustment(updateResult.rows[0], oldQuantity, reason, client, storeId);
         await client.query('COMMIT');
 

@@ -523,6 +523,16 @@ export const updateSupplierInvoice = async (req: express.Request, res: express.R
             return res.status(400).json({ message: 'A bill needs an amount above zero.' });
         }
         const old = oldInvoiceRes.rows[0];
+        // A bill cannot be cut below what has already been paid on it: that
+        // would leave money out with nothing owed against it. Void the
+        // payment first if it was a mistake.
+        const paidCents = await billPaidCents(client, storeId, id);
+        if (Math.round(Number(amount) * 100) < paidCents) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                message: `${(paidCents / 100).toFixed(2)} has already been paid on this bill, so it cannot be less than that. Void a payment first if one was recorded by mistake.`,
+            });
+        }
         const debit = await billDebitAccount(client, storeId, purchaseOrderId, req.body?.debitAccountId || old.debit_account_id);
         if ('error' in debit) {
             await client.query('ROLLBACK');
@@ -539,10 +549,13 @@ export const updateSupplierInvoice = async (req: express.Request, res: express.R
         const updatedInvoice = toCamelCase(result.rows[0]);
 
         await accountingService.recordSupplierInvoice(updatedInvoice, client, storeId);
+        // The amount changed, so "paid" may have become "part paid" or back.
+        await refreshBillPaid(client, storeId, id);
+        const fresh = await billWithPayments(client, storeId, id);
 
         await client.query('COMMIT');
         auditService.log(req.user!, 'Supplier Invoice Updated', `Invoice #: ${invoiceNumber}`);
-        res.status(200).json(updatedInvoice);
+        res.status(200).json(fresh);
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error updating supplier invoice:', error);
@@ -552,69 +565,183 @@ export const updateSupplierInvoice = async (req: express.Request, res: express.R
         client.release();
     }
 };
+/** Cents paid on a bill: the sum of its payment rows (the rows are what the journal was posted from). */
+const billPaidCents = async (q: any, storeId: string, billId: string): Promise<number> => {
+    const r = await q.query(
+        'SELECT COALESCE(SUM(amount), 0) AS paid FROM supplier_payments WHERE supplier_invoice_id = $1 AND store_id = $2',
+        [billId, storeId],
+    );
+    return Math.round(Number(r.rows[0].paid) * 100);
+};
+
+const billStatus = (amountCents: number, paidCents: number): SupplierInvoice['status'] =>
+    amountCents > 0 && paidCents >= amountCents ? 'paid' : paidCents > 0 ? 'partially_paid' : 'unpaid';
+
+/**
+ * Re-derive a bill's amount_paid and status from its payment rows. The one
+ * way either column is written after a payment or a void, so the bill can
+ * never drift from its rows. The caller holds the bill row FOR UPDATE.
+ */
+const refreshBillPaid = async (q: any, storeId: string, billId: string) => {
+    const paid = await billPaidCents(q, storeId, billId);
+    const r = await q.query(
+        `UPDATE supplier_invoices
+            SET amount_paid = $1,
+                status = CASE WHEN amount > 0 AND $1 >= amount - 0.005 THEN 'paid'
+                              WHEN $1 > 0.005 THEN 'partially_paid' ELSE 'unpaid' END
+          WHERE id = $2 AND store_id = $3 RETURNING *`,
+        [paid / 100, billId, storeId],
+    );
+    return r.rows[0];
+};
+
+/** A supplier payment's fields, checked. Returns an error message, or the clean values. */
+const cleanSupplierPayment = (body: any): { error: string } | { amountCents: number; method: string; date: string; reference: string | null } => {
+    const amount = Number(body?.amount);
+    if (!Number.isFinite(amount) || Math.round(amount * 100) <= 0) return { error: 'Enter an amount above zero.' };
+    const method = typeof body?.method === 'string' ? body.method.trim() : '';
+    if (!method) return { error: 'Pick how the supplier was paid.' };
+    if (method.length > 50) return { error: 'That payment method name is too long.' };
+    const rawDate = body?.date || new Date().toISOString();
+    if (Number.isNaN(new Date(rawDate).getTime())) return { error: 'That payment date is not a valid date.' };
+    const reference = body?.reference == null || body.reference === '' ? null : String(body.reference).trim().slice(0, 100);
+    return { amountCents: Math.round(amount * 100), method, date: String(rawDate), reference };
+};
+
+/** The bill with its payment rows, as the list returns it. */
+const billWithPayments = async (q: any, storeId: string, billId: string) => {
+    const r = await q.query(
+        `SELECT si.*, COALESCE(json_agg(sp.* ORDER BY sp.date, sp.created_at) FILTER (WHERE sp.id IS NOT NULL), '[]') AS payments
+           FROM supplier_invoices si
+           LEFT JOIN supplier_payments sp ON sp.supplier_invoice_id = si.id AND sp.store_id = $1
+          WHERE si.id = $2 AND si.store_id = $1
+          GROUP BY si.id`,
+        [storeId, billId],
+    );
+    return r.rows[0] ? toCamelCase(r.rows[0]) : null;
+};
+
+/** A unique-index hit on journal_entries.source_line_id: this payment is already booked. */
+const isDuplicateBooking = (e: any) => e?.code === '23505' && String(e?.constraint || e?.message || '').includes('source_line');
+
 export const recordSupplierPayment = async (req: express.Request, res: express.Response) => {
     const { id: invoiceId } = req.params;
-    const paymentData: Omit<SupplierPayment, 'id'> = req.body;
+    const clean = cleanSupplierPayment(req.body);
+    if ('error' in clean) return res.status(400).json({ message: clean.error });
+    const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
+    if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
+
     const client = await (db as any)._pool.connect();
-
     try {
-        const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
-        if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
-
         await client.query('BEGIN');
 
-        const invoiceRes = await client.query('SELECT * FROM supplier_invoices WHERE id = $1 AND store_id = $2', [invoiceId, storeId]);
+        // FOR UPDATE: a second payment on this bill waits here until the first
+        // commits, then sees it. Without the lock two payments sent together
+        // both read "nothing paid yet" and both went through.
+        const invoiceRes = await client.query('SELECT * FROM supplier_invoices WHERE id = $1 AND store_id = $2 FOR UPDATE', [invoiceId, storeId]);
         if (invoiceRes.rowCount === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: 'Invoice not found' });
         }
-
         const invoice = toCamelCase(invoiceRes.rows[0]);
 
-        // Work in cents to avoid floating point rounding errors
-        const amountCents = Math.round(invoice.amount * 100);
-        const paidCents = Math.round(invoice.amountPaid * 100);
-        const remainingCents = Math.max(0, amountCents - paidCents);
-        const paymentCents = Math.round(paymentData.amount * 100);
+        // In cents, from the payment rows rather than the stored running total.
+        const amountCents = Math.round(Number(invoice.amount) * 100);
+        const paidCents = await billPaidCents(client, storeId, invoiceId);
+        const remainingCents = amountCents - paidCents;
 
-        // Block payments when invoice is already fully paid
         if (remainingCents <= 0) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ message: 'Invoice is already fully paid. No additional payments are allowed.' });
+            return res.status(409).json({
+                message: remainingCents < 0
+                    ? `This bill is already overpaid by ${(-remainingCents / 100).toFixed(2)}. Void the extra payment instead of adding another.`
+                    : 'Invoice is already fully paid. No additional payments are allowed.',
+            });
         }
-        // Prevent overpayments beyond the remaining balance
-        if (paymentCents > remainingCents) {
+        if (clean.amountCents > remainingCents) {
             await client.query('ROLLBACK');
             return res.status(400).json({ message: `Payment exceeds remaining balance. Remaining due is ${(remainingCents / 100).toFixed(2)}.` });
         }
 
-        const newPaidCents = paidCents + paymentCents;
-        const newStatus: SupplierInvoice['status'] = newPaidCents >= amountCents ? 'paid' : 'partially_paid';
-        const newAmountPaid = newPaidCents / 100;
         const paymentId = generateId('spay');
-
+        const amount = clean.amountCents / 100;
         await client.query(
             'INSERT INTO supplier_payments (id, supplier_invoice_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-            [paymentId, invoiceId, paymentData.date, paymentData.amount, paymentData.method, paymentData.reference, storeId]
+            [paymentId, invoiceId, clean.date, amount, clean.method, clean.reference, storeId]
         );
-
-        await client.query(
-            'UPDATE supplier_invoices SET amount_paid = $1, status = $2 WHERE id = $3 AND store_id = $4',
-            [newAmountPaid, newStatus, invoiceId, storeId]
-        );
-
-        // Record the financial transaction in the journal
-        await accountingService.recordSupplierPayment(invoice, { ...paymentData, id: paymentId }, client, storeId);
+        await refreshBillPaid(client, storeId, invoiceId);
+        await accountingService.recordSupplierPayment(invoice, { id: paymentId, date: clean.date, amount, method: clean.method, reference: clean.reference ?? undefined }, client, storeId);
+        const updated = await billWithPayments(client, storeId, invoiceId);
 
         await client.query('COMMIT');
 
-        auditService.log(req.user!, 'Supplier Payment Recorded', `For Invoice ID: ${invoiceId}, Amount: ${paymentData.amount.toFixed(2)}`);
-        res.status(200).json({ ...invoice, amountPaid: newAmountPaid, status: newStatus });
+        auditService.log(req.user!, 'Supplier Payment Recorded', `For Invoice ID: ${invoiceId}, Amount: ${amount.toFixed(2)}`);
+        res.status(200).json(updated);
     } catch (error) {
         await client.query('ROLLBACK');
         if (sendIfBooksLocked(res, error)) return;
+        if (isDuplicateBooking(error)) return res.status(409).json({ message: 'This payment is already recorded.' });
         console.error('Error recording supplier payment:', error);
         res.status(500).json({ message: 'Error recording supplier payment' });
+    } finally {
+        client.release();
+    }
+};
+
+/**
+ * POST /accounting/supplier-invoices/:id/payments/:paymentId/void { reason? }
+ *
+ * Take back a payment recorded by mistake (a duplicate, the wrong bill, the
+ * wrong amount). The row goes, the journal is reversed to the same accounts,
+ * and the bill's paid and status are re-derived. The audit log keeps who did
+ * it and why; the original journal and its reversal both stay in the books.
+ */
+export const voidSupplierPayment = async (req: express.Request, res: express.Response) => {
+    const { id: invoiceId, paymentId } = req.params;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
+    const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
+    if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
+
+    const client = await (db as any)._pool.connect();
+    try {
+        await client.query('BEGIN');
+        const invoiceRes = await client.query('SELECT * FROM supplier_invoices WHERE id = $1 AND store_id = $2 FOR UPDATE', [invoiceId, storeId]);
+        if (invoiceRes.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ message: 'Invoice not found' });
+        }
+        const payRes = await client.query(
+            'SELECT * FROM supplier_payments WHERE id = $1 AND supplier_invoice_id = $2 AND store_id = $3 FOR UPDATE',
+            [paymentId, invoiceId, storeId],
+        );
+        if (payRes.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ message: 'That payment is not on this bill (it may already be voided).' });
+        }
+        const invoice = toCamelCase(invoiceRes.rows[0]);
+        const payment = payRes.rows[0];
+
+        await accountingService.voidSupplierPayment(
+            { id: invoice.id, invoiceNumber: invoice.invoiceNumber },
+            { id: payment.id, amount: Number(payment.amount), method: payment.method },
+            reason, client, storeId,
+        );
+        await client.query('DELETE FROM supplier_payments WHERE id = $1 AND store_id = $2', [paymentId, storeId]);
+        await refreshBillPaid(client, storeId, invoiceId);
+        const updated = await billWithPayments(client, storeId, invoiceId);
+
+        await client.query('COMMIT');
+        auditService.log(
+            req.user!, 'Supplier Payment Voided',
+            `Invoice ${invoice.invoiceNumber}: voided ${Number(payment.amount).toFixed(2)} ${payment.method} paid ${String(payment.date).slice(0, 10)}${payment.reference ? ` ref ${payment.reference}` : ''}${reason ? ` — ${reason}` : ''}`,
+        );
+        res.status(200).json(updated);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        if (sendIfBooksLocked(res, error)) return;
+        if (isDuplicateBooking(error)) return res.status(409).json({ message: 'This payment was already voided.' });
+        console.error('Error voiding supplier payment:', error);
+        res.status(500).json({ message: 'Error voiding supplier payment' });
     } finally {
         client.release();
     }
@@ -628,11 +755,9 @@ export const recordSupplierPayment = async (req: express.Request, res: express.R
  */
 export const paySupplier = async (req: express.Request, res: express.Response) => {
     const { supplierId } = req.params;
-    const amount = Math.round(Number(req.body?.amount) * 100);
-    const method = String(req.body?.method || 'Cash');
-    const date = req.body?.date || new Date().toISOString();
-    const reference = req.body?.reference || null;
-    if (!(amount > 0)) return res.status(400).json({ message: 'Enter an amount to pay.' });
+    const clean = cleanSupplierPayment({ method: 'Cash', ...req.body });
+    if ('error' in clean) return res.status(400).json({ message: clean.error });
+    const { amountCents: amount, method, date, reference } = clean;
 
     const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
     if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
@@ -646,7 +771,11 @@ export const paySupplier = async (req: express.Request, res: express.Response) =
               FOR UPDATE`,
             [storeId, supplierId],
         )).rows.map(toCamelCase);
-        const owedCents = bills.reduce((s: number, b: any) => s + Math.round(Number(b.amount) * 100) - Math.round(Number(b.amountPaid || 0) * 100), 0);
+        // What each bill has had paid, from its payment rows (read under the lock).
+        for (const b of bills) b.paidCents = await billPaidCents(client, storeId, b.id);
+        const open = bills.filter((b: any) => Math.round(Number(b.amount) * 100) - b.paidCents > 0);
+        bills.length = 0; bills.push(...open);
+        const owedCents = bills.reduce((s: number, b: any) => s + Math.round(Number(b.amount) * 100) - b.paidCents, 0);
         if (!bills.length) { await client.query('ROLLBACK'); return res.status(400).json({ message: 'Nothing is owed to this supplier.' }); }
         if (amount > owedCents) {
             await client.query('ROLLBACK');
@@ -658,18 +787,16 @@ export const paySupplier = async (req: express.Request, res: express.Response) =
         for (const bill of bills) {
             if (left <= 0) break;
             const total = Math.round(Number(bill.amount) * 100);
-            const paid = Math.round(Number(bill.amountPaid || 0) * 100);
-            const take = Math.min(left, total - paid);
+            const take = Math.min(left, total - bill.paidCents);
             left -= take;
-            const newPaid = paid + take;
-            const status = newPaid >= total ? 'paid' : 'partially_paid';
+            const status = billStatus(total, bill.paidCents + take);
             const paymentId = generateId('spay');
             await client.query(
                 'INSERT INTO supplier_payments (id, supplier_invoice_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
                 [paymentId, bill.id, date, take / 100, method, reference, storeId],
             );
-            await client.query('UPDATE supplier_invoices SET amount_paid = $1, status = $2 WHERE id = $3 AND store_id = $4', [newPaid / 100, status, bill.id, storeId]);
-            await accountingService.recordSupplierPayment(bill, { id: paymentId, supplierInvoiceId: bill.id, date, amount: take / 100, method, reference } as any, client, storeId);
+            await refreshBillPaid(client, storeId, bill.id);
+            await accountingService.recordSupplierPayment(bill, { id: paymentId, date, amount: take / 100, method, reference: reference ?? undefined }, client, storeId);
             applied.push({ invoiceId: bill.id, invoiceNumber: bill.invoiceNumber, amount: take / 100, status });
         }
         await client.query('COMMIT');

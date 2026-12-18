@@ -19,6 +19,31 @@ import { roleHasPermission, Role } from '../auth/rbac';
 const canSeeMoney = (req: express.Request): boolean =>
     roleHasPermission(req.user?.role as Role | undefined, 'reports:dashboard');
 
+/**
+ * How sure a product line's cost is, by item kind (services/itemKind):
+ *  actual   — a stock item: the cost really left Inventory.
+ *  estimate — a dish with a plate cost on every line sold: margin is an estimate.
+ *  partial  — a dish sold partly without a plate cost: estimate covers some lines.
+ *  unknown  — a dish with no plate cost at all: its margin is NOT 100%, it is unknown.
+ *  none     — a room night: no cost of sale exists; income only.
+ */
+type CostBasis = 'actual' | 'estimate' | 'partial' | 'unknown' | 'none';
+const costBasisOf = (r: any): { itemKind: string; costBasis: CostBasis; estimatedCost: number | null; estimatedProfit: number | null } => {
+    const kind = r.item_kind || 'stock';
+    if (kind === 'room') return { itemKind: kind, costBasis: 'none', estimatedCost: null, estimatedProfit: null };
+    if (kind !== 'made_to_order') return { itemKind: kind, costBasis: 'actual', estimatedCost: null, estimatedProfit: null };
+    const missing = parseInt(r.lines_without_estimate, 10) || 0;
+    const est = r.est_cost === null || r.est_cost === undefined ? null : parseFloat(r.est_cost);
+    if (est === null) return { itemKind: kind, costBasis: 'unknown', estimatedCost: null, estimatedProfit: null };
+    const revenue = parseFloat(r.revenue) || 0;
+    return {
+        itemKind: kind,
+        costBasis: missing > 0 ? 'partial' : 'estimate',
+        estimatedCost: Math.round(est * 100) / 100,
+        estimatedProfit: Math.round((revenue - est) * 100) / 100,
+    };
+};
+
 export const getDashboardData = async (req: express.Request, res: express.Response) => {
     const { startDate, endDate, channel } = req.query as { startDate: string, endDate: string, channel?: string };
     if (!startDate || !endDate) {
@@ -651,7 +676,13 @@ export const getProductSales = async (req: express.Request, res: express.Respons
                    SUM(${lineRevenue}) as revenue,
                    SUM(${lineCost}) as cost,
                    SUM(${lineRevenue}) - SUM(${lineCost}) as profit,
-                   COUNT(DISTINCT s.transaction_id) as transaction_count
+                   COUNT(DISTINCT s.transaction_id) as transaction_count,
+                   p.item_kind,
+                   -- A dish's plate cost, as recorded on each line: an
+                   -- estimate, never posted. Lines sold with no plate cost
+                   -- are counted so the margin can say it is partial.
+                   SUM(si.est_cost_at_sale * si.quantity) as est_cost,
+                   COUNT(*) FILTER (WHERE si.est_cost_at_sale IS NULL) as lines_without_estimate
             FROM sale_items si
             JOIN products p ON si.product_id = p.id AND p.store_id = $3
             LEFT JOIN categories c ON p.category_id = c.id
@@ -660,7 +691,7 @@ export const getProductSales = async (req: express.Request, res: express.Respons
               AND s.fulfillment_status IS DISTINCT FROM 'cancelled'
               AND s.store_id = $3 AND si.store_id = $3
               ${extra}
-            GROUP BY p.id, p.name, p.sku, c.name
+            GROUP BY p.id, p.name, p.sku, c.name, p.item_kind
             HAVING SUM(si.quantity) > 0
             ORDER BY ${sortBy} ${sortOrder}, p.name ASC
         `;
@@ -712,6 +743,7 @@ export const getProductSales = async (req: express.Request, res: express.Respons
             cost: parseFloat(r.cost) || 0,
             profit: parseFloat(r.profit) || 0,
             transactionCount: parseInt(r.transaction_count, 10) || 0,
+            ...costBasisOf(r),
         }));
 
         // A product returned in this period but not sold in it still belongs on
@@ -732,6 +764,10 @@ export const getProductSales = async (req: express.Request, res: express.Respons
                 cost: 0,
                 profit: 0,
                 transactionCount: 0,
+                itemKind: 'stock',
+                costBasis: 'actual' as CostBasis,
+                estimatedCost: null,
+                estimatedProfit: null,
             });
         }
 

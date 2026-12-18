@@ -3,6 +3,7 @@ import db from '../db_client';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { toCamelCase } from '../utils/helpers';
+import { kindOf } from '../services/itemKind';
 
 const getActiveSessionWithItems = async (storeId: string) => {
     const sessionRes = await db.query("SELECT * FROM stock_takes WHERE status = 'active' AND store_id = $1 LIMIT 1", [storeId]);
@@ -44,7 +45,9 @@ export const startStockTake = async (req: express.Request, res: express.Response
         const startTime = new Date().toISOString();
         await db.query("INSERT INTO stock_takes (id, start_time, status, store_id) VALUES ($1, $2, 'active', $3)", [id, startTime, storeId]);
 
-        const products = await db.query("SELECT id, name, sku, stock FROM products WHERE (status = 'active' OR status IS NULL) AND store_id = $1", [storeId]);
+        // Only what holds a count goes on the sheet: dishes and rooms have
+        // nothing to count, and a zero against them is noise to wade through.
+        const products = await db.query("SELECT id, name, sku, stock FROM products WHERE (status = 'active' OR status IS NULL) AND store_id = $1 AND item_kind IN ('stock','ingredient')", [storeId]);
         for (const p of products.rows) {
             await db.query(
                 "INSERT INTO stock_take_items (stock_take_id, product_id, name, sku, expected, counted, store_id) VALUES ($1, $2, $3, $4, $5, NULL, $6)",
@@ -123,6 +126,8 @@ export const finalizeStockTake = async (req: express.Request, res: express.Respo
         await client.query('BEGIN');
 
         let totalAdjustmentValue = 0;
+        // What the count found missing from kitchen stock was cooked, not lost.
+        let kitchenUsageValue = 0;
 
         for (const item of session.items) {
             // session.items are raw DB rows — snake_case column names.
@@ -134,15 +139,20 @@ export const finalizeStockTake = async (req: express.Request, res: express.Respo
             // and posted their cost; measuring against the old snapshot
             // booked those same units a second time, as shrinkage.
             const productRes = await client.query(
-                "SELECT stock, cost_price FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE",
+                "SELECT stock, cost_price, item_kind, track_stock FROM products WHERE id = $1 AND store_id = $2 FOR UPDATE",
                 [productId, storeId],
             );
             if (!productRes.rowCount) continue;
             const live = Number(productRes.rows[0].stock) || 0;
             const counted = Number(item.counted);
             if (counted === live) continue;
+            const kind = kindOf(productRes.rows[0]);
+            // An item that holds no count (a dish, a room) on an old sheet is
+            // skipped: writing a number onto it would invent stock.
+            if (kind !== 'stock' && kind !== 'ingredient') continue;
             const costPrice = parseFloat(productRes.rows[0].cost_price || 0);
-            totalAdjustmentValue += (counted - live) * costPrice;
+            if (kind === 'ingredient') kitchenUsageValue += (counted - live) * costPrice;
+            else totalAdjustmentValue += (counted - live) * costPrice;
             await client.query("UPDATE products SET stock = $1 WHERE id = $2 AND store_id = $3", [counted, productId, storeId]);
         }
 
@@ -155,6 +165,15 @@ export const finalizeStockTake = async (req: express.Request, res: express.Respo
                 `Stock take adjustment (Session: ${session.id})`,
                 client,
                 storeId
+            );
+        }
+        if (Math.abs(kitchenUsageValue) > 0.01) {
+            await accountingService.recordConsolidatedStockAdjustment(
+                kitchenUsageValue,
+                `Kitchen usage from stock take (Session: ${session.id})`,
+                client,
+                storeId,
+                'kitchen_cost',
             );
         }
 

@@ -1,0 +1,707 @@
+import { moneyFormatter } from '../utils/storeMoney';
+/**
+ * THE metrics layer — every summary number any client shows is defined here.
+ * --------------------------------------------------------------------------
+ * Before this, 13 surfaces computed their own figures and drifted apart (see
+ * DASHBOARD_METRICS_AUDIT.md at the repo root): five low-stock rules, three
+ * margin formulas, refunds dated by the sale on one screen and by the return
+ * on the next, CRM spend including tax and cancelled sales, UTC days in the
+ * assistant. Now each figure is one entry in `METRICS`, built on the shared
+ * fragments in utils/revenue and services/reorder, and the web, Android and
+ * Windows clients only render what `GET /metrics` returns.
+ *
+ * Gating happens once, here, per metric:
+ *   1. permission — the caller's role must hold every permission listed;
+ *   2. plan       — `module`, when set, must be on the shop's tier;
+ *   3. app switch — lodge metrics need Rooms switched on, bar metrics need
+ *                   hospitality mode.
+ * A metric that fails a gate is simply absent from the response (named in
+ * `withheld`), so a client cannot show a number the role may not see.
+ *
+ * "Needs attention" is part of the definition, not the UI: a metric may say
+ * that its current value asks for an action, and the home screen's attention
+ * feed is the list of those.
+ */
+import db from '../db_client';
+import { Permission, Role, roleHasPermission } from '../auth/rbac';
+import { isModuleEnabled } from './entitlements.service';
+import { MODULES } from './plans';
+import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_COST, LINE_QUANTITY } from '../utils/revenue';
+import { lowStockSql } from './reorder';
+import { getDayStartHour } from '../utils/dayStart';
+import { ResolvedPeriod, resolvePeriod, tradingToday } from './metricsPeriod';
+import { computeBooksHealth, computeVatReport } from '../controllers/books.controller';
+
+export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books';
+export type MetricFormat = 'money' | 'count' | 'pct' | 'number';
+export type MetricTone = 'neutral' | 'good' | 'warn' | 'danger';
+
+export interface AttentionItem {
+    key: string;
+    severity: 'info' | 'warn' | 'danger';
+    message: string;
+    href?: string;
+}
+
+export interface MetricValue {
+    key: string;
+    label: string;
+    format: MetricFormat;
+    value: number;
+    /** Comparison value for the previous window, when the metric is periodic. */
+    prev?: number | null;
+    /** % change vs prev; null when there is no baseline. */
+    deltaPct?: number | null;
+    /** Whether "up" is good for this number (false for e.g. refunds). */
+    upIsGood?: boolean;
+    note?: string;
+    tone: MetricTone;
+    /** Web route of the filtered list this number stands for. */
+    href?: string;
+    series?: { label: string; value: number }[];
+    items?: { id: string; name: string; value: number; units?: number }[];
+    attention?: AttentionItem | null;
+}
+
+/** The context one request's metrics share — and its memoised queries. */
+export interface MetricContext {
+    storeId: string;
+    role: Role;
+    period: ResolvedPeriod;
+    dayStartHour: number;
+    settings: { lowStockThreshold: number; businessMode: string; lodgeEnabled: boolean };
+    /** An amount in the shop's own currency, for notes and attention messages ("K50.00"). */
+    money: (v: number) => string;
+    memo: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+}
+
+type Computed = Omit<MetricValue, 'key' | 'label' | 'format' | 'tone'> & { tone?: MetricTone };
+
+interface MetricDef {
+    key: string;
+    label: string;
+    format: MetricFormat;
+    scopes: MetricScope[];
+    requires: Permission[];
+    module?: string;
+    app?: 'lodge' | 'hospitality';
+    compute: (ctx: MetricContext) => Promise<Computed>;
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+const n = (v: unknown): number => {
+    const x = Number(v);
+    return Number.isFinite(x) ? x : 0;
+};
+const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
+const q1 = async (sql: string, params: unknown[]) => (await db.query(sql, params)).rows[0] || {};
+
+const deltaPct = (cur: number, prev: number): number | null =>
+    prev > 0 ? round2(((cur - prev) / prev) * 100) : null;
+
+const periodic = (ctx: MetricContext, cur: number, prev: number) => ctx.period.comparable
+    ? { prev: round2(prev), deltaPct: deltaPct(cur, prev) }
+    : { prev: null, deltaPct: null };
+
+/** How long without a purchase before a customer counts as lapsing. ONE rule. */
+export const LAPSING_DAYS = 60;
+/** How long in stock without a sale before stock counts as dead. */
+export const DEAD_STOCK_DAYS = 60;
+
+/**
+ * Revenue, orders, refunds and cost of sales for a window — the platform
+ * definition (utils/revenue): accrual, ex-tax, net of discount, cancelled
+ * excluded, refunds and restocked cost dated by the RETURN. Identical to
+ * /reports/dashboard, so the home screen and Reports always agree.
+ */
+const salesTotals = (ctx: MetricContext, start: string, end: string) =>
+    ctx.memo(`sales:${start}:${end}`, async () => {
+        const p = [ctx.storeId, start, end];
+        const [sales, cogs, reversed, refunds] = await Promise.all([
+            q1(`SELECT COALESCE(SUM(${SALE_REVENUE}), 0) AS revenue, COUNT(*)::int AS orders
+                  FROM sales s WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
+            q1(`SELECT COALESCE(SUM(${LINE_COST}), 0) AS cogs, COUNT(*) FILTER (WHERE si.cost_at_sale IS NULL)::int AS uncosted
+                  FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
+                 WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
+            q1(`SELECT COALESCE(SUM(si.cost_at_sale * ri.quantity), 0) AS reversed
+                  FROM return_items ri
+                  JOIN returns r ON r.id = ri.return_id AND r.store_id = ri.store_id
+                  JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = r.store_id
+                 WHERE r.store_id = $1 AND r.timestamp >= $2 AND r.timestamp < $3 AND ri.add_to_stock = true`, p),
+            q1(`SELECT COALESCE(SUM(subtotal_amount), 0) AS refunds FROM returns
+                 WHERE store_id = $1 AND timestamp >= $2 AND timestamp < $3`, p),
+        ]);
+        const gross = n(sales.revenue);
+        const refundsTotal = n(refunds.refunds);
+        const revenue = gross - refundsTotal;
+        const cost = n(cogs.cogs) - n(reversed.reversed);
+        return {
+            revenue: round2(revenue),
+            grossRevenue: round2(gross),
+            refunds: round2(refundsTotal),
+            orders: n(sales.orders),
+            cogs: round2(cost),
+            grossProfit: round2(revenue - cost),
+            uncostedLines: n(cogs.uncosted),
+        };
+    });
+
+const current = (ctx: MetricContext) => salesTotals(ctx, ctx.period.start, ctx.period.end);
+const previous = (ctx: MetricContext) => ctx.period.comparable
+    ? salesTotals(ctx, ctx.period.prevStart, ctx.period.prevEnd)
+    : Promise.resolve({ revenue: 0, grossRevenue: 0, refunds: 0, orders: 0, cogs: 0, grossProfit: 0, uncostedLines: 0 });
+
+const stockCounts = (ctx: MetricContext) => ctx.memo('stock', async () => {
+    const r = await q1(
+        // "Running low" and "Out of stock" are exclusive — each matches the
+        // stock chip of the same name in the inventory list it opens.
+        `SELECT COUNT(*) FILTER (WHERE ${lowStockSql('p', '$2')} AND p.stock > 0)::int AS low,
+                COUNT(*) FILTER (WHERE ${lowStockSql('p', '$2')} AND p.stock <= 0)::int AS out,
+                COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)) FILTER (WHERE p.status = 'active'), 0) AS value_cost,
+                COALESCE(SUM(p.stock * COALESCE(p.price, 0)) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE), 0) AS value_retail,
+                COUNT(*) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE AND COALESCE(p.cost_price, 0) = 0)::int AS missing_cost
+           FROM products p WHERE p.store_id = $1`,
+        [ctx.storeId, ctx.settings.lowStockThreshold],
+    );
+    return { low: n(r.low), out: n(r.out), valueCost: round2(n(r.value_cost)), valueRetail: round2(n(r.value_retail)), missingCost: n(r.missing_cost) };
+});
+
+/** Trend buckets that match the window: hours for a day, days, weeks, months. */
+const trendSeries = async (ctx: MetricContext) => {
+    const { start, end } = ctx.period;
+    const spanDays = (Date.parse(end) - Date.parse(start)) / 86400_000;
+    const unit = spanDays <= 1.5 ? 'hour' : spanDays <= 35 ? 'day' : spanDays <= 190 ? 'week' : 'month';
+    const tz = process.env.BUSINESS_TZ || process.env.AUTOMATION_TZ || 'Africa/Lusaka';
+    // Bucket in the shop's local time, shifted by the trading-day start.
+    const shifted = `(s.timestamp AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours'`;
+    const shiftedR = `(r.timestamp AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours'`;
+    const [sales, refunds] = await Promise.all([
+        db.query(
+            `SELECT date_trunc('${unit}', ${shifted}) AS b, COALESCE(SUM(${SALE_REVENUE}), 0) AS v
+               FROM sales s WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}
+              GROUP BY 1`, [ctx.storeId, start, end]),
+        db.query(
+            `SELECT date_trunc('${unit}', ${shiftedR}) AS b, COALESCE(SUM(r.subtotal_amount), 0) AS v
+               FROM returns r WHERE r.store_id = $1 AND r.timestamp >= $2 AND r.timestamp < $3
+              GROUP BY 1`, [ctx.storeId, start, end]),
+    ]);
+    const key = (d: Date) => d.toISOString().slice(0, unit === 'hour' ? 13 : 10);
+    const byBucket = new Map<string, number>();
+    for (const r of sales.rows) byBucket.set(key(new Date(r.b)), (byBucket.get(key(new Date(r.b))) || 0) + n(r.v));
+    for (const r of refunds.rows) byBucket.set(key(new Date(r.b)), (byBucket.get(key(new Date(r.b))) || 0) - n(r.v));
+
+    // Walk the buckets so empty ones show as zero rather than vanishing.
+    const out: { label: string; value: number }[] = [];
+    const firstLocal = (await q1(`SELECT date_trunc('${unit}', ($1::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AS b,
+                                         ($2::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours' AS e`, [start, end]));
+    let cur = new Date(firstLocal.b);
+    const last = new Date(firstLocal.e);
+    const step = (d: Date) => {
+        const x = new Date(d);
+        if (unit === 'hour') x.setUTCHours(x.getUTCHours() + 1);
+        else if (unit === 'day') x.setUTCDate(x.getUTCDate() + 1);
+        else if (unit === 'week') x.setUTCDate(x.getUTCDate() + 7);
+        else x.setUTCMonth(x.getUTCMonth() + 1);
+        return x;
+    };
+    // Node reads `timestamp without time zone` as local-to-the-server; our
+    // containers run UTC, so the getUTC* parts are the shop's wall clock.
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const label = (d: Date) => unit === 'hour' ? `${String(d.getUTCHours()).padStart(2, '0')}:00`
+        : unit === 'month' ? MONTHS[d.getUTCMonth()]
+        : spanDays <= 8 ? DAYS[d.getUTCDay()] : `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+    let guard = 0;
+    while (cur < last && guard++ < 400) {
+        out.push({ label: label(cur), value: round2(byBucket.get(key(cur)) || 0) });
+        cur = step(cur);
+    }
+    // Hours: fold to 3-hour blocks so a day reads at a glance.
+    if (unit === 'hour' && out.length > 12) {
+        const folded: typeof out = [];
+        for (let i = 0; i < out.length; i += 3) {
+            folded.push({ label: out[i].label, value: round2(out.slice(i, i + 3).reduce((a, b) => a + b.value, 0)) });
+        }
+        return folded;
+    }
+    return out;
+};
+
+/* --------------------------------------------------------------- catalogue */
+
+const MONEY_READERS: Permission[] = ['reports:dashboard'];
+
+export const METRICS: MetricDef[] = [
+    /* ---- money, for the owner's home screen and Reports ---- */
+    {
+        key: 'revenue', label: 'Sales', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return {
+                value: c.revenue, ...periodic(ctx, c.revenue, p.revenue), upIsGood: true,
+                note: c.refunds > 0 ? `after ${ctx.money(c.refunds)} refunded` : 'before tax, after discounts',
+                href: '/pos/history',
+            };
+        },
+    },
+    {
+        key: 'orders', label: 'Sales made', format: 'count', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return { value: c.orders, ...periodic(ctx, c.orders, p.orders), upIsGood: true, href: '/pos/history' };
+        },
+    },
+    {
+        key: 'aov', label: 'Average sale', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            const cur = c.orders ? c.revenue / c.orders : 0;
+            const prev = p.orders ? p.revenue / p.orders : 0;
+            return { value: round2(cur), ...periodic(ctx, cur, prev), upIsGood: true };
+        },
+    },
+    {
+        key: 'gross_profit', label: 'Gross profit', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return {
+                value: c.grossProfit, ...periodic(ctx, c.grossProfit, p.grossProfit), upIsGood: true,
+                note: c.uncostedLines > 0 ? `${c.uncostedLines} item${c.uncostedLines === 1 ? '' : 's'} sold with no cost recorded` : 'sales less cost of goods',
+            };
+        },
+    },
+    {
+        key: 'margin_pct', label: 'Gross margin', format: 'pct', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            const pct = (t: { revenue: number; grossProfit: number }) => (t.revenue > 0 ? (t.grossProfit / t.revenue) * 100 : 0);
+            const cur = round2(pct(c));
+            return {
+                value: cur,
+                ...(ctx.period.comparable ? { prev: round2(pct(p)), deltaPct: p.revenue > 0 ? round2(cur - pct(p)) : null } : { prev: null, deltaPct: null }),
+                upIsGood: true,
+                note: 'of sales kept after cost of goods',
+            };
+        },
+    },
+    {
+        key: 'revenue_trend', label: 'Sales over time', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const series = await trendSeries(ctx);
+            return { value: round2(series.reduce((a, b) => a + b.value, 0)), series };
+        },
+    },
+    {
+        key: 'top_products', label: 'Best sellers', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const r = await db.query(
+                `SELECT si.product_id AS id, MAX(p.name) AS name,
+                        SUM(${LINE_QUANTITY}) AS units, SUM(${LINE_REVENUE}) AS revenue
+                   FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
+                   LEFT JOIN products p ON p.id = si.product_id
+                  WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}
+                  GROUP BY si.product_id ORDER BY revenue DESC NULLS LAST LIMIT 5`,
+                [ctx.storeId, ctx.period.start, ctx.period.end],
+            );
+            const items = r.rows.map((x: any) => ({ id: String(x.id ?? x.name), name: x.name || 'Item', value: round2(n(x.revenue)), units: round2(n(x.units)) }));
+            return { value: items.length, items, href: '/dash/products' };
+        },
+    },
+    {
+        key: 'new_customers', label: 'New customers', format: 'count', scopes: ['home', 'crm'], requires: ['customers:read'],
+        async compute(ctx) {
+            const p = [ctx.storeId, ctx.period.start, ctx.period.end];
+            const cur = await q1(`SELECT COUNT(*)::int AS c FROM customers WHERE store_id = $1 AND created_at >= $2 AND created_at < $3`, p);
+            const prev = ctx.period.comparable
+                ? await q1(`SELECT COUNT(*)::int AS c FROM customers WHERE store_id = $1 AND created_at >= $2 AND created_at < $3`, [ctx.storeId, ctx.period.prevStart, ctx.period.prevEnd])
+                : { c: 0 };
+            return { value: n(cur.c), ...periodic(ctx, n(cur.c), n(prev.c)), upIsGood: true, href: '/crm/customers' };
+        },
+    },
+
+    /* ---- stock ---- */
+    {
+        key: 'low_stock', label: 'Running low', format: 'count', scopes: ['home', 'inventory', 'procure'], requires: ['inventory:read'],
+        async compute(ctx) {
+            const s = await stockCounts(ctx);
+            return {
+                value: s.low, tone: s.low > 0 ? 'warn' : 'good', href: '/inv/items?filter=low',
+                note: s.out > 0 ? `plus ${s.out} already out` : 'at or below reorder point',
+                attention: s.low > 0 ? { key: 'low_stock', severity: 'warn', message: `${s.low} item${s.low === 1 ? ' is' : 's are'} running low`, href: '/inv/items?filter=low' } : null,
+            };
+        },
+    },
+    {
+        key: 'out_of_stock', label: 'Out of stock', format: 'count', scopes: ['home', 'inventory'], requires: ['inventory:read'],
+        async compute(ctx) {
+            const s = await stockCounts(ctx);
+            return {
+                value: s.out, tone: s.out > 0 ? 'danger' : 'good', href: '/inv/items?filter=out',
+                attention: s.out > 0 ? { key: 'out_of_stock', severity: 'danger', message: `${s.out} item${s.out === 1 ? ' is' : 's are'} out of stock`, href: '/inv/items?filter=out' } : null,
+            };
+        },
+    },
+    {
+        key: 'dead_stock', label: 'Not selling', format: 'count', scopes: ['inventory'], requires: ['inventory:read'],
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COUNT(*)::int AS c, COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)), 0) AS v
+                   FROM products p
+                  WHERE p.store_id = $1 AND p.status = 'active' AND p.track_stock IS NOT FALSE AND p.stock > 0
+                    AND COALESCE(p.created_at, NOW() - INTERVAL '1 year') < NOW() - ($2 || ' days')::interval
+                    AND NOT EXISTS (
+                        SELECT 1 FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
+                         WHERE si.product_id = p.id AND s.store_id = $1 AND ${NOT_CANCELLED}
+                           AND s.timestamp >= NOW() - ($2 || ' days')::interval)`,
+                [ctx.storeId, String(DEAD_STOCK_DAYS)],
+            );
+            const canSeeCost = roleHasPermission(ctx.role, 'reports:dashboard');
+            return {
+                value: n(r.c), tone: n(r.c) > 0 ? 'warn' : 'neutral', href: '/inv/autopilot',
+                note: `no sale in ${DEAD_STOCK_DAYS} days${canSeeCost && n(r.v) > 0 ? ` · ${ctx.money(n(r.v))} at cost` : ''}`,
+            };
+        },
+    },
+    {
+        key: 'stock_value', label: 'Stock value', format: 'money', scopes: ['home', 'inventory'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const s = await stockCounts(ctx);
+            return {
+                value: s.valueCost, href: '/inv/items',
+                note: s.missingCost > 0 ? `at cost · ${s.missingCost} item${s.missingCost === 1 ? '' : 's'} have no cost` : 'at cost',
+                tone: s.missingCost > 0 ? 'warn' : 'neutral',
+                attention: s.missingCost > 0 ? { key: 'stock_value', severity: 'info', message: `${s.missingCost} item${s.missingCost === 1 ? ' has' : 's have'} no cost price, so profit is overstated`, href: '/inv/items' } : null,
+            };
+        },
+    },
+
+    /* ---- buying ---- */
+    {
+        key: 'payables', label: 'You owe suppliers', format: 'money', scopes: ['procure', 'books'], requires: ['suppliers:manage'],
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COALESCE(SUM(GREATEST(amount - COALESCE(amount_paid, 0), 0)), 0) AS owed, COUNT(*)::int AS c
+                   FROM supplier_invoices WHERE store_id = $1 AND status IS DISTINCT FROM 'paid' AND amount - COALESCE(amount_paid, 0) > 0`,
+                [ctx.storeId],
+            );
+            return { value: round2(n(r.owed)), note: `${n(r.c)} unpaid bill${n(r.c) === 1 ? '' : 's'}`, href: '/books#ap_management' };
+        },
+    },
+    {
+        key: 'overdue_bills', label: 'Overdue bills', format: 'money', scopes: ['home', 'procure', 'books'], requires: ['suppliers:manage'],
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COALESCE(SUM(GREATEST(amount - COALESCE(amount_paid, 0), 0)), 0) AS owed, COUNT(*)::int AS c
+                   FROM supplier_invoices
+                  WHERE store_id = $1 AND status IS DISTINCT FROM 'paid' AND amount - COALESCE(amount_paid, 0) > 0
+                    AND (status = 'overdue' OR due_date < CURRENT_DATE)`,
+                [ctx.storeId],
+            );
+            const c = n(r.c);
+            return {
+                value: round2(n(r.owed)), tone: c > 0 ? 'danger' : 'good', note: `${c} bill${c === 1 ? '' : 's'} past due`, href: '/books#ap_management',
+                attention: c > 0 ? { key: 'overdue_bills', severity: 'danger', message: `${c} supplier bill${c === 1 ? ' is' : 's are'} overdue`, href: '/books#ap_management' } : null,
+            };
+        },
+    },
+    {
+        key: 'open_orders', label: 'Orders on the way', format: 'count', scopes: ['procure'], requires: ['purchasing:manage'],
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COUNT(*)::int AS c, COALESCE(SUM(total), 0) AS v FROM purchase_orders
+                  WHERE store_id = $1 AND status IN ('ordered', 'partially_received')`,
+                [ctx.storeId],
+            );
+            return { value: n(r.c), note: `${ctx.money(n(r.v))} ordered`, href: '/procure/orders' };
+        },
+    },
+
+    /* ---- customers ---- */
+    {
+        key: 'customers', label: 'Customers', format: 'count', scopes: ['crm'], requires: ['customers:read'],
+        async compute(ctx) {
+            const r = await q1(`SELECT COUNT(*)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
+            return { value: n(r.c), href: '/crm/customers' };
+        },
+    },
+    {
+        key: 'lapsing_customers', label: 'Lapsing customers', format: 'count', scopes: ['home', 'crm'], requires: ['customers:read'],
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COUNT(*)::int AS c FROM (
+                    SELECT s.customer_id FROM sales s
+                     WHERE s.store_id = $1 AND s.customer_id IS NOT NULL AND ${NOT_CANCELLED}
+                     GROUP BY s.customer_id
+                    HAVING MAX(s.timestamp) < NOW() - ($2 || ' days')::interval) x`,
+                [ctx.storeId, String(LAPSING_DAYS)],
+            );
+            const c = n(r.c);
+            return {
+                value: c, tone: c > 0 ? 'warn' : 'good', note: `no visit in ${LAPSING_DAYS}+ days`, href: '/crm/customers?filter=lapsing',
+                attention: c > 0 ? { key: 'lapsing_customers', severity: 'info', message: `${c} regular${c === 1 ? " hasn't" : "s haven't"} been back in ${LAPSING_DAYS} days`, href: '/crm/customers?filter=lapsing' } : null,
+            };
+        },
+    },
+    {
+        key: 'receivables', label: 'Customers owe you', format: 'money', scopes: ['crm', 'books'], requires: ['customers:manage'],
+        async compute(ctx) {
+            const r = await q1(`SELECT COALESCE(SUM(account_balance), 0) AS v, COUNT(*) FILTER (WHERE account_balance > 0)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
+            return { value: round2(n(r.v)), note: `${n(r.c)} customer${n(r.c) === 1 ? '' : 's'} on account`, href: '/books#ar_management' };
+        },
+    },
+
+    /* ---- rooms ---- */
+    {
+        key: 'occupied_tonight', label: 'Occupied tonight', format: 'count', scopes: ['home', 'lodge'], requires: ['bookings:operate'],
+        module: MODULES.LODGE, app: 'lodge',
+        async compute(ctx) {
+            const today = tradingToday(ctx.dayStartHour);
+            const r = await q1(
+                `SELECT (SELECT COUNT(*)::int FROM room_bookings WHERE store_id = $1 AND status = 'checked_in'
+                           AND check_in <= $2::date AND check_out > $2::date) AS occ,
+                        (SELECT COUNT(*)::int FROM rooms WHERE store_id = $1 AND status = 'active') AS rooms`,
+                [ctx.storeId, today],
+            );
+            return { value: n(r.occ), note: `of ${n(r.rooms)} room${n(r.rooms) === 1 ? '' : 's'}`, href: '/lodge/bookings' };
+        },
+    },
+    {
+        key: 'arrivals_today', label: 'Arriving today', format: 'count', scopes: ['home', 'lodge'], requires: ['bookings:operate'],
+        module: MODULES.LODGE, app: 'lodge',
+        async compute(ctx) {
+            const today = tradingToday(ctx.dayStartHour);
+            const r = await q1(`SELECT COUNT(*)::int AS c FROM room_bookings WHERE store_id = $1 AND status = 'reserved' AND check_in <= $2::date AND check_out > $2::date`, [ctx.storeId, today]);
+            const c = n(r.c);
+            return {
+                value: c, tone: c > 0 ? 'warn' : 'neutral', href: '/lodge/bookings',
+                note: 'still to check in',
+                attention: c > 0 ? { key: 'arrivals_today', severity: 'info', message: `${c} guest${c === 1 ? '' : 's'} still to check in today`, href: '/lodge/bookings' } : null,
+            };
+        },
+    },
+    {
+        key: 'departures_today', label: 'Leaving today', format: 'count', scopes: ['lodge'], requires: ['bookings:operate'],
+        module: MODULES.LODGE, app: 'lodge',
+        async compute(ctx) {
+            const today = tradingToday(ctx.dayStartHour);
+            const r = await q1(`SELECT COUNT(*)::int AS c FROM room_bookings WHERE store_id = $1 AND status = 'checked_in' AND check_out <= $2::date`, [ctx.storeId, today]);
+            return { value: n(r.c), note: 'still to check out', href: '/lodge/bookings' };
+        },
+    },
+    {
+        key: 'unpaid_stays', label: 'Unpaid stays', format: 'count', scopes: ['home', 'lodge'], requires: ['bookings:operate'],
+        module: MODULES.LODGE, app: 'lodge',
+        async compute(ctx) {
+            const r = await q1(`SELECT COUNT(*)::int AS c, COALESCE(SUM(rate * GREATEST(check_out - check_in, 1)), 0) AS v
+                                  FROM room_bookings WHERE store_id = $1 AND status = 'checked_in' AND sale_id IS NULL`, [ctx.storeId]);
+            const c = n(r.c);
+            return {
+                value: c, tone: c > 0 ? 'danger' : 'good', href: '/lodge/bookings',
+                note: c > 0 ? `${ctx.money(n(r.v))} to collect` : 'every guest has paid',
+                attention: c > 0 ? { key: 'unpaid_stays', severity: 'warn', message: `${c} guest${c === 1 ? ' is' : 's are'} staying without having paid`, href: '/lodge/bookings' } : null,
+            };
+        },
+    },
+    {
+        key: 'occupancy_pct', label: 'Occupancy', format: 'pct', scopes: ['lodge'], requires: MONEY_READERS,
+        module: MODULES.LODGE, app: 'lodge',
+        async compute(ctx) {
+            const { startDay, endDay } = ctx.period;
+            const r = await q1(
+                `SELECT COALESCE(SUM(GREATEST(0, LEAST(b.check_out, ($3::date + 1)) - GREATEST(b.check_in, $2::date))), 0)::int AS nights,
+                        (SELECT COUNT(*)::int FROM rooms WHERE store_id = $1 AND status = 'active') AS rooms
+                   FROM room_bookings b
+                  WHERE b.store_id = $1 AND b.status IN ('checked_in','checked_out')
+                    AND b.check_in <= ($3::date + 1) AND b.check_out > $2::date`,
+                [ctx.storeId, startDay, endDay],
+            );
+            const days = Math.max(1, Math.round((Date.parse(endDay) - Date.parse(startDay)) / 86400_000) + 1);
+            const available = n(r.rooms) * days;
+            return { value: available > 0 ? round2((n(r.nights) / available) * 100) : 0, note: `${n(r.nights)} of ${available} room-nights`, href: '/lodge/revenue' };
+        },
+    },
+
+    /* ---- bar / restaurant ---- */
+    {
+        key: 'open_bills', label: 'Open bills', format: 'count', scopes: ['home', 'bar'], requires: ['tabs:operate'],
+        app: 'hospitality',
+        async compute(ctx) {
+            const r = await q1(
+                `SELECT COUNT(DISTINCT t.id)::int AS c, COALESCE(SUM(i.price * i.quantity), 0) AS v
+                   FROM open_tabs t LEFT JOIN open_tab_items i ON i.tab_id = t.id
+                  WHERE t.store_id = $1 AND t.status IN ('open','settling')`,
+                [ctx.storeId],
+            );
+            return { value: n(r.c), note: `${ctx.money(n(r.v))} still to settle`, href: '/pos/bills' };
+        },
+    },
+    {
+        key: 'pending_orders', label: 'New QR orders', format: 'count', scopes: ['home', 'bar'], requires: ['tabs:operate'],
+        async compute(ctx) {
+            const r = await q1(`SELECT COUNT(*)::int AS c FROM customer_orders WHERE store_id = $1 AND status = 'pending'`, [ctx.storeId]);
+            const c = n(r.c);
+            return {
+                value: c, tone: c > 0 ? 'danger' : 'good', note: c > 0 ? 'waiting to be accepted' : 'nothing waiting', href: '/pos/orders',
+                attention: c > 0 ? { key: 'pending_orders', severity: 'danger', message: `${c} QR order${c === 1 ? ' is' : 's are'} waiting to be accepted`, href: '/pos/orders' } : null,
+            };
+        },
+    },
+    {
+        key: 'top_seller_today', label: 'Top seller today', format: 'count', scopes: ['bar'], requires: ['sales:read'],
+        app: 'hospitality',
+        async compute(ctx) {
+            const day = resolvePeriod({ preset: 'today' }, ctx.dayStartHour);
+            const r = await q1(
+                `SELECT MAX(p.name) AS name, SUM(${LINE_QUANTITY}) AS units
+                   FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
+                   LEFT JOIN products p ON p.id = si.product_id
+                  WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}
+                  GROUP BY si.product_id ORDER BY units DESC LIMIT 1`,
+                [ctx.storeId, day.start, day.end],
+            );
+            return { value: round2(n(r.units)), note: r.name ? `sold of ${r.name}` : 'nothing sold yet today', href: '/dash/products' };
+        },
+    },
+
+    /* ---- books ---- */
+    {
+        key: 'vat_due', label: 'VAT due this month', format: 'money', scopes: ['home', 'books'], requires: ['accounting:manage'],
+        module: MODULES.BOOKS,
+        async compute(ctx) {
+            const today = tradingToday(ctx.dayStartHour);
+            const vat = await computeVatReport(ctx.storeId, today.slice(0, 8) + '01', today);
+            return { value: vat.netPayable, note: 'output less input, month to date', href: '/books#taxes:this_month' };
+        },
+    },
+    {
+        key: 'books_warnings', label: 'Books to check', format: 'count', scopes: ['home', 'books'], requires: ['accounting:manage'],
+        module: MODULES.BOOKS,
+        async compute(ctx) {
+            const h = await computeBooksHealth(ctx.storeId, { withCauses: false });
+            const failing = h.checks.filter((c: any) => !c.ok);
+            const c = failing.length + (h.unbalancedEntries > 0 ? 1 : 0);
+            // Name what is off and by how much, and open the health card where
+            // each flag lists the records behind it ("see why").
+            const parts: string[] = failing.map((f: any) => `${f.label} off by ${ctx.money(Math.abs(f.difference))}`)
+                .concat(h.unbalancedEntries > 0 ? [`${h.unbalancedEntries} unbalanced entr${h.unbalancedEntries === 1 ? 'y' : 'ies'}`] : []);
+            const href = '/books#overview:health';
+            return {
+                value: c, tone: c > 0 ? 'warn' : 'good', href,
+                note: c > 0 ? parts.join(' · ') : 'books agree with records',
+                attention: c > 0 ? {
+                    key: 'books_warnings', severity: 'warn', href,
+                    message: c === 1 ? `Books: ${parts[0]} — see why` : `Books disagree with your records in ${c} places — see why`,
+                } : null,
+            };
+        },
+    },
+];
+
+export const METRIC_KEYS = METRICS.map(m => m.key);
+
+/* ----------------------------------------------------------------- runner */
+
+export interface MetricsRequest {
+    storeId: string;
+    role: Role;
+    keys?: string[];
+    scope?: MetricScope;
+    preset?: unknown;
+    startDate?: unknown;
+    endDate?: unknown;
+    withAttention?: boolean;
+    now?: number;
+}
+
+export interface MetricsResponse {
+    period: ResolvedPeriod;
+    metrics: Record<string, MetricValue>;
+    attention: AttentionItem[];
+    /** Keys asked for but not served: no permission, not on the plan, app off, or failed. */
+    withheld: { key: string; reason: 'permission' | 'plan' | 'app' | 'error' | 'unknown' }[];
+    /** Which apps are switched on for this shop — so a client can lay out the home screen. */
+    apps: { lodge: boolean; hospitality: boolean; books: boolean };
+}
+
+const SEVERITY_ORDER = { danger: 0, warn: 1, info: 2 } as const;
+
+export const computeMetrics = async (req: MetricsRequest): Promise<MetricsResponse> => {
+    const settingsRow = (await db.query(
+        `SELECT low_stock_threshold, business_mode, lodge_enabled, currency FROM store_settings WHERE store_id = $1`,
+        [req.storeId],
+    )).rows[0] || {};
+    const dayStartHour = await getDayStartHour(req.storeId);
+    const period = resolvePeriod({ preset: req.preset, startDate: req.startDate, endDate: req.endDate }, dayStartHour, req.now);
+
+    const cache = new Map<string, Promise<unknown>>();
+    const ctx: MetricContext = {
+        storeId: req.storeId,
+        role: req.role,
+        period,
+        dayStartHour,
+        settings: {
+            lowStockThreshold: n(settingsRow.low_stock_threshold),
+            businessMode: settingsRow.business_mode || 'retail',
+            lodgeEnabled: !!settingsRow.lodge_enabled,
+        },
+        money: moneyFormatter(settingsRow.currency),
+        memo: <T>(key: string, fn: () => Promise<T>) => {
+            if (!cache.has(key)) cache.set(key, fn());
+            return cache.get(key) as Promise<T>;
+        },
+    };
+
+    const isSuper = req.role === 'superadmin';
+    const moduleOn = new Map<string, boolean>();
+    const hasModule = async (m: string) => {
+        if (isSuper) return true;
+        if (!moduleOn.has(m)) moduleOn.set(m, await isModuleEnabled(req.storeId, m));
+        return moduleOn.get(m)!;
+    };
+    const apps = {
+        lodge: ctx.settings.lodgeEnabled && await hasModule(MODULES.LODGE),
+        hospitality: ctx.settings.businessMode === 'hospitality',
+        books: await hasModule(MODULES.BOOKS),
+    };
+
+    const wanted = req.keys?.length
+        ? req.keys
+        : METRICS.filter(m => m.scopes.includes(req.scope || 'home')).map(m => m.key);
+
+    const withheld: MetricsResponse['withheld'] = [];
+    const runnable: MetricDef[] = [];
+    for (const key of wanted) {
+        const def = METRICS.find(m => m.key === key);
+        if (!def) { withheld.push({ key, reason: 'unknown' }); continue; }
+        if (!def.requires.every(p => roleHasPermission(req.role, p))) { withheld.push({ key, reason: 'permission' }); continue; }
+        if (def.module && !(await hasModule(def.module))) { withheld.push({ key, reason: 'plan' }); continue; }
+        if (def.app === 'lodge' && !apps.lodge) { withheld.push({ key, reason: 'app' }); continue; }
+        if (def.app === 'hospitality' && !apps.hospitality) { withheld.push({ key, reason: 'app' }); continue; }
+        runnable.push(def);
+    }
+
+    const metrics: Record<string, MetricValue> = {};
+    await Promise.all(runnable.map(async def => {
+        try {
+            const v = await def.compute(ctx);
+            metrics[def.key] = { key: def.key, label: def.label, format: def.format, tone: 'neutral', ...v } as MetricValue;
+        } catch (e: any) {
+            console.error(`[metrics] ${def.key} failed:`, e?.message);
+            withheld.push({ key: def.key, reason: 'error' });
+        }
+    }));
+
+    const attention = req.withAttention
+        ? Object.values(metrics)
+            .map(m => m.attention)
+            .filter((a): a is AttentionItem => !!a)
+            .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
+        : [];
+
+    // Keep the response in the catalogue's order, so every client lays out alike.
+    const ordered: Record<string, MetricValue> = {};
+    for (const def of METRICS) if (metrics[def.key]) ordered[def.key] = metrics[def.key];
+
+    return { period, metrics: ordered, attention, withheld, apps };
+};

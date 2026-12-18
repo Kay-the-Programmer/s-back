@@ -2,7 +2,7 @@ import express from 'express';
 import {
     getAccounts, createAccount, updateAccount, deleteAccount, adjustAccountBalance,
     getJournalEntries, createManualJournalEntry,
-    getSupplierInvoices, createSupplierInvoice, updateSupplierInvoice, recordSupplierPayment, paySupplier,
+    getSupplierInvoices, createSupplierInvoice, updateSupplierInvoice, recordSupplierPayment, voidSupplierPayment, paySupplier,
     getFinancialOverview
 } from '../controllers/accounting.controller';
 import { protect, adminOnly } from '../middleware/auth.middleware';
@@ -197,6 +197,8 @@ router.route('/supplier-invoices/:id')
  *           type: string
  */
 router.post('/supplier-invoices/:id/payments', books, recordSupplierPayment);
+// Take back a payment recorded by mistake (reverses its journal, re-derives the bill).
+router.post('/supplier-invoices/:id/payments/:paymentId/void', books, voidSupplierPayment);
 router.post('/suppliers/:supplierId/payments', books, paySupplier);
 
 export default router;

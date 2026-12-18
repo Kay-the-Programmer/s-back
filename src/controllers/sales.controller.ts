@@ -5,6 +5,7 @@ import { queueSaleForZra } from '../services/zra/enqueueSale';
 import db from '../db_client';
 import { Sale, Payment } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
+import { kindOf, KIND_ERRORS, sendKindError, KindError } from '../services/itemKind';
 import { auditService } from '../services/audit.service';
 import { findOpenSessionId } from '../services/cash-session.service';
 import { computeTax, toTaxClass } from '../services/tax';
@@ -316,6 +317,44 @@ const markdownBelowCatalogue = async (cart: any[], storeId: string): Promise<num
     return round2(shortfall);
 };
 
+/**
+ * What a sale may not contain, by item kind.
+ *
+ *  - An INGREDIENT is kitchen stock: it is cooked, not sold. Selling one would
+ *    take it out of stock as a sale, so its cost would leave Inventory as goods
+ *    sold and its usage would vanish from Kitchen Cost.
+ *  - A ROOM NIGHT is sold only against a booking. Rung up on its own, the money
+ *    came in but no night was held and the room never showed as occupied —
+ *    the till and the Rooms calendar disagreeing about the same guest. The
+ *    booking must be live, for this room type, and not already paid by some
+ *    other sale (a retry of THIS sale is let through).
+ */
+const saleKindProblem = async (cart: any[], bookingId: unknown, transactionId: string, storeId: string): Promise<KindError | null> => {
+    const ids = [...new Set(cart.map(l => String(l?.productId || '')).filter(Boolean))];
+    if (!ids.length) return null;
+    const rows = (await db.query(
+        'SELECT id, name, item_kind, track_stock FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
+        [storeId, ids],
+    )).rows;
+    for (const row of rows) {
+        const kind = kindOf(row);
+        if (kind === 'ingredient') return KIND_ERRORS.notSellable(row.name);
+        if (kind !== 'room') continue;
+        if (typeof bookingId !== 'string' || !bookingId.trim()) return KIND_ERRORS.roomNeedsBooking(row.name);
+        const booking = (await db.query(
+            `SELECT b.product_id, b.status, b.sale_id, r.product_id AS room_product_id
+               FROM room_bookings b LEFT JOIN rooms r ON r.id = b.room_id AND r.store_id = b.store_id
+              WHERE b.id = $1 AND b.store_id = $2`,
+            [bookingId.trim(), storeId],
+        )).rows[0];
+        const forThisRoom = booking && (booking.product_id === row.id || booking.room_product_id === row.id);
+        const live = booking && (booking.status === 'reserved' || booking.status === 'checked_in');
+        const unpaid = booking && (!booking.sale_id || booking.sale_id === transactionId);
+        if (!forThisRoom || !live || !unpaid) return KIND_ERRORS.roomNeedsBooking(row.name);
+    }
+    return null;
+};
+
 export const createSale = async (req: express.Request, res: express.Response) => {
     const client = await db._pool.connect();
     const { payments, ...saleData } = req.body as Sale;
@@ -368,6 +407,19 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             client.release();
             return res.status(400).json({ message: 'A price cannot be negative.' });
         }
+    }
+
+    // What each line IS decides whether it may be sold here at all.
+    try {
+        const kindProblem = await saleKindProblem(saleData.cart, (saleData as any).bookingId, transactionId, storeId);
+        if (kindProblem) {
+            client.release();
+            return sendKindError(res, kindProblem);
+        }
+    } catch (e) {
+        client.release();
+        console.error('Error checking sale line kinds:', e);
+        return res.status(500).json({ message: 'Could not record the sale. Try again.' });
     }
 
     // Note: duplicate-request protection (X-Idempotency-Key) is handled globally
@@ -640,7 +692,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // the moment of sale.
         const productIds = [...new Set(saleData.cart.map(i => String(i.productId)))].sort();
         const productsResult = await client.query(
-            `SELECT id, name, cost_price, stock, reorder_point, track_stock
+            `SELECT id, name, cost_price, stock, reorder_point, track_stock, item_kind
                FROM products WHERE id = ANY($1::text[]) AND store_id = $2
               ORDER BY id FOR UPDATE`,
             [productIds, storeId],
@@ -656,17 +708,25 @@ export const createSale = async (req: express.Request, res: express.Response) =>
          * expenses. Zeroed here (not only in the journal) because
          * `cost_at_sale` is what every report and the return reversal read.
          */
+        // A made-to-order line's plate cost, kept as an ESTIMATE beside the
+        // line (never posted): what lets a restaurant see its food margin.
+        // Absent or zero means "not known", stored as NULL so a report can
+        // say so instead of showing a perfect margin.
+        const estCost = new Map<any, number | null>();
         for (const item of saleData.cart) {
             const id = String(item.productId);
-            item.costPrice = tracks(id) ? parseFloat(productMap.get(id)?.cost_price || 0) : 0;
+            const row = productMap.get(id);
+            item.costPrice = tracks(id) ? parseFloat(row?.cost_price || 0) : 0;
+            const plate = parseFloat(row?.cost_price || 0);
+            estCost.set(item, kindOf(row) === 'made_to_order' && plate > 0 ? plate : null);
         }
 
         // Every line kept as its own row — the receipt and returns work per line.
         await client.query(
-            `INSERT INTO sale_items (sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class)
-             SELECT $1, v.product_id, v.quantity, v.price, v.cost, $2, v.tax_class
-               FROM unnest($3::text[], $4::numeric[], $5::numeric[], $6::numeric[], $7::text[])
-                    AS v(product_id, quantity, price, cost, tax_class)`,
+            `INSERT INTO sale_items (sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class, est_cost_at_sale)
+             SELECT $1, v.product_id, v.quantity, v.price, v.cost, $2, v.tax_class, v.est
+               FROM unnest($3::text[], $4::numeric[], $5::numeric[], $6::numeric[], $7::text[], $8::numeric[])
+                    AS v(product_id, quantity, price, cost, tax_class, est)`,
             [
                 transactionId, storeId,
                 saleData.cart.map(i => String(i.productId)),
@@ -674,6 +734,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
                 saleData.cart.map(i => Number(i.price)),
                 saleData.cart.map(i => Number(i.costPrice) || 0),
                 saleData.cart.map(i => toTaxClass(classes.get(String(i.productId)))),
+                saleData.cart.map(i => estCost.get(i) ?? null),
             ],
         );
 

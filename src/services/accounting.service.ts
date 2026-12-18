@@ -1,4 +1,5 @@
 import { Account, Sale, Product, Category, JournalEntry, JournalEntryLine, Return, Payment, SupplierPayment, SupplierInvoice, StoreSettings, PurchaseOrder } from '../types';
+import { kindOf, rulesFor, ItemKind } from './itemKind';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { notifyStoreOwner } from './email-template.service';
@@ -29,6 +30,10 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
         { number: '3020', name: "Owner's Drawings", type: 'equity', sub: 'owner_drawings', debit: true, desc: 'Goods and cash withdrawn from the business for personal use.' },
         { number: '4010', name: 'Sales Revenue', type: 'revenue', sub: 'sales_revenue', debit: false, desc: 'Default account for revenue from sales.' },
         { number: '5010', name: 'Cost of Goods Sold', type: 'expense', sub: 'cogs', debit: true, desc: 'Default account for the cost of goods sold.' },
+        // What the kitchen used: ingredients a stock count finds gone, and
+        // kitchen purchases recorded as expenses. Cost of sales, so a
+        // restaurant's gross margin is food cost against food sales.
+        { number: '5030', name: 'Kitchen Cost', type: 'expense', sub: 'kitchen_cost', debit: true, desc: 'Ingredients used in the kitchen: stock-count usage and kitchen purchases.' },
         { number: '5020', name: 'Freight & Purchase Costs', type: 'expense', sub: 'freight_in', debit: true, desc: 'Shipping and tax on supplier purchases (not capitalised into inventory).' },
         { number: '6010', name: 'Rent Expense', type: 'expense', sub: undefined as any, debit: true, desc: 'Monthly rent for the store premises.' },
         { number: '6020', name: 'Inventory Adjustment Expense', type: 'expense', sub: 'inventory_adjustment', debit: true, desc: 'Expense from inventory shrinkage, damage, or adjustments.' },
@@ -126,6 +131,14 @@ const accountForCategory = async (
     storeId: string,
     dbClient: DBClient,
 ): Promise<Account> => {
+    // A room night's income is Room Revenue because it IS a room, not
+    // because of whichever category it happens to be filed under: renaming
+    // the "Rooms" category must not move a lodge's income into shop sales.
+    if (which === 'revenue' && kindOf(product) === 'room') {
+        const rooms = await namedRevenueAccount('4020', 'Room Revenue', 'Income from letting rooms.', storeId, dbClient, accountsMap);
+        if (rooms) return rooms;
+    }
+
     const categoryId = pick(product, 'categoryId', 'category_id');
     if (!categoryId) return fallback;
 
@@ -133,7 +146,16 @@ const accountForCategory = async (
     const accountId = which === 'revenue'
         ? pick(category, 'revenueAccountId', 'revenue_account_id')
         : pick(category, 'cogsAccountId', 'cogs_account_id');
-    if (!accountId) return fallback;
+    if (!accountId) {
+        // A menu section with no account of its own is food and drink: kept
+        // apart from shop sales so a venue sees what the kitchen and the bar
+        // earned. An owner's own mapping (above) always wins.
+        if (which === 'revenue' && pick(category, 'onMenu', 'on_menu') === true) {
+            const fnb = await namedRevenueAccount('4030', 'Food & Drink Sales', 'Income from the menu: food and drink.', storeId, dbClient, accountsMap);
+            if (fnb) return fnb;
+        }
+        return fallback;
+    }
 
     if (!accountsMap.has(accountId)) {
         const result = await dbClient.query(
@@ -147,6 +169,34 @@ const accountForCategory = async (
     return accountsMap.get(accountId) || fallback;
 };
 
+/**
+ * A revenue account the system creates by NUMBER (4020 Room Revenue, 4030 Food
+ * & Drink Sales). sub_type stays NULL on purpose — the same shape as 6010 Rent —
+ * so the unique (store_id, sub_type) index is never involved. Created on first
+ * use; an owner who renamed it keeps their name. Cached in `accountsMap` under
+ * the number so a basket of twenty dishes costs one lookup.
+ */
+const namedRevenueAccount = async (
+    number: string, name: string, desc: string,
+    storeId: string, dbClient: DBClient, accountsMap: Map<string, Account>,
+): Promise<Account | null> => {
+    const key = `#${number}`;
+    if (accountsMap.has(key)) return accountsMap.get(key)!;
+    await dbClient.query(
+        `INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id)
+         VALUES ($1, $2, $3, 'revenue', NULL, FALSE, $4, 0, $5)
+         ON CONFLICT (store_id, number) DO NOTHING`,
+        [generateId('acc'), name, number, desc, storeId],
+    );
+    const r = await dbClient.query(`SELECT * FROM accounts WHERE store_id = $1 AND number = $2 LIMIT 1`, [storeId, number]);
+    // A number an owner reused for something that is not revenue is left
+    // alone: the line falls back to the default rather than posting income
+    // into, say, an expense account.
+    const acct = r.rows[0] && r.rows[0].type === 'revenue' ? (r.rows[0] as Account) : null;
+    if (acct) accountsMap.set(key, acct);
+    return acct;
+};
+
 /** The cost of one unit of a product, however the row or line spells it. */
 const unitCostOf = (product: any): number =>
     Number(pick(product, 'costPrice', 'cost_price')) || 0;
@@ -158,8 +208,7 @@ const unitCostOf = (product: any): number =>
  * spellings are checked. Missing means yes, which every ordinary retail
  * product is.
  */
-const tracksStock = (product: any): boolean =>
-    product?.trackStock !== false && product?.track_stock !== false;
+const tracksStock = (product: any): boolean => rulesFor(kindOf(product)).postsCostOfSale;
 
 /**
  * Which money account a payment method lands in — see services/payment-methods,
@@ -250,6 +299,14 @@ const addJournalEntry = async (entry: Omit<JournalEntry, 'id'>, storeId: string,
     // can land in a month whose figures have been finalised.
     await assertOpenPeriod(storeId, entry.date, dbClient);
 
+    // A line's side says which way it moves; its amount is never negative.
+    // A negative amount silently flips the side (a "payment" of -500 booked
+    // money IN while claiming money out), so it is refused, not posted.
+    const bad = entry.lines.find(l => !Number.isFinite(Number(l.amount)) || Number(l.amount) < 0);
+    if (bad) {
+        throw new Error(`Invalid journal line ("${entry.description}"): ${bad.accountName} ${bad.type} ${bad.amount}. Amounts must be zero or more.`);
+    }
+
     // Double-entry integrity: refuse to post an unbalanced entry. Throwing here
     // aborts the surrounding DB transaction so the books never drift out of balance.
     const totalDebits = entry.lines.filter(l => l.type === 'debit').reduce((sum, l) => sum + l.amount, 0);
@@ -258,8 +315,10 @@ const addJournalEntry = async (entry: Omit<JournalEntry, 'id'>, storeId: string,
         throw new Error(`Unbalanced journal entry ("${entry.description}"): debits ${totalDebits.toFixed(2)} ≠ credits ${totalCredits.toFixed(2)}.`);
     }
 
-    await dbClient.query('INSERT INTO journal_entries (id, date, description, source_type, source_id, store_id) VALUES ($1, $2, $3, $4, $5, $6)',
-        [entryId, entry.date, entry.description, entry.source.type, entry.source.id, storeId]
+    // source_line_id is unique per store: a payment that is already booked
+    // fails here instead of posting twice.
+    await dbClient.query('INSERT INTO journal_entries (id, date, description, source_type, source_id, store_id, source_line_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [entryId, entry.date, entry.description, entry.source.type, entry.source.id, storeId, entry.source.lineId ?? null]
     );
 
     for (const line of entry.lines) {
@@ -448,7 +507,7 @@ export const saleRemainder = async (transactionId: string, storeId: string, clie
     if (!saleRes.rowCount) throw new Error(`Sale ${transactionId} not found`);
     const sale = saleRes.rows[0];
     const items = (await dbClient.query(
-        `SELECT si.product_id, si.quantity, si.returned_quantity, si.price_at_sale, si.cost_at_sale, p.category_id, p.track_stock
+        `SELECT si.product_id, si.quantity, si.returned_quantity, si.price_at_sale, si.cost_at_sale, p.category_id, p.track_stock, p.item_kind
            FROM sale_items si LEFT JOIN products p ON p.id = si.product_id AND p.store_id = si.store_id
           WHERE si.sale_id = $1 AND si.store_id = $2`,
         [transactionId, storeId],
@@ -471,6 +530,7 @@ export const saleRemainder = async (transactionId: string, storeId: string, clie
             productId: i.product_id,
             categoryId: i.category_id,
             trackStock: i.track_stock,
+            itemKind: i.item_kind,
             quantity: left,
             revenue: Number(i.price_at_sale) * left * ratio,
             cost: Number(i.cost_at_sale || 0) * left,
@@ -522,7 +582,7 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
     const cogsBy = new Map<string, { account: Account; amount: number }>();
     let totalCogs = 0;
     for (const l of rem.lines) {
-        const product = { category_id: l.categoryId };
+        const product = { category_id: l.categoryId, item_kind: l.itemKind };
         const ra = await accountForCategory(product, categoryMap, accountsMap, 'revenue', defaultRevenueAccount, storeId, dbClient);
         const r = revenueBy.get(ra.id) || { account: ra, amount: 0 }; r.amount += l.revenue; revenueBy.set(ra.id, r);
         if (l.cost > 0) {
@@ -587,10 +647,14 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
  *      shrinkage/write-off — losses Dr Inventory Adjustment Expense / Cr Inventory;
  *      found stock reverses (Dr Inventory / Cr the expense as a recovery).
  */
-const offsetSubTypeForAdjustment = (reason: string): Account['subType'] => {
+const offsetSubTypeForAdjustment = (reason: string, kind: ItemKind = 'stock'): Account['subType'] => {
     if (reason === 'Receiving Stock') return 'gr_ir';
     if (reason === 'Personal Use') return 'owner_drawings';
     if (reason === 'Initial Stock') return 'owner_equity';
+    // An ingredient that a count finds gone was COOKED: that is food cost,
+    // cost of sales — not stock loss. Damage and theft stay losses whatever
+    // the item is.
+    if (kind === 'ingredient' && reason !== 'Damaged Goods' && reason !== 'Theft') return 'kitchen_cost';
     return 'inventory_adjustment';
 };
 
@@ -615,7 +679,7 @@ const recordStockAdjustment = async (product: Product, oldQuantity: number, reas
     await ensureCoreAccounts(storeId, dbClient);
 
     const inventoryAccount = await findAccount('inventory', storeId, dbClient);
-    const offsetAccount = await findAccount(offsetSubTypeForAdjustment(reason), storeId, dbClient)
+    const offsetAccount = await findAccount(offsetSubTypeForAdjustment(reason, kindOf(product)), storeId, dbClient)
         // Fall back to the generic adjustment account so the entry always posts balanced.
         || await findAccount('inventory_adjustment', storeId, dbClient);
 
@@ -628,7 +692,8 @@ const recordStockAdjustment = async (product: Product, oldQuantity: number, reas
     await addJournalEntry({
         date: new Date().toISOString(),
         description: `Inventory adjustment for ${product.name}. Reason: ${reason}.`,
-        source: { type: 'manual' },
+        // The product id, so the books-health check can trace stock entries.
+        source: { type: 'manual', id: (product as any).id },
         lines: [
             {
                 accountId: inventoryAccount.id,
@@ -657,7 +722,7 @@ const recordConsolidatedStockAdjustment = async (
     description: string,
     client?: DBClient,
     storeId?: string,
-    contraSubType: 'inventory_adjustment' | 'owner_equity' | 'stock_revaluation' = 'inventory_adjustment',
+    contraSubType: 'inventory_adjustment' | 'owner_equity' | 'stock_revaluation' | 'kitchen_cost' = 'inventory_adjustment',
 ) => {
     const dbClient = client || db;
     if (!storeId) {
@@ -895,7 +960,7 @@ const recordPurchaseOrderReception = async (poId: string, poNumber: string, rece
     const untrackedIds = new Set<string>();
     if (receivedItems.length > 0) {
         const flags = await dbClient.query(
-            'SELECT id FROM products WHERE store_id = $1 AND id = ANY($2::text[]) AND track_stock = FALSE',
+            `SELECT id FROM products WHERE store_id = $1 AND id = ANY($2::text[]) AND item_kind NOT IN ('stock','ingredient')`,
             [storeId, receivedItems.map(i => i.productId)],
         );
         for (const row of flags.rows) untrackedIds.add(String(row.id));
@@ -1349,7 +1414,8 @@ const recordSupplierPayment = async (invoice: SupplierInvoice, payment: Supplier
     await addJournalEntry({
         date: payment.date,
         description: `Payment for supplier invoice ${invoice.invoiceNumber}`,
-        source: { type: 'payment', id: invoice.id },
+        // id ties it to the bill (payables per bill); lineId to this one payment.
+        source: { type: 'payment', id: invoice.id, lineId: payment.id },
         lines: [
             { accountId: apAccount.id, accountName: apAccount.name, type: 'debit', amount: payment.amount },
             { accountId: paidFrom.id, accountName: paidFrom.name, type: 'credit', amount: payment.amount },
@@ -1375,6 +1441,54 @@ const recordSupplierPayment = async (invoice: SupplierInvoice, payment: Supplier
         invoiceNumber: invoice.invoiceNumber,
     });
     // ------------------------------------------
+};
+
+/**
+ * Take back one supplier payment in the books, inside the caller's transaction.
+ *
+ * A payment posted since journals carried their payment id is reversed line by
+ * line, to the very accounts it hit. An older one (no link) is reversed the way
+ * it would have been posted: Dr the money account its method pays from, Cr
+ * Accounts Payable. The void has its own line id, so it can only happen once.
+ */
+const voidSupplierPayment = async (
+    invoice: { id: string; invoiceNumber: string },
+    payment: { id: string; amount: number; method: string },
+    reason: string,
+    client: DBClient,
+    storeId: string,
+) => {
+    const linked = await client.query(
+        `SELECT l.account_id, l.account_name, l.type, l.amount
+           FROM journal_entries je JOIN journal_entry_lines l ON l.journal_entry_id = je.id
+          WHERE je.store_id = $1 AND je.source_line_id = $2`,
+        [storeId, payment.id],
+    );
+    let lines: JournalEntryLine[];
+    if (linked.rowCount > 0) {
+        lines = linked.rows.map((r: any) => ({
+            accountId: r.account_id,
+            accountName: r.account_name,
+            type: r.type === 'debit' ? 'credit' : 'debit',
+            amount: Number(r.amount),
+        }));
+    } else {
+        await ensureCoreAccounts(storeId, client);
+        const cashAccount = await findAccount('cash', storeId, client);
+        const apAccount = await findAccount('accounts_payable', storeId, client);
+        if (!cashAccount || !apAccount) throw new Error('Accounting Error: Cash or Accounts Payable is not configured for this store.');
+        const paidFrom = (await moneyAccountFor(payment.method, storeId, client)) || cashAccount;
+        lines = [
+            { accountId: paidFrom.id, accountName: paidFrom.name, type: 'debit', amount: Number(payment.amount) },
+            { accountId: apAccount.id, accountName: apAccount.name, type: 'credit', amount: Number(payment.amount) },
+        ];
+    }
+    await addJournalEntry({
+        date: new Date().toISOString(),
+        description: `Voided payment on supplier invoice ${invoice.invoiceNumber}${reason ? ` (${reason})` : ''}`,
+        source: { type: 'payment', id: invoice.id, lineId: `void:${payment.id}` },
+        lines,
+    }, storeId, client);
 };
 
 const recordExpense = async (expense: any, client?: DBClient, storeIdParam?: string) => {
@@ -1634,6 +1748,7 @@ export const accountingService = {
         syncSupplierBillForPO(poId, storeId, client, opts),
     recordCustomerPayment,
     recordSupplierPayment,
+    voidSupplierPayment,
     voidSale,
     recordExpense,
     reverseExpense,

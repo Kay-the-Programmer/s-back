@@ -10,6 +10,8 @@ import { setEnabledModules } from '../services/entitlements.service';
 import { TRIAL_MODULES, TRIAL_DAYS } from '../services/plan-modules';
 import { limitsForOwner, withinLimit, describeLimit } from '../services/plan-limits';
 import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
+import { lowStockSql } from '../services/reorder';
+import { BUSINESS_TZ, dayStartIso, localDateOf } from '../utils/businessTime';
 
 export const checkStoreName = async (req: express.Request, res: express.Response) => {
   try {
@@ -350,12 +352,21 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
     }
     const ids = storesRes.rows.map((r: any) => r.id);
 
-    // Day-boundary windows: current = [startOfToday - (days-1)d, now], previous = the equal period before.
-    const windowStart = new Date();
-    windowStart.setHours(0, 0, 0, 0);
-    windowStart.setDate(windowStart.getDate() - (days - 1));
-    const prevStart = new Date(windowStart);
-    prevStart.setDate(prevStart.getDate() - days);
+    // Day-boundary windows in the SHOP's timezone, not the server's (UTC in
+    // our containers, which split every Lusaka day at 02:00). Current =
+    // [start of today - (days-1)d, now]; previous = the same ELAPSED slice of
+    // the period before, so a part-day today is compared with a part-day,
+    // the rule every other dashboard follows (services/metricsPeriod).
+    const addDays = (day: string, k: number) => {
+      const [y, m, d] = day.split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10);
+    };
+    const todayLocal = localDateOf(Date.now());
+    const firstDay = addDays(todayLocal, -(days - 1));
+    const windowStart = new Date(dayStartIso(firstDay));
+    const prevStart = new Date(dayStartIso(addDays(firstDay, -days)));
+    const prevEnd = new Date(Math.min(prevStart.getTime() + (Date.now() - windowStart.getTime()), windowStart.getTime()));
+    const tz = BUSINESS_TZ.replace(/'/g, '');
 
     const [curSales, prevSales, trendRes, refundsRes, refundTrendRes, productsRes, customersRes, usersRes] = await Promise.all([
       db.query(
@@ -375,10 +386,10 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
          FROM sales s
          WHERE s.store_id = ANY($1) AND s."timestamp" >= $2 AND s."timestamp" < $3 AND ${NOT_CANCELLED}
          GROUP BY s.store_id`,
-        [ids, prevStart, windowStart],
+        [ids, prevStart, prevEnd],
       ),
       db.query(
-        `SELECT s.store_id, to_char(date_trunc('day', s."timestamp"), 'YYYY-MM-DD') AS day,
+        `SELECT s.store_id, to_char(timezone('${tz}', s."timestamp"), 'YYYY-MM-DD') AS day,
                 COALESCE(SUM(${SALE_REVENUE}),0)::float AS revenue
          FROM sales s
          WHERE s.store_id = ANY($1) AND s."timestamp" >= $2 AND ${NOT_CANCELLED}
@@ -390,25 +401,28 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
       db.query(
         `SELECT store_id,
                 COALESCE(SUM(subtotal_amount) FILTER (WHERE "timestamp" >= $2), 0)::float AS refunds,
-                COALESCE(SUM(subtotal_amount) FILTER (WHERE "timestamp" >= $3 AND "timestamp" < $2), 0)::float AS prev_refunds
+                COALESCE(SUM(subtotal_amount) FILTER (WHERE "timestamp" >= $3 AND "timestamp" < $4), 0)::float AS prev_refunds
          FROM returns WHERE store_id = ANY($1) AND "timestamp" >= $3
          GROUP BY store_id`,
-        [ids, windowStart, prevStart],
+        [ids, windowStart, prevStart, prevEnd],
       ),
       db.query(
-        `SELECT store_id, to_char(date_trunc('day', "timestamp"), 'YYYY-MM-DD') AS day,
+        `SELECT store_id, to_char(timezone('${tz}', "timestamp"), 'YYYY-MM-DD') AS day,
                 COALESCE(SUM(subtotal_amount),0)::float AS refunds
          FROM returns WHERE store_id = ANY($1) AND "timestamp" >= $2
          GROUP BY 1, 2`,
         [ids, windowStart],
       ),
       db.query(
-        `SELECT store_id,
-                COUNT(*) FILTER (WHERE status = 'active')::int AS products_count,
-                COUNT(*) FILTER (WHERE status = 'active' AND stock <= COALESCE(reorder_point, 5))::int AS low_stock_count,
-                COALESCE(SUM(stock * COALESCE(cost_price, 0)) FILTER (WHERE status = 'active'), 0)::float AS inventory_value,
-                COALESCE(SUM(stock * COALESCE(price, 0)) FILTER (WHERE status = 'active'), 0)::float AS inventory_retail_value
-         FROM products WHERE store_id = ANY($1) GROUP BY store_id`,
+        // Low stock by THE reorder rule (services/reorder): it used
+        // COALESCE(reorder_point, 5), which ignored the shop's own threshold.
+        `SELECT p.store_id,
+                COUNT(*) FILTER (WHERE p.status = 'active')::int AS products_count,
+                COUNT(*) FILTER (WHERE ${lowStockSql('p', 'ss.low_stock_threshold')})::int AS low_stock_count,
+                COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)) FILTER (WHERE p.status = 'active'), 0)::float AS inventory_value,
+                COALESCE(SUM(p.stock * COALESCE(p.price, 0)) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE), 0)::float AS inventory_retail_value
+         FROM products p LEFT JOIN store_settings ss ON ss.store_id = p.store_id
+         WHERE p.store_id = ANY($1) GROUP BY p.store_id`,
         [ids],
       ),
       db.query(
@@ -431,11 +445,7 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
 
     // Revenue per store per day, with every day of the window present (0-filled).
     const dayKeys: string[] = [];
-    for (let i = 0; i < days; i++) {
-      const d = new Date(windowStart);
-      d.setDate(d.getDate() + i);
-      dayKeys.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
-    }
+    for (let i = 0; i < days; i++) dayKeys.push(addDays(firstDay, i));
     const trendMap = new Map<string, Map<string, number>>();
     for (const row of trendRes.rows as any[]) {
       if (!trendMap.has(row.store_id)) trendMap.set(row.store_id, new Map());

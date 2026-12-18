@@ -1,4 +1,5 @@
 import { addBatch } from '../services/inventory-depth.service';
+import { kindOf, rulesFor, KIND_ERRORS, sendKindError, KindError } from '../services/itemKind';
 import express from 'express';
 import db from '../db_client';
 import { PurchaseOrder, ReceptionEvent, SupplierInvoice } from '../types';
@@ -54,6 +55,27 @@ const badLine = (items: any[]): string | null => {
     return null;
 };
 
+/**
+ * A line for something that cannot be bought: a dish (buy what goes into it, as
+ * ingredients) or a room. Lines already on an order are let through so an
+ * order raised before item kinds existed can still be edited and received.
+ */
+const unpurchasableLine = async (
+    storeId: string, items: any[], alreadyOnOrder: Set<string> = new Set(),
+): Promise<KindError | null> => {
+    const ids = [...new Set((items || []).map((i: any) => String(i?.productId || '')).filter(id => id && !alreadyOnOrder.has(id)))];
+    if (!ids.length) return null;
+    const rows = (await db.query(
+        'SELECT id, name, item_kind, track_stock FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
+        [storeId, ids],
+    )).rows;
+    for (const row of rows) {
+        const kind = kindOf(row);
+        if (!rulesFor(kind).purchasable) return KIND_ERRORS.notPurchasable(row.name, kind);
+    }
+    return null;
+};
+
 export const createPurchaseOrder = async (req: express.Request, res: express.Response) => {
     const { items, ...poData } = req.body;
     const id = generateId('po');
@@ -83,6 +105,8 @@ export const createPurchaseOrder = async (req: express.Request, res: express.Res
         const supplierName = supplierId ? (poData.supplierName || '') : (poData.supplierName || 'Unassigned supplier');
         const lineProblem = badLine(items);
         if (lineProblem) return res.status(400).json({ message: lineProblem });
+        const kindProblem = await unpurchasableLine(storeId, items);
+        if (kindProblem) return sendKindError(res, kindProblem);
         const totals = poTotals(items, poData.shippingCost, poData.tax);
 
         await client.query('BEGIN');
@@ -164,6 +188,11 @@ export const updatePurchaseOrder = async (req: express.Request, res: express.Res
         }
         const lineProblem = badLine(items);
         if (lineProblem) return res.status(400).json({ message: lineProblem });
+        const existingLines = new Set<string>((await db.query(
+            'SELECT product_id FROM purchase_order_items WHERE po_id = $1 AND store_id = $2', [id, storeId],
+        )).rows.map((r: any) => String(r.product_id)));
+        const kindProblem = await unpurchasableLine(storeId, items, existingLines);
+        if (kindProblem) return sendKindError(res, kindProblem);
 
         await client.query('BEGIN');
 

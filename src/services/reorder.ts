@@ -54,3 +54,29 @@ export const reorderQuantity = (p: ReorderInput, storeThreshold: unknown): numbe
     if (carton > 1) qty = Math.ceil(qty / carton) * carton;
     return qty;
 };
+
+/**
+ * The same rule as SQL, for counts that run in the database.
+ *
+ * Every server-side low-stock figure (the metrics layer, Business Manager, the
+ * AI context) uses this so it cannot fall back to its own default: the
+ * dashboards had drifted to `COALESCE(reorder_point, 5)` (ignores the store
+ * threshold, and a reorder point of 0 meant "never low") and to a default of
+ * 10. Untracked items — room nights, made-to-order dishes — have no shelf to
+ * run low, so they never count.
+ *
+ * `alias` is the products alias ('' for none); `storeThresholdSql` is a bound
+ * parameter or column holding the store's low-stock threshold.
+ */
+export const lowStockSql = (alias: string, storeThresholdSql: string): string => {
+    const p = alias ? `${alias}.` : '';
+    return `${p}status = 'active' AND ${p}track_stock IS NOT FALSE AND ${p}stock <= ${thresholdSql(alias, storeThresholdSql)}`;
+};
+
+/** The threshold itself as SQL — the product's point, else the store's, else 5. */
+export const thresholdSql = (alias: string, storeThresholdSql: string): string => {
+    const p = alias ? `${alias}.` : '';
+    return `(CASE WHEN COALESCE(${p}reorder_point, 0) > 0 THEN ${p}reorder_point
+                 WHEN COALESCE(${storeThresholdSql}, 0) > 0 THEN ${storeThresholdSql}
+                 ELSE ${FALLBACK_THRESHOLD} END)`;
+};

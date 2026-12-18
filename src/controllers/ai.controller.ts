@@ -1,4 +1,8 @@
 ﻿import { GoogleGenerativeAI } from "@google/generative-ai";
+import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
+import { resolvePeriod } from '../services/metricsPeriod';
+import { lowStockSql } from '../services/reorder';
+import { getDayStartHour } from '../utils/dayStart';
 import express from 'express';
 import axios from 'axios';
 import db from '../db_client';
@@ -173,73 +177,62 @@ function analyzeQueryIntent(query: string): {
 
 // Context gathering functions
 async function getSalesContext(storeId: string, timeframe: string) {
-    const today = new Date().toISOString().split('T')[0];
-    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    // Periods come from the ONE period definition (services/metricsPeriod):
+    // the shop's timezone and trading day. This used `DATE("timestamp")`,
+    // which is the UTC date, so for a Lusaka shop "today" dropped 00:00–02:00
+    // and picked up the previous evening — the assistant quoted a different
+    // day's takings from the dashboard on the same screen.
+    const dayStartHour = await getDayStartHour(storeId);
+    const pToday = resolvePeriod({ preset: 'today' }, dayStartHour);
+    const pWeek = resolvePeriod({ preset: 'week' }, dayStartHour);
+    const pMonth = resolvePeriod({ preset: 'month' }, dayStartHour);
+    const pPrevMonth = resolvePeriod({ preset: 'last_month' }, dayStartHour);
+    const today = pToday.startDay;
+    const weekAgo = pWeek.startDay;
 
-    // Month-to-date calculation
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+    // Totals NET of refunds dated by the return — the same figure as the
+    // dashboard's Sales card and /reports/dashboard.
+    const refundsIn = async (from: string, to: string) => Number((await db.query(
+        `SELECT COALESCE(SUM(subtotal_amount), 0) AS r FROM returns WHERE store_id = $1 AND timestamp >= $2 AND timestamp < $3`,
+        [storeId, from, to])).rows[0].r) || 0;
+    const window = async (from: string, to: string) => {
+        const row = (await db.query(
+            `SELECT COALESCE(SUM(${SALE_REVENUE}), 0) AS total,
+                    COUNT(*) AS count,
+                    SUM(CASE WHEN s.channel = 'online' THEN ${SALE_REVENUE} ELSE 0 END) AS online_total,
+                    SUM(CASE WHEN s.channel = 'pos' THEN ${SALE_REVENUE} ELSE 0 END) AS pos_total
+               FROM sales s
+              WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`,
+            [storeId, from, to])).rows[0];
+        const total = (Number(row.total) || 0) - await refundsIn(from, to);
+        const count = Number(row.count) || 0;
+        return { ...row, total, count, avg_value: count ? total / count : 0 };
+    };
 
-    // Today's sales
-    const todaySales = await db.query(
-        `SELECT 
-            COALESCE(SUM((subtotal - COALESCE(discount, 0))), 0) as total, 
-            COUNT(*) as count,
-            COALESCE(AVG((subtotal - COALESCE(discount, 0))), 0) as avg_value,
-            SUM(CASE WHEN channel = 'online' THEN (subtotal - COALESCE(discount, 0)) ELSE 0 END) as online_total,
-            SUM(CASE WHEN channel = 'pos' THEN (subtotal - COALESCE(discount, 0)) ELSE 0 END) as pos_total
-         FROM sales 
-         WHERE store_id = $1 AND DATE("timestamp") = $2 AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
-        [storeId, today]
-    );
+    const [todaySales, weekSales, monthSales, prevMonthSales] = await Promise.all([
+        window(pToday.start, pToday.end),
+        window(pWeek.start, pWeek.end),
+        window(pMonth.start, pMonth.end),
+        window(pPrevMonth.start, pPrevMonth.end),
+    ]);
 
-    // Week comparison
-    const weekSales = await db.query(
-        `SELECT 
-            COALESCE(SUM((subtotal - COALESCE(discount, 0))), 0) as total,
-            COUNT(*) as count
-         FROM sales 
-         WHERE store_id = $1 AND DATE("timestamp") >= $2 AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
-        [storeId, weekAgo]
-    );
-
-    // Month-to-date sales
-    const monthSales = await db.query(
-        `SELECT 
-            COALESCE(SUM((subtotal - COALESCE(discount, 0))), 0) as total,
-            COUNT(*) as count
-         FROM sales 
-         WHERE store_id = $1 AND DATE("timestamp") >= $2 AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
-        [storeId, monthStart]
-    );
-
-    // Previous month for comparison
-    const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().split('T')[0];
-    const prevMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().split('T')[0];
-    const prevMonthSales = await db.query(
-        `SELECT 
-            COALESCE(SUM((subtotal - COALESCE(discount, 0))), 0) as total,
-            COUNT(*) as count
-         FROM sales 
-         WHERE store_id = $1 AND DATE("timestamp") >= $2 AND fulfillment_status IS DISTINCT FROM 'cancelled' AND DATE("timestamp") <= $3`,
-        [storeId, prevMonthStart, prevMonthEnd]
-    );
-
-    // Top products by revenue
+    // Top products by THE line-revenue rule (utils/revenue): discount
+    // apportioned, gross of returns (a return belongs to its own period), and
+    // cancelled sales excluded — this query used to count cancelled sales.
+    const topWindow = timeframe === 'today' ? pToday : timeframe === 'week' ? pWeek : pMonth;
     const topProducts = await db.query(
-        `SELECT 
+        `SELECT
             p.name,
-            COALESCE(SUM(si.price_at_sale * (si.quantity - si.returned_quantity) * COALESCE(1 - COALESCE(s.discount, 0) / NULLIF(s.subtotal, 0), 1)), 0) as revenue,
-            COALESCE(SUM(si.quantity - si.returned_quantity), 0) as units_sold
+            COALESCE(SUM(${LINE_REVENUE}), 0) as revenue,
+            COALESCE(SUM(${LINE_QUANTITY}), 0) as units_sold
          FROM sale_items si
          JOIN products p ON si.product_id = p.id
-         JOIN sales s ON si.sale_id = s.transaction_id
-         WHERE si.store_id = $1 AND DATE(s."timestamp") >= $2
+         JOIN sales s ON si.sale_id = s.transaction_id AND s.store_id = si.store_id
+         WHERE si.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}
          GROUP BY p.id, p.name
          ORDER BY revenue DESC
          LIMIT 5`,
-        [storeId, timeframe === 'today' ? today : timeframe === 'week' ? weekAgo : monthAgo]
+        [storeId, topWindow.start, topWindow.end]
     );
 
     // Payment method distribution
@@ -255,10 +248,10 @@ async function getSalesContext(storeId: string, timeframe: string) {
     );
 
     return {
-        today: todaySales.rows[0],
-        week: weekSales.rows[0],
-        month: monthSales.rows[0],
-        prevMonth: prevMonthSales.rows[0],
+        today: todaySales,
+        week: weekSales,
+        month: monthSales,
+        prevMonth: prevMonthSales,
         topProducts: topProducts.rows,
         paymentMethods: paymentMethods.rows
     };
@@ -269,7 +262,7 @@ async function getInventoryContext(storeId: string) {
     const lowStock = await db.query(
         `SELECT name, stock, reorder_point, price
          FROM products
-         WHERE store_id = $1 AND stock <= COALESCE(reorder_point, 10) AND status = 'active'
+         WHERE store_id = $1 AND ${lowStockSql('', '(SELECT low_stock_threshold FROM store_settings WHERE store_id = $1)')}
          ORDER BY stock ASC
          LIMIT 10`,
         [storeId]
@@ -285,8 +278,8 @@ async function getInventoryContext(storeId: string) {
             -- screen showed.
             COALESCE(SUM(stock * COALESCE(cost_price, 0)), 0) as inventory_value,
             COALESCE(SUM(stock), 0) as total_units,
-            COUNT(CASE WHEN stock <= COALESCE(reorder_point, 10) THEN 1 END) as low_stock_count,
-            COUNT(CASE WHEN stock = 0 THEN 1 END) as out_of_stock_count
+            COUNT(CASE WHEN ${lowStockSql('', '(SELECT low_stock_threshold FROM store_settings WHERE store_id = $1)')} THEN 1 END) as low_stock_count,
+            COUNT(CASE WHEN track_stock IS NOT FALSE AND stock <= 0 THEN 1 END) as out_of_stock_count
          FROM products
          WHERE store_id = $1 AND status = 'active'`,
         [storeId]
