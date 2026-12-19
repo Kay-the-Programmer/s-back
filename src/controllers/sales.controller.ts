@@ -2,6 +2,7 @@ import { getDayStartHour } from '../utils/dayStart';
 import { consumeFefo } from '../services/inventory-depth.service';
 import express from 'express';
 import { queueSaleForZra } from '../services/zra/enqueueSale';
+import type { PoolClient } from 'pg';
 import db from '../db_client';
 import { Sale, Payment } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
@@ -379,7 +380,10 @@ const saleKindProblem = async (cart: any[], bookingId: unknown, transactionId: s
 };
 
 export const createSale = async (req: express.Request, res: express.Response) => {
-    const client = await db._pool.connect();
+    // Taken when the transaction opens, not here. Held from the start, each sale
+    // sat on one connection while its checks asked the pool for more, so a
+    // burst of sales as large as the pool waited on itself until it timed out.
+    let client: PoolClient | undefined;
     const { payments, ...saleData } = req.body as Sale;
     // Offline-first clients (desktop app, queued web sales) key their local
     // records — and later returns — by a client-generated transactionId, so a
@@ -406,12 +410,10 @@ export const createSale = async (req: express.Request, res: express.Response) =>
     // Enforce tenant context
     const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
     if (!storeId) {
-        client.release();
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
     if (!Array.isArray(saleData.cart) || saleData.cart.length === 0) {
-        client.release();
         return res.status(400).json({ message: 'Cart is empty.' });
     }
 
@@ -423,11 +425,9 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         const q = Number(line?.quantity);
         const p = Number(line?.price);
         if (!Number.isFinite(q) || q <= 0) {
-            client.release();
             return res.status(400).json({ message: 'Each line needs a quantity above zero. To take goods back, use a return.' });
         }
         if (!Number.isFinite(p) || p < 0) {
-            client.release();
             return res.status(400).json({ message: 'A price cannot be negative.' });
         }
     }
@@ -436,11 +436,9 @@ export const createSale = async (req: express.Request, res: express.Response) =>
     try {
         const kindProblem = await saleKindProblem(saleData.cart, (saleData as any).bookingId, transactionId, storeId);
         if (kindProblem) {
-            client.release();
             return sendKindError(res, kindProblem);
         }
     } catch (e) {
-        client.release();
         console.error('Error checking sale line kinds:', e);
         return res.status(500).json({ message: 'Could not record the sale. Try again.' });
     }
@@ -615,6 +613,15 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             }
         }
 
+        // Which till this went through, resolved here rather than sent by the
+        // client. An offline web till and the desktop app both post sales that
+        // know nothing about cash sessions; stamping server-side means they
+        // land in the cashier's open session without either having to change.
+        // Asked before the transaction: inside it, the question needed a second
+        // connection while holding the first.
+        const cashSessionId = await findOpenSessionId(storeId, req.user?.id);
+
+        client = await db._pool.connect();
         await client.query('BEGIN');
 
         // --- Customer phone capture: automatically save numbers collected at
@@ -667,12 +674,6 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // authenticated user, never trusted from the client payload.
         const attendedBy = req.user?.name || null;
         const attendedById = req.user?.id || null;
-
-        // Which till this went through, resolved here rather than sent by the
-        // client. An offline web till and the desktop app both post sales that
-        // know nothing about cash sessions; stamping server-side means they
-        // land in the cashier's open session without either having to change.
-        const cashSessionId = await findOpenSessionId(storeId, attendedById ?? undefined);
 
         const saleQuery = `
             INSERT INTO sales(transaction_id, "timestamp", customer_id, total, subtotal, tax, discount, store_credit_used, payment_status, amount_paid, due_date, refund_status, store_id, attended_by, attended_by_id, cash_session_id, tax_breakdown, tab_label)
@@ -947,7 +948,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
 
     } catch (error: any) {
-        await client.query('ROLLBACK');
+        await client?.query('ROLLBACK');
         // A client-supplied transactionId that already exists means this sale
         // was already recorded (e.g. a retry whose idempotency cache expired) —
         // signal "already there" rather than a retryable server failure.
@@ -958,7 +959,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         console.error('Error creating sale:', error);
         res.status(500).json({ message: 'Failed to create sale' });
     } finally {
-        client.release();
+        client?.release();
     }
 };
 

@@ -154,7 +154,7 @@ const main = async () => {
     // ---- 4. concurrent tills, opposite orders: no deadlock, exact stock ----
     if (!process.env.SKIP_CONC) {
     const cBefore = { a: await stockOf('a'), b: await stockOf('b'), c: await stockOf('c'), d: await stockOf('d') };
-    const N = 16;
+    const N = 40;
     const conc = await Promise.all(Array.from({ length: N }, (_, i) => req('POST', '/sales',
         sale(i % 2 ? [line('a', 1), line('b', 1), line('c', 1), line('d', 1)]
                    : [line('d', 1), line('c', 1), line('b', 1), line('a', 1)]), H)));
