@@ -553,6 +553,7 @@ export const getReorderSuggestions = async (req: express.Request, res: express.R
                      LEFT JOIN suppliers s ON s.id = p.supplier_id AND s.store_id = p.store_id
             WHERE p.store_id = $1
               AND p.status = 'active'
+              AND p.track_stock IS NOT FALSE
             ORDER BY s.name NULLS LAST, p.name
         `, [storeId]);
 

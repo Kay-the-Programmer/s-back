@@ -139,6 +139,100 @@ export const subscriptionService = {
     }) as any
 };
 
+/** Run `fn` in a transaction holding the store's row, so its credit cannot be spent twice. */
+const withStoreLock = async <T>(storeId: string, fn: (client: any) => Promise<T>): Promise<T> => {
+    const client = await db._pool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query('SELECT 1 FROM stores WHERE id = $1 FOR UPDATE', [storeId]);
+        const out = await fn(client);
+        await client.query('COMMIT');
+        return out;
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw e;
+    } finally {
+        client.release();
+    }
+};
+
+/** Give back credit still reserved by a store's unpaid payments (one, or all of them). */
+const returnHeldCredit = (client: any, storeId: string, reference: string | null = null) => client.query(
+    `WITH released AS (
+         UPDATE subscription_payments SET discount_held = FALSE
+          WHERE store_id = $1 AND discount_held AND ($2::text IS NULL OR reference = $2)
+          RETURNING discount_applied
+     )
+     UPDATE stores
+        SET discount_balance = COALESCE(discount_balance, 0) + (SELECT SUM(discount_applied) FROM released)
+      WHERE id = $1 AND EXISTS (SELECT 1 FROM released)`,
+    [storeId, reference],
+);
+
+/**
+ * Open a pending payment with the store's referral credit taken off it.
+ *
+ * The credit is RESERVED here, not spent: it is spent when the payment
+ * completes and returned when it fails, is cancelled or goes stale. Opening a
+ * new payment also takes back whatever an earlier abandoned one was holding,
+ * so closing the checkout and trying again keeps the discount.
+ */
+const openPayment = (p: {
+    storeId: string; planId: string; method: string; reference: string;
+    cycle: BillingCycle; currency: string; charge: number; notes: string;
+}) => withStoreLock(p.storeId, async (client) => {
+    await returnHeldCredit(client, p.storeId);
+    const { rows } = await client.query('SELECT discount_balance FROM stores WHERE id = $1', [p.storeId]);
+    const discount = Math.max(0, Math.min(Number(rows[0]?.discount_balance) || 0, p.charge));
+    const amount = Math.round((p.charge - discount) * 100) / 100;
+    if (discount > 0) {
+        await client.query('UPDATE stores SET discount_balance = discount_balance - $1 WHERE id = $2', [discount, p.storeId]);
+    }
+    const paymentId = `pay_${uuidv4()}`;
+    // billing_cycle drives the period extended on success
+    await client.query(
+        `INSERT INTO subscription_payments
+            (id, store_id, amount, currency, plan_id, method, reference, notes, billing_cycle, created_at, status,
+             discount_applied, discount_held)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), 'pending', $10, $11)`,
+        [paymentId, p.storeId, amount, p.currency, p.planId, amount > 0 ? p.method : 'referral-credit', p.reference, p.notes, p.cycle, discount, discount > 0],
+    );
+    return { paymentId, amount, discount };
+});
+
+/** The gateway says this one is dead: close it and return its credit. */
+const failPayment = (storeId: string, reference: string) => withStoreLock(storeId, async (client) => {
+    await client.query(
+        `UPDATE subscription_payments SET status = 'failed' WHERE reference = $1 AND store_id = $2 AND status = 'pending'`,
+        [reference, storeId],
+    );
+    await returnHeldCredit(client, storeId, reference);
+});
+
+/**
+ * Mark a payment completed and spend its credit. False if it already was, so
+ * two confirmations of one payment cannot both extend the subscription.
+ */
+const completePayment = (payment: any, transactionId: string | null) => withStoreLock(payment.store_id, async (client) => {
+    const { rows } = await client.query('SELECT status, discount_applied, discount_held FROM subscription_payments WHERE id = $1 FOR UPDATE', [payment.id]);
+    if (rows[0].status === 'completed') return false;
+    await client.query(
+        `UPDATE subscription_payments
+            SET paid_at = NOW(), status = 'completed', transaction_id = $1, discount_held = FALSE
+          WHERE id = $2`,
+        [transactionId, payment.id],
+    );
+    // Written off as dead, its credit returned, and then the money arrived
+    // after all: the discount was given, so it comes off the balance again.
+    if (!rows[0].discount_held && Number(rows[0].discount_applied) > 0) {
+        await client.query(
+            'UPDATE stores SET discount_balance = GREATEST(0, COALESCE(discount_balance, 0) - $1) WHERE id = $2',
+            [rows[0].discount_applied, payment.store_id],
+        );
+    }
+    return true;
+});
+
 export const initiatePayment = async (storeId: string, planId: string, method: string, phoneNumber?: string, billingCycle?: string) => {
     // Charge the Super-Admin-configured price (catalog), not a hardcoded constant.
     const plan = await getEffectivePlan(planId);
@@ -146,33 +240,26 @@ export const initiatePayment = async (storeId: string, planId: string, method: s
 
     const cycle = normalizeCycle(billingCycle);
     const baseCharge = chargeForCycle(plan.price, cycle); // annual applies the discount
-    const paymentId = `pay_${uuidv4()}`;
     const currency = plan.currency;
 
     // Use a unique reference for Lenco
     const reference = `SP_SUB_${Date.now()}_${storeId.substring(0, 8).toUpperCase()}`;
 
-    // Apply available discount balance against the (possibly annual) charge.
-    const storeRes = await db.query('SELECT discount_balance FROM stores WHERE id = $1', [storeId]);
-    const availableDiscount = parseFloat(storeRes.rows[0]?.discount_balance || '0');
-    let finalAmount = baseCharge;
-    let appliedDiscount = 0;
+    const { paymentId, amount: finalAmount, discount: appliedDiscount } = await openPayment({
+        storeId, planId, method, reference, cycle, currency, charge: baseCharge,
+        notes: `Plan: ${plan.name} (${cycle}), Phone: ${phoneNumber || 'N/A'}`,
+    });
 
-    if (availableDiscount > 0) {
-        appliedDiscount = Math.min(availableDiscount, baseCharge);
-        finalAmount = baseCharge - appliedDiscount;
-
-        // Deduct from store's balance
-        await db.query('UPDATE stores SET discount_balance = discount_balance - $1 WHERE id = $2', [appliedDiscount, storeId]);
+    // Referral credit covered the whole charge. There is nothing to collect,
+    // and the gateway refuses a K0 collection, so the plan starts now.
+    if (finalAmount <= 0) {
+        await processSuccessfulPayment(reference, {});
+        return {
+            paymentId, reference, amount: 0, appliedDiscount, currency,
+            status: 'completed', lencoResult: null,
+            message: 'Paid in full with your referral credit.',
+        };
     }
-
-    // Insert pending payment record (billing_cycle drives the period extended on success)
-    await db.query(
-        `INSERT INTO subscription_payments
-        (id, store_id, amount, currency, plan_id, method, reference, notes, billing_cycle, created_at, status)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10)`,
-        [paymentId, storeId, finalAmount, currency, planId, method, reference, `Plan: ${plan.name} (${cycle}), Discount applied: ${appliedDiscount}, Phone: ${phoneNumber || 'N/A'}`, cycle, 'pending']
-    );
 
     let lencoResult = null;
     if (method === 'mobile-money' && phoneNumber) {
@@ -233,6 +320,13 @@ const assertOwnedReference = async (reference: string, storeId: string) => {
 
 export const verifyPayment = async (reference: string, storeId: string) => {
     await assertOwnedReference(reference, storeId);
+    // Already settled — including a payment referral credit covered in full,
+    // which the gateway has never heard of.
+    const settled = await db.query(
+        `SELECT id FROM subscription_payments WHERE reference = $1 AND store_id = $2 AND status = 'completed'`,
+        [reference, storeId],
+    );
+    if (settled.rowCount) return { success: true, status: 'completed', paymentId: settled.rows[0].id };
     try {
         const { secretKey, baseUrl } = getLencoConfig();
         const response = await axios.get(`${baseUrl}/collections/status/${encodeURIComponent(reference)}`, {
@@ -247,12 +341,14 @@ export const verifyPayment = async (reference: string, storeId: string) => {
 
         if (lencoData.status && lencoStatus === 'successful') {
             const paymentId = await processSuccessfulPayment(reference, lencoData.data);
-            return { success: true, paymentId };
+            // The Android app polls for `status`; the web reads `success`.
+            return { success: true, status: 'completed', paymentId };
         } else if (lencoData.status && lencoStatus !== 'failed') {
-            return { success: false, pending: true, message: `Payment status: ${lencoStatus || 'processing'}` };
+            return { success: false, pending: true, status: 'pending', message: `Payment status: ${lencoStatus || 'processing'}` };
         }
 
-        return { success: false, message: lencoData.data?.reasonForFailure || `Payment ${lencoStatus || 'failed'}` };
+        if (lencoStatus === 'failed') await failPayment(storeId, reference);
+        return { success: false, status: 'failed', message: lencoData.data?.reasonForFailure || `Payment ${lencoStatus || 'failed'}` };
     } catch (error: any) {
         console.error('Lenco Verification Error:', error.response?.data || error.message);
         throw new Error('Failed to verify payment with Lenco');
@@ -273,15 +369,10 @@ const processSuccessfulPayment = async (reference: string, lencoDetails: any) =>
         return processSuccessfulModulePayment(reference, lencoDetails);
     }
 
-    if (payment.status === 'completed') {
+    // 2. Mark payment as completed, spending any referral credit on it
+    if (!await completePayment(payment, lencoDetails.lencoReference ?? null)) {
         return payment.id; // Already processed
     }
-
-    // 2. Mark payment as completed
-    await db.query(
-        'UPDATE subscription_payments SET paid_at = NOW(), status = $1, transaction_id = $2 WHERE id = $3',
-        ['completed', lencoDetails.lencoReference, payment.id]
-    );
 
     // 3. Extend the subscription from the LATER of now / current end (so a renewal
     //    stacks on top of remaining time instead of truncating it), and grant the
@@ -366,6 +457,7 @@ export const cancelPayment = async (reference: string, storeId: string) => {
     if (result.rowCount === 0) {
         throw new Error('Payment not found or already processed');
     }
+    await withStoreLock(storeId, client => returnHeldCredit(client, storeId, reference));
 
     // Best effort to notify Lenco
     await LencoService.cancelTransaction(reference);
@@ -470,6 +562,7 @@ export const getSubscriptionHistory = async (storeId: string) => {
             id: row.id,
             planName,
             amount: parseFloat(row.amount),
+            discountApplied: Number(row.discount_applied) || 0,
             currency: row.currency,
             status: row.status === 'completed' ? 'succeeded' : row.status,
             startDate: safeStart.toISOString(),
@@ -517,6 +610,52 @@ const pushToStore = async (storeId: string, title: string, body: string) => {
     } catch { /* best effort */ }
 };
 
+/** Open (and, where a phone is known, prompt for) one store's plan renewal. */
+export const renewStorePlan = async (store: {
+    id: string; subscription_plan: string; subscription_billing_cycle?: string;
+}): Promise<boolean> => {
+    const storeId = store.id;
+    const plan = await getEffectivePlan(store.subscription_plan);
+    if (!plan) return false;
+    const cycle = normalizeCycle(store.subscription_billing_cycle);
+    const charge = chargeForCycle(plan.price, cycle);
+    if (charge <= 0) return false; // free plan — nothing to charge
+
+    const phone = await planOwnerPhone(storeId);
+    const reference = `SP_RENEW_PLAN_${Date.now()}_${storeId.substring(0, 8).toUpperCase()}`;
+    const { amount } = await openPayment({
+        storeId, planId: store.subscription_plan, method: 'mobile-money', reference, cycle,
+        currency: plan.currency, charge, notes: `Auto-renew: ${plan.name} (${cycle})`,
+    });
+
+    // Credit covers the renewal: nothing to approve, so just renew.
+    if (amount <= 0) {
+        await processSuccessfulPayment(reference, {});
+        return true;
+    }
+
+    let charged = false;
+    if (PLAN_AUTO_CHARGE && phone) {
+        try { await LencoService.chargeMobileMoney(amount, reference, phone); charged = true; }
+        catch (e: any) { console.warn(`[plan-renewal] charge init failed for ${storeId}:`, e.message); }
+    }
+
+    await db.query(
+        `UPDATE stores SET plan_renewal_attempts = plan_renewal_attempts + 1,
+                plan_last_renewal_at = NOW(), plan_last_renewal_reference = $2 WHERE id = $1`,
+        [storeId, reference]
+    );
+
+    await pushToStore(
+        storeId,
+        charged ? `Renewing your ${plan.name} plan` : `Your ${plan.name} plan renews soon`,
+        charged
+            ? `Approve the prompt on your phone to keep your ${plan.name} plan active (${plan.currency} ${amount}).`
+            : `Your ${plan.name} plan is about to expire. Open SalePilot to renew it.`,
+    );
+    return true;
+};
+
 /**
  * Auto-renew & dunning for subscription PLANS (mirrors the add-on renewal job).
  * Mobile-money has no stored mandate, so renewals are *initiated* near expiry and
@@ -529,13 +668,24 @@ export const runPlanRenewals = async (): Promise<number> => {
     let actions = 0;
 
     // --- Phase 1: confirm pending plan renewals ------------------------------
-    await db.query(
-        `UPDATE subscription_payments SET status = 'failed'
+    const stale = await db.query(
+        `SELECT store_id, reference FROM subscription_payments
           WHERE status = 'pending' AND reference LIKE 'SP_RENEW_PLAN_%'
             AND created_at < NOW() - INTERVAL '2 days'`
     );
+    for (const row of stale.rows) await failPayment(row.store_id, row.reference);
+    // A checkout somebody closed. It stays pending, because the money could
+    // still turn up, but it stops sitting on the shop's referral credit.
+    const abandoned = await db.query(
+        `SELECT store_id, reference FROM subscription_payments
+          WHERE status = 'pending' AND discount_held AND reference LIKE 'SP_SUB_%'
+            AND created_at < NOW() - INTERVAL '2 hours'`
+    );
+    for (const row of abandoned.rows) {
+        await withStoreLock(row.store_id, client => returnHeldCredit(client, row.store_id, row.reference));
+    }
     const pending = await db.query(
-        `SELECT reference FROM subscription_payments
+        `SELECT store_id, reference FROM subscription_payments
           WHERE status = 'pending' AND reference LIKE 'SP_RENEW_PLAN_%'
             AND created_at > NOW() - INTERVAL '2 days'`
     );
@@ -546,7 +696,7 @@ export const runPlanRenewals = async (): Promise<number> => {
                 await processSuccessfulPayment(row.reference, resp.data);
                 actions++;
             } else if (resp?.data?.status === 'failed') {
-                await db.query(`UPDATE subscription_payments SET status = 'failed' WHERE reference = $1`, [row.reference]);
+                await failPayment(row.store_id, row.reference);
             }
         } catch (e: any) {
             console.warn(`[plan-renewal] verify failed for ${row.reference}:`, e.message);
@@ -573,43 +723,7 @@ export const runPlanRenewals = async (): Promise<number> => {
     for (const store of due.rows) {
         const storeId = store.id as string;
         try {
-            const plan = await getEffectivePlan(store.subscription_plan);
-            if (!plan) continue;
-            const cycle = normalizeCycle(store.subscription_billing_cycle);
-            const amount = chargeForCycle(plan.price, cycle);
-            if (amount <= 0) continue; // free plan — nothing to charge
-
-            const phone = await planOwnerPhone(storeId);
-            const reference = `SP_RENEW_PLAN_${Date.now()}_${storeId.substring(0, 8).toUpperCase()}`;
-            const paymentId = `pay_${uuidv4()}`;
-
-            await db.query(
-                `INSERT INTO subscription_payments
-                    (id, store_id, amount, currency, plan_id, method, reference, notes, billing_cycle, created_at, status)
-                 VALUES ($1, $2, $3, $4, $5, 'mobile-money', $6, $7, $8, NOW(), 'pending')`,
-                [paymentId, storeId, amount, plan.currency, store.subscription_plan, reference, `Auto-renew: ${plan.name} (${cycle})`, cycle]
-            );
-
-            let charged = false;
-            if (PLAN_AUTO_CHARGE && phone) {
-                try { await LencoService.chargeMobileMoney(amount, reference, phone); charged = true; }
-                catch (e: any) { console.warn(`[plan-renewal] charge init failed for ${storeId}:`, e.message); }
-            }
-
-            await db.query(
-                `UPDATE stores SET plan_renewal_attempts = plan_renewal_attempts + 1,
-                        plan_last_renewal_at = NOW(), plan_last_renewal_reference = $2 WHERE id = $1`,
-                [storeId, reference]
-            );
-
-            await pushToStore(
-                storeId,
-                charged ? `Renewing your ${plan.name} plan` : `Your ${plan.name} plan renews soon`,
-                charged
-                    ? `Approve the prompt on your phone to keep your ${plan.name} plan active (${plan.currency} ${amount}).`
-                    : `Your ${plan.name} plan is about to expire. Open SalePilot to renew it.`,
-            );
-            actions++;
+            if (await renewStorePlan(store)) actions++;
         } catch (e: any) {
             console.error(`[plan-renewal] initiate failed for ${storeId}:`, e.message);
         }

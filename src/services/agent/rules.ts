@@ -77,6 +77,9 @@ export interface ProductRow {
     sku: string;
     barcode: string | null;
     stock: number;
+    /** False for a room night or a made-to-order dish: there is nothing to count,
+     *  so its stock figure (always 0) says nothing. Absent means counted. */
+    trackStock?: boolean;
     reorderPoint: number | null;
     safetyStock: number | null;
     unitsPerCarton: number | null;
@@ -91,6 +94,9 @@ export interface ProductRow {
     supplierName: string | null;
 }
 
+/** Whether the stock figure means anything for this product. */
+export const isCountedProduct = (p: Pick<ProductRow, 'trackStock'>): boolean => p.trackStock !== false;
+
 /**
  * At or below its reorder point.
  *
@@ -103,7 +109,7 @@ export const lowStockFindings = (products: ProductRow[], storeThreshold: number,
     void policy;
     const out: Finding[] = [];
     for (const p of products) {
-        if (p.status !== 'active') continue;
+        if (p.status !== 'active' || !isCountedProduct(p)) continue;
         if (!isLow({ stock: p.stock, reorderPoint: p.reorderPoint, safetyStock: p.safetyStock, unitsPerCarton: p.unitsPerCarton, unitOfMeasure: p.unitOfMeasure }, storeThreshold)) continue;
         const threshold = thresholdFor(p.reorderPoint, storeThreshold);
         const suggested = reorderQuantity(
@@ -137,7 +143,7 @@ export const lowStockFindings = (products: ProductRow[], storeThreshold: number,
 export const expiryFindings = (products: ProductRow[], policy: AgentPolicy, asOf: Date): Finding[] => {
     const out: Finding[] = [];
     for (const p of products) {
-        if (p.status !== 'active' || !p.expiryDate) continue;
+        if (p.status !== 'active' || !isCountedProduct(p) || !p.expiryDate) continue;
         if (num(p.stock) <= 0) continue; // nothing on the shelf to lose
         const expiry = new Date(`${String(p.expiryDate).slice(0, 10)}T00:00:00Z`);
         if (Number.isNaN(expiry.getTime())) continue;
@@ -174,7 +180,7 @@ export const deadStockFindings = (
 ): Finding[] => {
     const out: Finding[] = [];
     for (const p of products) {
-        if (p.status !== 'active') continue;
+        if (p.status !== 'active' || !isCountedProduct(p)) continue;
         if (num(p.stock) <= 0) continue;
         const since = p.lastSoldAt || p.firstStockedAt || null;
         if (!since) continue;
@@ -264,7 +270,9 @@ export const duplicateProductFindings = (products: ProductRow[]): Finding[] => {
 export const discontinuedCandidates = (products: ProductRow[], policy: AgentPolicy, asOf: Date): Finding[] => {
     const out: Finding[] = [];
     for (const p of products) {
-        if (p.status !== 'active') continue;
+        // An empty shelf is no evidence against a room or a dish, and this list
+        // is what gets archived.
+        if (p.status !== 'active' || !isCountedProduct(p)) continue;
         if (num(p.stock) > 0) continue;
         const since = p.lastSoldAt;
         const days = since ? daysBetween(asOf, new Date(since)) : policy.deadStockDays;

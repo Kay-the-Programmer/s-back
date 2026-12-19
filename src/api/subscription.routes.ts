@@ -115,4 +115,17 @@ router.post('/cancel/:reference', protect, requirePermission('billing:manage'), 
  */
 router.get('/history/:storeId', protect, requirePermission('billing:manage'), subscriptionController.getHistory);
 
+/**
+ * @openapi
+ * /subscriptions/referrals:
+ *   get: { tags: [Subscriptions], summary: The caller's referral code, credit and referrals, security: [{ bearerAuth: [] }] }
+ * /subscriptions/referrals/check/{code}:
+ *   get: { tags: [Subscriptions], summary: Whether a referral code exists (public) }
+ *
+ * Under /subscriptions because that prefix stays open to a shop whose plan has
+ * lapsed, which is exactly the shop that wants to see its credit.
+ */
+router.get('/referrals', protect, subscriptionController.getReferrals);
+router.get('/referrals/check/:code', subscriptionController.checkReferralCode);
+
 export default router;

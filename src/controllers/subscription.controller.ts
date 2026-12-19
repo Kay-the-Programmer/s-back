@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import * as subscriptionService from '../services/subscription.service';
+import { referralService } from '../services/referral.service';
 import { getPageModuleMap } from '../services/catalog.service';
 
 export const getPlans = async (req: Request, res: Response) => {
@@ -116,6 +117,26 @@ export const updatePlanAutoRenew = async (req: Request, res: Response) => {
     } catch (error) {
         console.error('Error updating plan auto-renew:', error);
         res.status(500).json({ error: 'Failed to update auto-renew' });
+    }
+};
+
+/** The caller's referral code, credit and who they have brought in. */
+export const getReferrals = async (req: Request, res: Response) => {
+    try {
+        res.json(await referralService.getSummary(req.user!.id));
+    } catch (error) {
+        console.error('Error reading referrals:', error);
+        res.status(500).json({ error: 'Failed to load your referrals' });
+    }
+};
+
+/** Public: is this code real? Says nothing about whose it is. */
+export const checkReferralCode = async (req: Request, res: Response) => {
+    try {
+        res.json({ valid: await referralService.isValidCode(req.params.code) });
+    } catch (error) {
+        console.error('Error checking referral code:', error);
+        res.status(500).json({ error: 'Failed to check the referral code' });
     }
 };
 

@@ -22,7 +22,9 @@ router.get('/vapid-public-key', pushController.getVapidPublicKey);
  * /push/subscribe:
  *   post:
  *     tags: [Push Notifications]
- *     summary: Subscribe a device to push notifications
+ *     summary: Subscribe a device to the signed-in user's push notifications
+ *     security:
+ *       - bearerAuth: []
  *     requestBody:
  *       required: true
  *       content:
@@ -31,14 +33,16 @@ router.get('/vapid-public-key', pushController.getVapidPublicKey);
  *             type: object
  *             description: Web Push subscription object
  */
-router.post('/subscribe', pushController.subscribe);
+router.post('/subscribe', protect, pushController.subscribe);
 
 /**
  * @openapi
  * /push/unsubscribe:
  *   post:
  *     tags: [Push Notifications]
- *     summary: Unsubscribe a device from push notifications
+ *     summary: Unsubscribe one of the signed-in user's devices
+ *     security:
+ *       - bearerAuth: []
  *     requestBody:
  *       required: true
  *       content:
@@ -47,7 +51,7 @@ router.post('/subscribe', pushController.subscribe);
  *             type: object
  *             description: Web Push subscription object
  */
-router.post('/unsubscribe', pushController.unsubscribe);
+router.post('/unsubscribe', protect, pushController.unsubscribe);
 
 /**
  * @openapi

@@ -507,6 +507,48 @@ const login = async (id) => {
     check('a cashier cannot change where the shop files its tax', sneaky.status === 403,
         `status=${sneaky.status}`);
 
+    /* ── 11. The switch and the rates save, without wiping the credentials ── */
+    // saveConfig used to INSERT the NULLs of a partial patch, which Postgres
+    // refuses before it ever reaches ON CONFLICT — so both of these failed
+    // every time, and the request hung.
+    const before = await db.query('SELECT tpin, bhf_id, dvc_srl_no, vsdc_url FROM zra_config WHERE store_id = $1', [STORE]);
+    const off = await req('POST', '/zra/enabled', { enabled: false }, OWNER_H);
+    const on = await req('POST', '/zra/enabled', { enabled: true }, OWNER_H);
+    check('the owner can pause and resume sending to ZRA',
+        off.status === 200 && off.data?.enabled === false && on.status === 200 && on.data?.enabled === true,
+        `off=${off.status} on=${on.status}`);
+    const rates = await req('POST', '/zra/rates', { rates: { A: 16, TL: 2 } }, OWNER_H);
+    check('the owner can save the tax rates', rates.status === 200 && rates.data?.rates?.TL === 2,
+        `status=${rates.status}`);
+    const after = await db.query('SELECT tpin, bhf_id, dvc_srl_no, vsdc_url FROM zra_config WHERE store_id = $1', [STORE]);
+    check('and neither wipes the shop\'s TPIN, branch, serial or VSDC address',
+        JSON.stringify(before.rows[0]) === JSON.stringify(after.rows[0]));
+
+    /* ── 12. Product codes, many at a time, from the setup wizard ── */
+    await db.query('UPDATE products SET zra_item_class_code = NULL WHERE id = ANY($1)', [[LOOSE, BREAD]]);
+    const missingList = await req('GET', '/zra/products?missing=1', null, OWNER_H);
+    check('the wizard lists exactly the products ZRA would refuse',
+        missingList.status === 200 && missingList.data?.missing === 2
+        && (missingList.data?.products ?? []).map(p => p.id).sort().join() === [LOOSE, BREAD].sort().join(),
+        `missing=${missingList.data?.missing}`);
+    const badCode = await req('POST', '/zra/products/classify', { productIds: [LOOSE], itemClassCode: '12-34' }, OWNER_H);
+    check('a code that is not 8–10 digits is refused in words', badCode.status === 400 && /8 to 10 digits/.test(badCode.data?.message ?? ''),
+        `status=${badCode.status}`);
+    const cashierCodes = await req('POST', '/zra/products/classify', { productIds: [LOOSE], itemClassCode: '50192100' }, CASH_H);
+    check('a cashier cannot change product tax codes', cashierCodes.status === 403, `status=${cashierCodes.status}`);
+    const bulk = await req('POST', '/zra/products/classify', {
+        productIds: [LOOSE, BREAD, 'some-other-shops-product'], itemClassCode: '5019 2100',
+    }, OWNER_H);
+    check('one code is set on many products at once, and only on this shop\'s',
+        bulk.status === 200 && bulk.data?.updated === 2 && bulk.data?.missing === 0,
+        `status=${bulk.status} updated=${bulk.data?.updated} missing=${bulk.data?.missing}`);
+    const override = await req('POST', '/zra/products/classify', { productIds: [BREAD], itemClassCode: '50181905', taxType: 'D' }, OWNER_H);
+    const breadRow = await db.query('SELECT zra_item_class_code, zra_tax_type FROM products WHERE id = $1', [BREAD]);
+    check('a tax-type override is stored alongside the code',
+        override.status === 200 && breadRow.rows[0]?.zra_item_class_code === '50181905' && breadRow.rows[0]?.zra_tax_type === 'D');
+    const badTax = await req('POST', '/zra/products/classify', { productIds: [BREAD], itemClassCode: '50181905', taxType: 'TOT' }, OWNER_H);
+    check('a tax type ZRA will not take through this endpoint is refused', badTax.status === 400, `status=${badTax.status}`);
+
     await cleanup();
     await db.end();
 

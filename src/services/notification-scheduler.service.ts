@@ -1,5 +1,6 @@
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
+import { referralService } from './referral.service';
 import { getScheduledTipTemplates, sendTemplatedEmail } from './email-template.service';
 
 export const notificationSchedulerService = {
@@ -22,7 +23,7 @@ export const notificationSchedulerService = {
             // Ids are TEXT and not all follow that shape (e.g. seeded 'user-fintest-...'),
             // so only rows whose second segment is numeric are considered.
             const usersResult = await db.query(`
-                SELECT id, name, email, referral_code,
+                SELECT id, name, email,
                 (EXTRACT(EPOCH FROM (NOW() - TO_TIMESTAMP(CAST(SPLIT_PART(id, '-', 2) AS BIGINT) / 1000.0))) / 86400)::INT as days_since_reg
                 FROM users
                 WHERE id LIKE 'user-%'
@@ -42,7 +43,7 @@ export const notificationSchedulerService = {
 
                     const sent = await sendTemplatedEmail(tip.key, user.email, {
                         userName: user.name || 'there',
-                        referralCode: user.referral_code || 'N/A',
+                        referralCode: (await referralService.ensureReferralCode(user.id)) || '',
                     });
 
                     if (sent) {

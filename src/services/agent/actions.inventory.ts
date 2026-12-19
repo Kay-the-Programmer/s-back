@@ -24,7 +24,7 @@ import { reorderQuantity, thresholdFor } from '../reorder';
 import { capped, metric, money, planOf, qty, windowBasis, windowForDays } from './format';
 import * as q from './queries';
 import {
-    adjustmentNeedsManager, deadStockFindings, discontinuedCandidates, duplicateProductFindings,
+    adjustmentNeedsManager, deadStockFindings, discontinuedCandidates, duplicateProductFindings, isCountedProduct,
     expiryFindings, lowStockFindings, num, reconciliationFindings, round2,
 } from './rules';
 import type { ActionSpec, AgentContext, AgentPlan, AppliedResult, PlannedChange } from './types';
@@ -84,7 +84,7 @@ const stockSnapshot: ActionSpec = {
         const value = round2(active.reduce((s, p) => s + num(p.stock) * num(p.costPrice), 0));
         const units = round2(active.reduce((s, p) => s + num(p.stock), 0));
         const low = lowStockFindings(active, cfg.lowStockThreshold, ctx.policy);
-        const out = active.filter(p => num(p.stock) <= 0).length;
+        const out = active.filter(p => isCountedProduct(p) && num(p.stock) <= 0).length;
         return planOf('inventory.stock_snapshot', params, {
             headline: `${active.length} active products, ${qty(units)} units, worth ${money(ctx, value)} at cost`,
             metrics: [

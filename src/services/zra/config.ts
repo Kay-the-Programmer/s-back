@@ -94,16 +94,23 @@ export const saveConfig = async (
     storeId: string,
     patch: Partial<Omit<ZraConfig, 'storeId'>>,
 ): Promise<void> => {
+    // The INSERT side must hold a COMPLETE row even when this is really an
+    // update: Postgres checks NOT NULL on the proposed row before it looks for
+    // the conflict. Inserting the raw NULLs of a partial patch (only `enabled`,
+    // only `rates`) failed every time — so the on/off switch and the rates
+    // editor never saved. The UPDATE side reads the parameters, not EXCLUDED,
+    // so those '' placeholders never overwrite a stored value.
     await db.query(
         `INSERT INTO zra_config (store_id, vsdc_url, tpin, bhf_id, dvc_srl_no, enabled, rates)
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6, FALSE), COALESCE($7, '{}'::jsonb))
+         VALUES ($1, COALESCE($2::text, ''), COALESCE($3::text, ''), COALESCE($4::text, ''),
+                 COALESCE($5::text, ''), COALESCE($6::boolean, FALSE), COALESCE($7::jsonb, '{}'::jsonb))
          ON CONFLICT (store_id) DO UPDATE SET
-            vsdc_url   = COALESCE(EXCLUDED.vsdc_url,   zra_config.vsdc_url),
-            tpin       = COALESCE(EXCLUDED.tpin,       zra_config.tpin),
-            bhf_id     = COALESCE(EXCLUDED.bhf_id,     zra_config.bhf_id),
-            dvc_srl_no = COALESCE(EXCLUDED.dvc_srl_no, zra_config.dvc_srl_no),
-            enabled    = COALESCE($6, zra_config.enabled),
-            rates      = COALESCE($7, zra_config.rates),
+            vsdc_url   = COALESCE($2::text, zra_config.vsdc_url),
+            tpin       = COALESCE($3::text, zra_config.tpin),
+            bhf_id     = COALESCE($4::text, zra_config.bhf_id),
+            dvc_srl_no = COALESCE($5::text, zra_config.dvc_srl_no),
+            enabled    = COALESCE($6::boolean, zra_config.enabled),
+            rates      = COALESCE($7::jsonb, zra_config.rates),
             updated_at = NOW()`,
         [
             storeId, patch.vsdcUrl ?? null, patch.tpin ?? null, patch.bhfId ?? null,
@@ -224,4 +231,92 @@ export const unclassifiedProducts = async (storeId: string, limit = 200) => {
         [storeId],
     );
     return { total: countRows[0]?.n ?? 0, sample: rows };
+};
+
+/* ───────────────────── product classification ───────────────────── */
+
+/**
+ * A ZRA item classification code: UNSPSC, as digits. ZRA's list is at the
+ * commodity level (8 digits) and the spec allows up to 10, so 8–10 digits is
+ * accepted. Anything else is refused here, in a sentence, rather than at the
+ * counter as a result code.
+ */
+export const ITEM_CLASS_RE = /^\d{8,10}$/;
+
+export interface ZraProductRow {
+    id: string;
+    name: string;
+    category: string | null;
+    itemClassCode: string | null;
+    taxType: string | null;
+}
+
+/**
+ * The shop's live products with their ZRA fields, for the wizard's classify
+ * step. `missing` narrows to the ones ZRA would refuse today.
+ */
+export const listProductsForZra = async (
+    storeId: string,
+    opts: { missing?: boolean; q?: string; limit?: number } = {},
+): Promise<{ total: number; missing: number; products: ZraProductRow[] }> => {
+    const limit = Math.min(Math.max(Number(opts.limit) || 300, 1), 1000);
+    const q = String(opts.q ?? '').trim();
+    const params: unknown[] = [storeId];
+    let where = `p.store_id = $1 AND p.status <> 'archived'`;
+    if (opts.missing) where += ` AND (p.zra_item_class_code IS NULL OR p.zra_item_class_code = '')`;
+    if (q) {
+        params.push(`%${q}%`);
+        where += ` AND (p.name ILIKE $${params.length} OR c.name ILIKE $${params.length})`;
+    }
+    params.push(limit);
+    const { rows } = await db.query(
+        `SELECT p.id, p.name, c.name AS category, p.zra_item_class_code, p.zra_tax_type
+           FROM products p LEFT JOIN categories c ON c.id = p.category_id
+          WHERE ${where}
+          ORDER BY c.name NULLS LAST, p.name
+          LIMIT $${params.length}`,
+        params,
+    );
+    const { rows: counts } = await db.query(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE zra_item_class_code IS NULL OR zra_item_class_code = '')::int AS missing
+           FROM products WHERE store_id = $1 AND status <> 'archived'`,
+        [storeId],
+    );
+    return {
+        total: counts[0]?.total ?? 0,
+        missing: counts[0]?.missing ?? 0,
+        products: rows.map((r: any) => ({
+            id: r.id,
+            name: r.name,
+            category: r.category ?? null,
+            itemClassCode: r.zra_item_class_code || null,
+            taxType: r.zra_tax_type || null,
+        })),
+    };
+};
+
+/**
+ * Give many products one classification at once. A shelf of soft drinks all
+ * share a code, and making an owner type it forty times is how they give up.
+ *
+ * Scoped by store in the UPDATE itself, so an id from another shop is simply
+ * not matched. `taxType` undefined leaves the override alone; '' clears it,
+ * so the product goes back to following its own tax class.
+ */
+export const classifyProducts = async (
+    storeId: string,
+    productIds: string[],
+    itemClassCode: string,
+    taxType: string | undefined,
+): Promise<number> => {
+    if (!productIds.length) return 0;
+    const { rowCount } = await db.query(
+        `UPDATE products
+            SET zra_item_class_code = $3,
+                zra_tax_type = CASE WHEN $4::boolean THEN NULLIF($5, '') ELSE zra_tax_type END
+          WHERE store_id = $1 AND id = ANY($2::text[])`,
+        [storeId, productIds, itemClassCode, taxType !== undefined, taxType ?? ''],
+    );
+    return rowCount ?? 0;
 };

@@ -61,6 +61,7 @@ const toProduct = (r: any): ProductRow & { firstStockedAt: string | null } => ({
     sku: String(r.sku ?? ''),
     barcode: r.barcode ?? null,
     stock: num(r.stock),
+    trackStock: r.track_stock !== false,
     reorderPoint: r.reorder_point === null || r.reorder_point === undefined ? null : num(r.reorder_point),
     safetyStock: r.safety_stock === null || r.safety_stock === undefined ? null : num(r.safety_stock),
     unitsPerCarton: r.units_per_carton === null || r.units_per_carton === undefined ? null : num(r.units_per_carton),
@@ -85,7 +86,7 @@ const toProduct = (r: any): ProductRow & { firstStockedAt: string | null } => ({
  */
 export const loadProducts = async (storeId: string): Promise<(ProductRow & { firstStockedAt: string | null })[]> => {
     const { rows } = await db.query(
-        `SELECT p.id, p.name, p.sku, p.barcode, p.stock, p.reorder_point, p.safety_stock,
+        `SELECT p.id, p.name, p.sku, p.barcode, p.stock, p.track_stock, p.reorder_point, p.safety_stock,
                 p.units_per_carton, p.unit_of_measure, p.cost_price, p.price, p.status,
                 p.expiry_date, p.created_at, p.supplier_id, s.name AS supplier_name,
                 last_sale.sold_at AS last_sold_at

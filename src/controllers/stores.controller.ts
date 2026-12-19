@@ -1,3 +1,4 @@
+import { referralService } from '../services/referral.service';
 import express from 'express';
 import crypto from 'crypto';
 import db from '../db_client';
@@ -219,6 +220,9 @@ export const registerStore = async (req: express.Request, res: express.Response)
       }
 
       await db.query('COMMIT');
+
+      // Opening a shop is what a referral pays out on (never throws).
+      await referralService.onShopOpened(user.id, req.body.referralCode);
 
       // 5. Paid plan + an actionable payment method → initiate payment now.
       // Otherwise the store simply starts its trial and pays in-app later —

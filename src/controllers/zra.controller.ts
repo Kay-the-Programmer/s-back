@@ -12,8 +12,8 @@
 
 import type express from 'express';
 import {
-    DEFAULT_RATES, getConfig, markInitialized, rememberDeviceIds, saveConfig,
-    unclassifiedProducts, validateCredentials,
+    DEFAULT_RATES, ITEM_CLASS_RE, classifyProducts, getConfig, listProductsForZra,
+    markInitialized, rememberDeviceIds, saveConfig, unclassifiedProducts, validateCredentials,
 } from '../services/zra/config';
 import {
     EXAMPLE_VSDC_URL, ZRA_ENDPOINTS, ZRA_OK, plainResult, TAX_TYPES,
@@ -194,6 +194,52 @@ export const setRates = async (req: express.Request, res: express.Response) => {
     }
     await saveConfig(storeId, { rates });
     return res.json({ rates });
+};
+
+/** The products and their ZRA codes, for the wizard's classify step. */
+export const listProducts = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return res.status(400).json({ message: 'No shop selected.' });
+    const result = await listProductsForZra(storeId, {
+        missing: req.query.missing === '1' || req.query.missing === 'true',
+        q: typeof req.query.q === 'string' ? req.query.q : undefined,
+        limit: Number(req.query.limit) || undefined,
+    });
+    return res.json(result);
+};
+
+/** Give a set of products one ZRA classification (and optionally a tax-type override). */
+export const classify = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return res.status(400).json({ message: 'No shop selected.' });
+
+    const ids: string[] = Array.isArray(req.body?.productIds)
+        ? req.body.productIds.filter((x: unknown) => typeof x === 'string' && x).slice(0, 1000)
+        : [];
+    if (!ids.length) return res.status(400).json({ message: 'Pick at least one product.' });
+
+    const code = String(req.body?.itemClassCode ?? '').replace(/\s+/g, '');
+    if (!ITEM_CLASS_RE.test(code)) {
+        return res.status(400).json({
+            message: 'A ZRA item code is 8 to 10 digits, like 50202306. Look it up in the UNSPSC list and type the digits only.',
+        });
+    }
+
+    let taxType: string | undefined;
+    if (req.body?.taxType !== undefined && req.body?.taxType !== null) {
+        taxType = String(req.body.taxType).trim();
+        if (taxType && !(taxType in TAX_TYPES)) {
+            return res.status(400).json({ message: 'That tax type is not one ZRA accepts.' });
+        }
+    }
+
+    const updated = await classifyProducts(storeId, ids, code, taxType);
+    const { missing } = await listProductsForZra(storeId, { limit: 1 });
+    return res.json({
+        updated,
+        missing,
+        message: `${updated} product${updated === 1 ? '' : 's'} classified.`,
+    });
 };
 
 /* ───────────────────────── the till's end ───────────────────────── */

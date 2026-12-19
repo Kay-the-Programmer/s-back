@@ -153,19 +153,17 @@ export const registerUser = async (req: express.Request, res: express.Response) 
         // Generate verification OTP
         const verificationToken = generateOTP();
 
-        const referralCode = referralService.generateReferralCode();
-        const signupReferralCode = req.body.referralCode;
 
         const insertResult = await db.query(
-            'INSERT INTO users(id, name, email, password_hash, role, verification_token, is_verified, referral_code) VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, email, role, phone, is_verified, referral_code',
-            [id, String(name), normEmail, password_hash, role, verificationToken, false, referralCode]
+            'INSERT INTO users(id, name, email, password_hash, role, verification_token, is_verified) VALUES($1, $2, $3, $4, $5, $6, $7) RETURNING id, name, email, role, phone, is_verified',
+            [id, String(name), normEmail, password_hash, role, verificationToken, false]
         );
         const newUser = insertResult.rows[0];
 
-        // Process referral if provided
-        if (signupReferralCode) {
-            await referralService.processReferral(newUser.id, signupReferralCode);
-        }
+        // Who sent them. The reward is paid when they open their first shop.
+        const referralApplied = req.body.referralCode
+            ? await referralService.attribute(newUser.id, req.body.referralCode)
+            : undefined;
 
         // Send OTP verification email. The account is created either way (the
         // user can "Resend code" later), but the client is told the truth.
@@ -183,6 +181,7 @@ export const registerUser = async (req: express.Request, res: express.Response) 
             ...newUser,
             requiresVerification: true,
             emailSent,
+            referralApplied,
         });
 
         return res.status(201).json(userResponse);
@@ -217,19 +216,17 @@ export const registerCustomer = async (req: express.Request, res: express.Respon
 
         // Verification logic
         const verificationToken = generateOTP();
-        const referralCode = referralService.generateReferralCode();
-        const signupReferralCode = req.body.referralCode;
 
         const insertResult = await db.query(
-            'INSERT INTO users(id, name, email, password_hash, role, phone, verification_token, is_verified, referral_code) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, name, email, role, phone, is_verified, referral_code',
-            [id, String(name), normEmail, password_hash, role, phone || null, verificationToken, false, referralCode]
+            'INSERT INTO users(id, name, email, password_hash, role, phone, verification_token, is_verified) VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, email, role, phone, is_verified',
+            [id, String(name), normEmail, password_hash, role, phone || null, verificationToken, false]
         );
         const newUser = insertResult.rows[0];
 
-        // Process referral if provided
-        if (signupReferralCode) {
-            await referralService.processReferral(newUser.id, signupReferralCode);
-        }
+        // Who sent them. The reward is paid when they open their first shop.
+        const referralApplied = req.body.referralCode
+            ? await referralService.attribute(newUser.id, req.body.referralCode)
+            : undefined;
 
         // Send verification email
         let emailSent = false;
@@ -242,6 +239,7 @@ export const registerCustomer = async (req: express.Request, res: express.Respon
             ...newUser,
             requiresVerification: true,
             emailSent,
+            referralApplied,
         });
 
         return res.status(201).json(userResponse);
@@ -323,9 +321,6 @@ export const verifyEmail = async (req: express.Request, res: express.Response) =
         // Mark verified and clear token
         await db.query('UPDATE users SET is_verified = TRUE, verification_token = NULL WHERE id = $1', [user.id]);
         
-        // Trigger referral reward
-        await referralService.rewardReferrer(user.id);
-        
         invalidateUserCache(user.id);
 
         res.json({ message: 'Email verified successfully' });
@@ -363,9 +358,6 @@ export const verifyRegistration = async (req: express.Request, res: express.Resp
             [user.id]
         );
 
-        // Trigger referral reward
-        await referralService.rewardReferrer(user.id);
-        
         invalidateUserCache(user.id);
 
         // Fetch user's name and send a welcome email (fire-and-forget)

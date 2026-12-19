@@ -162,12 +162,16 @@ export const protect = async (req: express.Request, res: express.Response, next:
             // exempting it would let a suspended or unpaid shop keep trading
             // on mobile money with the rest of the app locked.
             const storeAgnostic = /^\/api\/(auth|stores|subscriptions)(\/|$|\?)/.test(enforcePath);
-            // Read-only notification polling stays reachable even when the store is
+            // Notification polling stays reachable even when the store is
             // suspended/canceled: it's the only channel that can still deliver the
             // suspend/cancel notice explaining why access was cut off. Blocking it
             // would create a catch-22 where the notice can never be seen.
             const isNotificationRead =
-                req.method === 'GET' && /^\/api\/notifications(\/|$|\?)/.test(enforcePath);
+                (req.method === 'GET' && /^\/api\/notifications(\/|$|\?)/.test(enforcePath))
+                // Dismissing one too, or the notice comes back on every poll.
+                || (req.method === 'PATCH' && /^\/api\/notifications\/[^/?]+\/read(\/|$|\?)/.test(enforcePath))
+                // And registering a device, so the notice can reach a phone.
+                || /^\/api\/push\/(un)?subscribe(\/|$|\?)/.test(enforcePath);
             try {
                 if (!storeAgnostic && !isNotificationRead && user.currentStoreId && user.role !== 'superadmin' && user.role !== 'customer') {
                     const storeRes = await db.query('SELECT status, subscription_status, subscription_ends_at, status_reason FROM stores WHERE id = $1', [user.currentStoreId]);

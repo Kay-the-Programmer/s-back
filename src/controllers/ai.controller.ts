@@ -480,7 +480,7 @@ async function getBusinessStrategyContext(storeId: string) {
     // Inventory health - Extended
     const inventoryHealth = await db.query(
         `SELECT 
-            COUNT(CASE WHEN stock <= COALESCE(reorder_point, 10) THEN 1 END) as low_stock_count,
+            COUNT(CASE WHEN ${lowStockSql('', '(SELECT low_stock_threshold FROM store_settings WHERE store_id = $1)')} THEN 1 END) as low_stock_count,
             COUNT(*) as total_products,
             COALESCE(SUM(stock * COALESCE(cost_price, 0)), 0) as inventory_value
          FROM products WHERE store_id = $1 AND status = 'active'`,

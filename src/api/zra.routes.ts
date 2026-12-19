@@ -18,19 +18,29 @@ import express from 'express';
 import { protect } from '../middleware/auth.middleware';
 import { requirePermission } from '../auth/rbac';
 import {
-    beginInitialize, claimWork, completeInitialize, getReceipt, getSetup,
-    reportWork, retryAll, setEnabled, setRates,
+    beginInitialize, claimWork, classify, completeInitialize, getReceipt, getSetup,
+    listProducts, reportWork, retryAll, setEnabled, setRates,
 } from '../controllers/zra.controller';
 
 const router = express.Router();
 
+/**
+ * Express 4 does not catch a rejected async handler: the request just hangs,
+ * and the setup screen spins forever. Hand the error to the error middleware
+ * so the owner gets an answer.
+ */
+const safe = (fn: (req: express.Request, res: express.Response) => Promise<unknown>): express.RequestHandler =>
+    (req, res, next) => { fn(req, res).catch(next); };
+
 // ── The owner's setup screen ──
-router.get('/setup', protect, requirePermission('settings:read'), getSetup);
-router.post('/initialize/begin', protect, requirePermission('settings:manage'), beginInitialize);
-router.post('/initialize/complete', protect, requirePermission('settings:manage'), completeInitialize);
-router.post('/enabled', protect, requirePermission('settings:manage'), setEnabled);
-router.post('/rates', protect, requirePermission('settings:manage'), setRates);
-router.post('/retry', protect, requirePermission('settings:manage'), retryAll);
+router.get('/setup', protect, requirePermission('settings:read'), safe(getSetup));
+router.post('/initialize/begin', protect, requirePermission('settings:manage'), safe(beginInitialize));
+router.post('/initialize/complete', protect, requirePermission('settings:manage'), safe(completeInitialize));
+router.post('/enabled', protect, requirePermission('settings:manage'), safe(setEnabled));
+router.post('/rates', protect, requirePermission('settings:manage'), safe(setRates));
+router.post('/retry', protect, requirePermission('settings:manage'), safe(retryAll));
+router.get('/products', protect, requirePermission('settings:read'), safe(listProducts));
+router.post('/products/classify', protect, requirePermission('settings:manage'), safe(classify));
 
 // ── The till, which is the only machine that can reach the VSDC ──
 router.get('/work', protect, requirePermission('sales:perform'), claimWork);

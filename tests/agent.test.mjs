@@ -21,7 +21,7 @@ import { DEFAULT_POLICY, parsePolicy } from '../dist/services/agent/policy.js';
 import {
     adjustmentNeedsManager, cancellationPatternFindings, cashVarianceFindings,
     deadStockFindings, discountOutlierFindings, duplicateProductFindings, duplicateSaleFindings,
-    expiryFindings, incompleteSaleFindings, lowStockFindings, normalizeName,
+    discontinuedCandidates, expiryFindings, incompleteSaleFindings, lowStockFindings, normalizeName,
     overdueInvoiceFindings, paymentMismatchFindings, reconciliationFindings, suspiciousFindings,
 } from '../dist/services/agent/rules.js';
 
@@ -327,6 +327,16 @@ test('nothing on the shelf is critical, not a warning', () => {
 });
 test('archived products are not reported', () => {
     assert.equal(lowStockFindings([product({ stock: 0, status: 'archived' })], 5, POLICY).length, 0);
+});
+test('a room or made-to-order dish has no shelf to run out of', () => {
+    const dish = product({ stock: 0, reorderPoint: 5, trackStock: false });
+    assert.equal(lowStockFindings([dish], 5, POLICY).length, 0);
+    assert.equal(lowStockFindings([{ ...dish, trackStock: true }], 5, POLICY).length, 1);
+});
+test('a room or dish that never sold is not offered for archiving', () => {
+    const dish = product({ stock: 0, trackStock: false });
+    assert.equal(discontinuedCandidates([dish], POLICY, new Date('2026-06-15T00:00:00Z')).length, 0);
+    assert.equal(discontinuedCandidates([{ ...dish, trackStock: true }], POLICY, new Date('2026-06-15T00:00:00Z')).length, 1);
 });
 test('the suggested order comes from the shared reorder rule', () => {
     const f = lowStockFindings([product({ stock: 2, reorderPoint: 5 })], 0, POLICY)[0];

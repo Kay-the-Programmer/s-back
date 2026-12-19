@@ -8,6 +8,22 @@ export interface PushNotificationPayload {
     url?: string;
 }
 
+/** Devices a push reached, and devices it did not. */
+export interface PushResult {
+    sent: number;
+    failed: number;
+}
+
+/** FCM refuses a multicast to more devices than this, and then sends to none. */
+const FCM_BATCH = 500;
+/** FCM refuses a message over 4 KB. The whole text is in the app. */
+const MAX_PUSH_BODY = 240;
+
+const clip = (text: string, max: number) => {
+    const chars = Array.from(text);
+    return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text;
+};
+
 class PushService {
     /**
      * Send a push notification to specific users
@@ -64,71 +80,85 @@ class PushService {
     }
 
     /**
-     * Send a push notification to all subscribed users
+     * Push to a store's devices WITHOUT writing an inbox entry per person, for
+     * callers that already wrote one entry for the whole store. (sendToStore
+     * would put the same message in every inbox twice.) The owner is included
+     * even while they are working in another of their shops.
      */
-    async broadcast(payload: PushNotificationPayload) {
-        try {
-            const result = await db.query('SELECT endpoint FROM push_subscriptions');
-            const tokens = result.rows.map(sub => sub.endpoint).filter(Boolean);
-
-            if (tokens.length === 0) {
-                console.log('No push tokens found for broadcast');
-                return;
-            }
-
-            return this.sendToTokens(tokens, payload);
-        } catch (error) {
-            console.error('Error in broadcast:', error);
-        }
+    async pushToStoreDevices(storeId: string, payload: PushNotificationPayload): Promise<PushResult> {
+        const { rows } = await db.query(
+            `SELECT DISTINCT p.endpoint
+               FROM push_subscriptions p
+               JOIN users u ON u.id = p.user_id
+              WHERE u.current_store_id = $1
+                 OR u.id = (SELECT owner_id FROM stores WHERE id = $1)`,
+            [storeId],
+        );
+        return this.sendToTokens(rows.map(r => r.endpoint), payload);
     }
 
     /**
-     * Internal: Send to raw FCM tokens
+     * Push to everybody working in, or owning, an active store. Shoppers also
+     * have accounts and devices; messages to shops are not for them.
      */
-    private async sendToTokens(tokens: string[], payload: PushNotificationPayload) {
-        const messagePayload = {
-            notification: {
-                title: payload.title,
-                body: payload.body,
-            },
-            data: {
-                url: payload.url || '/',
-            },
-            tokens: tokens
-        };
+    async broadcast(payload: PushNotificationPayload): Promise<PushResult> {
+        const { rows } = await db.query(
+            `SELECT DISTINCT p.endpoint
+               FROM push_subscriptions p
+               JOIN users u ON u.id = p.user_id
+               JOIN stores s ON s.id = u.current_store_id OR s.owner_id = u.id
+              WHERE s.status = 'active' AND u.role NOT IN ('customer', 'superadmin')`,
+        );
+        return this.sendToTokens(rows.map(r => r.endpoint), payload);
+    }
 
-        try {
-            const response = await admin.messaging().sendEachForMulticast(messagePayload);
+    /**
+     * Internal: send to raw FCM tokens, in batches FCM accepts. Never throws:
+     * one refused batch must not cost the others their message, and the caller
+     * gets a count of what did not go.
+     */
+    private async sendToTokens(endpoints: string[], payload: PushNotificationPayload): Promise<PushResult> {
+        const tokens = [...new Set(endpoints.filter(Boolean))];
+        const result: PushResult = { sent: 0, failed: 0 };
+        const dead: string[] = [];
 
-            console.log(`FCM: Successfully sent ${response.successCount} messages; ${response.failureCount} failed.`);
-
-            if (response.failureCount > 0) {
-                // Clean up invalid tokens
-                const tokensToDelete: string[] = [];
+        for (let i = 0; i < tokens.length; i += FCM_BATCH) {
+            const batch = tokens.slice(i, i + FCM_BATCH);
+            try {
+                const response = await admin.messaging().sendEachForMulticast({
+                    notification: {
+                        title: clip(payload.title, 100),
+                        body: clip(payload.body, MAX_PUSH_BODY),
+                    },
+                    data: { url: payload.url || '/' },
+                    tokens: batch,
+                });
+                result.sent += response.successCount;
+                result.failed += response.failureCount;
                 response.responses.forEach((resp, idx) => {
-                    if (!resp.success) {
-                        const errorCode = resp.error?.code;
-                        if (errorCode === 'messaging/invalid-registration-token' ||
-                            errorCode === 'messaging/registration-token-not-registered') {
-                            tokensToDelete.push(tokens[idx]);
-                        }
+                    const code = resp.error?.code;
+                    if (code === 'messaging/invalid-registration-token' ||
+                        code === 'messaging/registration-token-not-registered') {
+                        dead.push(batch[idx]);
                     }
                 });
-
-                if (tokensToDelete.length > 0) {
-                    await db.query(
-                        'DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])',
-                        [tokensToDelete]
-                    );
-                    console.log(`Cleaned up ${tokensToDelete.length} invalid FCM tokens.`);
-                }
+            } catch (error) {
+                result.failed += batch.length;
+                console.error(`FCM: a batch of ${batch.length} could not be sent:`, error);
             }
-
-            return response;
-        } catch (error) {
-            console.error('Error sending multicast message:', error);
-            throw error;
         }
+
+        if (tokens.length) console.log(`FCM: sent ${result.sent}, failed ${result.failed}.`);
+
+        if (dead.length) {
+            try {
+                await db.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [dead]);
+                console.log(`Cleaned up ${dead.length} invalid FCM tokens.`);
+            } catch (error) {
+                console.error('Could not clean up invalid FCM tokens:', error);
+            }
+        }
+        return result;
     }
 }
 

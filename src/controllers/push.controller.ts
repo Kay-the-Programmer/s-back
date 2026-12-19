@@ -14,21 +14,23 @@ export const getVapidPublicKey = (req: express.Request, res: express.Response) =
 };
 
 export const subscribe = async (req: express.Request, res: express.Response) => {
-    const { subscription, userId } = req.body;
+    // Whose device this is comes from the session. The body's userId (older
+    // clients still send one) is ignored: trusting it let anybody receive
+    // somebody else's notifications.
+    const { subscription } = req.body;
+    const fcmToken = typeof subscription === 'string' ? subscription : subscription?.endpoint;
 
-    if (!subscription) {
+    if (!fcmToken || typeof fcmToken !== 'string') {
         return res.status(400).json({ message: 'Invalid subscription (FCM token required)' });
     }
 
     try {
-        const fcmToken = typeof subscription === 'string' ? subscription : subscription.endpoint;
-
         await db.query(`
             INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth)
             VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (endpoint) DO UPDATE SET
                 user_id = EXCLUDED.user_id
-        `, [genId('psub'), userId || null, fcmToken, null, null]);
+        `, [genId('psub'), req.user!.id, fcmToken, null, null]);
 
         res.status(201).json({ message: 'Subscribed successfully' });
     } catch (error) {
@@ -45,7 +47,7 @@ export const unsubscribe = async (req: express.Request, res: express.Response) =
     }
 
     try {
-        await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+        await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [endpoint, req.user!.id]);
         res.status(200).json({ message: 'Unsubscribed successfully' });
     } catch (error) {
         console.error('Error unsubscribing from push:', error);
@@ -55,6 +57,12 @@ export const unsubscribe = async (req: express.Request, res: express.Response) =
 
 export const sendTestNotification = async (req: express.Request, res: express.Response) => {
     const { userId, title, message } = req.body;
+
+    // With no userId this reaches every shop on the platform, and any signed-in
+    // cashier could call it. Testing your own device stays open to everyone.
+    if (req.user?.role !== 'superadmin' && userId !== req.user?.id) {
+        return res.status(403).json({ message: 'You can only send a test notification to yourself' });
+    }
 
     try {
         if (userId) {

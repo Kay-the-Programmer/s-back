@@ -297,56 +297,87 @@ export const updateStore = async (req: express.Request, res: express.Response) =
   }
 };
 
+const BROADCAST_TYPES = ['info', 'warning', 'urgent', 'maintenance'];
+
 export const createNotification = async (req: express.Request, res: express.Response) => {
   try {
-    const { title, message } = req.body || {};
+    const title = String(req.body?.title ?? '').trim();
+    const message = String(req.body?.message ?? '').trim();
+    const type = req.body?.type ?? 'info';
     if (!title || !message) return res.status(400).json({ message: 'Title and message are required' });
+    if (!BROADCAST_TYPES.includes(type)) return res.status(400).json({ message: 'Unknown broadcast priority' });
+
     const id = generateId('notif');
     const createdAt = new Date().toISOString();
 
-    // Original system_notifications insert (keeping for audit/history)
-    await db.query(
-      `INSERT INTO system_notifications (id, title, message, created_at, created_by) VALUES ($1, $2, $3, $4, $5)`,
-      [id, title, message, createdAt, req.user!.id]
+    // One statement, so a broadcast reaches every active store or none. It used
+    // to be an insert per store: a failure half way left some shops with the
+    // message, an error on screen, and a second copy for those shops on retry.
+    const fanOut = await db.query(
+      `WITH sent AS (
+         INSERT INTO system_notifications (id, title, message, type, created_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, title, message, created_at
+       )
+       INSERT INTO notifications (id, store_id, title, message, type, is_read, reference_id, created_at)
+       SELECT sent.id || '-' || s.id, s.id, sent.title, sent.message, 'system_priority', FALSE, sent.id, sent.created_at
+         FROM sent CROSS JOIN stores s
+        WHERE s.status = 'active'`,
+      [id, title, message, type, createdAt, req.user!.id]
     );
+    const totalStores = fanOut.rowCount || 0;
 
-    // Fan-out: Send to all active stores
-    const stores = await db.query("SELECT id FROM stores WHERE status = 'active'");
+    await auditService.log(req.user!, 'System Notification Sent', `Title: ${title} to ${totalStores} stores`);
+    res.status(201).json(toCamelCase({
+      notification: { id, title, message, type, created_at: createdAt, created_by: req.user!.id, total_stores: totalStores }
+    }));
 
-    const queries = stores.rows.map(store => {
-      const notifId = generateId('notif');
-      return db.query(
-        `INSERT INTO notifications (id, store_id, title, message, type, is_read, reference_id, created_at) VALUES ($1, $2, $3, $4, 'system_priority', false, $5, $6)`,
-        [notifId, store.id, title, message, id, createdAt]
-      );
-    });
-
-    await Promise.all(queries);
-
-    // Send Push Broadcast
-    try {
-      const { pushService } = await import('../services/push.service');
-      await pushService.broadcast({
-        title: `📢 ${title}`,
-        body: message,
-        url: '/notifications'
-      });
-    } catch (pushErr) {
-      console.error('Failed to send push broadcast:', pushErr);
-    }
-
-    await auditService.log(req.user!, 'System Notification Sent', `Title: ${title} to ${stores.rows.length} stores`);
-    return res.status(201).json(toCamelCase({ notification: { id, title, message, created_at: createdAt, created_by: req.user!.id } }));
+    // Phones after the reply: the message is already in every store's inbox,
+    // and a slow push service must not look like a failed broadcast.
+    void (async () => {
+      try {
+        const { pushService } = await import('../services/push.service');
+        const push = await pushService.broadcast({ title: `📢 ${title}`, body: message, url: '/notifications' });
+        await db.query('UPDATE system_notifications SET push_sent = $2, push_failed = $3 WHERE id = $1', [id, push.sent, push.failed]);
+      } catch (pushErr) {
+        console.error('Failed to send push broadcast:', pushErr);
+      }
+    })();
+    return;
   } catch (e) {
     console.error('Error creating notification', e);
     return res.status(500).json({ message: 'Error creating notification' });
   }
 };
 
+/**
+ * Who in the store has read a store's copy of a broadcast. A superadmin looking
+ * around inside a shop is not the shop reading its message.
+ */
+const STORE_READS = `
+  SELECT r.read_at, u.name
+    FROM notification_reads r
+    JOIN users u ON u.id = r.user_id AND u.role <> 'superadmin'
+   WHERE r.notification_id = n.id`;
+
 export const listSystemNotifications = async (req: express.Request, res: express.Response) => {
   try {
-    const result = await db.query(`SELECT * FROM system_notifications ORDER BY created_at DESC`);
-    return res.status(200).json(toCamelCase({ notifications: result.rows }));
+    const [result, active] = await Promise.all([
+      db.query(`
+        SELECT sn.*, COALESCE(u.name, 'Super Admin') AS created_by_name,
+               COALESCE(d.total_stores, 0) AS total_stores, COALESCE(d.read_stores, 0) AS read_stores
+          FROM system_notifications sn
+          LEFT JOIN users u ON u.id = sn.created_by
+          LEFT JOIN LATERAL (
+            SELECT COUNT(*)::int AS total_stores,
+                   COUNT(*) FILTER (WHERE n.is_read OR EXISTS (${STORE_READS}))::int AS read_stores
+              FROM notifications n
+             WHERE n.reference_id = sn.id AND n.type = 'system_priority'
+          ) d ON TRUE
+         ORDER BY sn.created_at DESC`),
+      db.query(`SELECT COUNT(*)::int AS n FROM stores WHERE status = 'active'`),
+    ]);
+    return res.status(200).json(toCamelCase({ notifications: result.rows, active_stores: active.rows[0].n }));
   } catch (e) {
     console.error('Error listing system notifications', e);
     return res.status(500).json({ message: 'Error listing notifications' });
@@ -356,19 +387,25 @@ export const listSystemNotifications = async (req: express.Request, res: express
 export const getNotificationStatus = async (req: express.Request, res: express.Response) => {
   try {
     const { id } = req.params; // system_notification id
-    const result = await db.query(`
-            SELECT 
-                s.name as store_name,
-                n.is_read,
-                n.created_at as sent_at
-            FROM notifications n
-            JOIN stores s ON n.store_id = s.id
-            WHERE n.reference_id = $1
-            ORDER BY n.is_read DESC, s.name ASC
-        `, [id]);
+    const original = await db.query(
+      `SELECT sn.*, COALESCE(u.name, 'Super Admin') AS created_by_name
+         FROM system_notifications sn LEFT JOIN users u ON u.id = sn.created_by
+        WHERE sn.id = $1`, [id]);
+    if (!original.rowCount) return res.status(404).json({ message: 'Broadcast not found' });
 
-    // Also get the original message details
-    const original = await db.query('SELECT * FROM system_notifications WHERE id = $1', [id]);
+    const result = await db.query(`
+      SELECT s.id AS store_id, s.name AS store_name, n.created_at AS sent_at,
+             (COALESCE(n.is_read, FALSE) OR d.first_read IS NOT NULL) AS is_read,
+             d.first_read AS read_at, d.readers
+        FROM notifications n
+        JOIN stores s ON s.id = n.store_id
+        LEFT JOIN LATERAL (
+          SELECT MIN(x.read_at) AS first_read,
+                 COALESCE(ARRAY_AGG(x.name ORDER BY x.read_at), '{}') AS readers
+            FROM (${STORE_READS}) x
+        ) d ON TRUE
+       WHERE n.reference_id = $1 AND n.type = 'system_priority'
+       ORDER BY is_read DESC, s.name ASC`, [id]);
 
     return res.status(200).json(toCamelCase({
       notification: original.rows[0],
@@ -815,7 +852,8 @@ export const sendStoreNotification = async (req: express.Request, res: express.R
     // Send Push Notification to store users
     try {
       const { pushService } = await import('../services/push.service');
-      await pushService.sendToStore(id, {
+      // Devices only: the row above is already in everyone's inbox.
+      await pushService.pushToStoreDevices(id, {
         title: `⚠️ ${title}`,
         body: message,
         url: '/notifications'

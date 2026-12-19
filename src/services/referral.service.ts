@@ -1,75 +1,214 @@
+import crypto from 'crypto';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
-import { invalidateUserCache } from '../middleware/auth.middleware';
 
-export const referralService = {
-    /**
-     * Generates a random 6-character referral code.
-     */
-    generateReferralCode: (): string => {
-        return Math.random().toString(36).substring(2, 8).toUpperCase();
-    },
+/**
+ * Refer a shop, get money off your own subscription.
+ *
+ *   share code → friend signs up with it → friend opens their first shop
+ *     → K20 lands on the referrer's shop → the next subscription payment,
+ *       manual or auto-renewed, is that much cheaper.
+ *
+ * This file owns everything up to the credit landing. Spending it belongs to
+ * subscription.service, which reserves it when a payment opens.
+ *
+ * The reward waits for a SHOP, not just a verified email: the offer is for
+ * "every business that signs up", and an inbox is not a business.
+ */
 
-    /**
-     * Links a new user to a referrer based on a referral code.
-     */
-    processReferral: async (referredUserId: string, referralCode: string) => {
+/** ZMW credited to the referrer per business. The clients print this figure. */
+export const REFERRAL_REWARD = 20;
+
+// No 0/O/1/I/L: codes get read out over the phone and off paper.
+const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const randomCode = () => Array.from({ length: 7 }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join('');
+
+const cleanCode = (code: unknown): string => String(code ?? '').trim().toUpperCase();
+
+/**
+ * The shop a referrer's credit belongs on: the one they are standing in if it
+ * is theirs, else their oldest. Never the shop they merely work in, which is
+ * what matching on current_store_id alone used to do with a cashier's reward.
+ */
+const creditStoreFor = async (userId: string): Promise<string | null> => {
+    const { rows } = await db.query(
+        `SELECT s.id FROM users u
+           JOIN stores s ON s.owner_id = u.id
+                OR (s.owner_id IS NULL AND s.id = u.current_store_id AND u.role = 'admin')
+          WHERE u.id = $1 AND s.status <> 'inactive'
+          ORDER BY (s.id = u.current_store_id) DESC NULLS LAST, s.created_at, s.id
+          LIMIT 1`,
+        [userId],
+    );
+    return rows[0]?.id ?? null;
+};
+
+/** Everyone gets a code on demand: Google sign-ups and staff were never given one. */
+const ensureReferralCode = async (userId: string): Promise<string | null> => {
+    for (let i = 0; i < 5; i++) {
         try {
-            const referrerResult = await db.query('SELECT id FROM users WHERE referral_code = $1', [referralCode.toUpperCase()]);
-            if (referrerResult.rowCount && referrerResult.rowCount > 0) {
-                const referrerId = referrerResult.rows[0].id;
-                await db.query('UPDATE users SET referred_by = $1 WHERE id = $2', [referrerId, referredUserId]);
-                console.log(`User ${referredUserId} referred by ${referrerId}`);
-                return referrerId;
-            }
-        } catch (error) {
-            console.error('Error processing referral:', error);
-        }
-        return null;
-    },
-
-    /**
-     * Rewards the referrer when the referred user completes a milestone (e.g., verification).
-     */
-    rewardReferrer: async (referredUserId: string) => {
-        try {
-            const userResult = await db.query('SELECT referred_by FROM users WHERE id = $1', [referredUserId]);
-            if (!userResult.rowCount || userResult.rowCount === 0 || !userResult.rows[0].referred_by) {
-                return;
-            }
-
-            const referrerId = userResult.rows[0].referred_by;
-
-            // Check if reward already exists to avoid duplicates
-            const existingReward = await db.query(
-                'SELECT id FROM referral_rewards WHERE referred_user_id = $1',
-                [referredUserId]
+            const { rows } = await db.query(
+                `UPDATE users SET referral_code = COALESCE(referral_code, $2) WHERE id = $1 RETURNING referral_code`,
+                [userId, randomCode()],
             );
-            if (existingReward.rowCount && existingReward.rowCount > 0) {
-                return;
-            }
-
-            // Create reward record
-            const rewardId = generateId('refrew');
-            const rewardValue = 20.00; // ZMW 20 discount
-
-            await db.query(
-                'INSERT INTO referral_rewards (id, referrer_id, referred_user_id, reward_value) VALUES ($1, $2, $3, $4)',
-                [rewardId, referrerId, referredUserId, rewardValue]
-            );
-
-            // Add to store's discount balance
-            // Find the referrer's primary store
-            const storeResult = await db.query('SELECT id FROM stores WHERE owner_id = $1 OR id = (SELECT current_store_id FROM users WHERE id = $1)', [referrerId]);
-            if (storeResult.rowCount && storeResult.rowCount > 0) {
-                const storeId = storeResult.rows[0].id;
-                await db.query('UPDATE stores SET discount_balance = discount_balance + $1 WHERE id = $2', [rewardValue, storeId]);
-                console.log(`Rewarded store ${storeId} with ${rewardValue} discount for referral of ${referredUserId}`);
-            }
-
-            invalidateUserCache(referrerId);
-        } catch (error) {
-            console.error('Error rewarding referrer:', error);
+            return rows[0]?.referral_code ?? null;
+        } catch (e: any) {
+            if (e?.code !== '23505') throw e; // someone else has that code: draw again
         }
     }
+    throw new Error('Could not allocate a referral code');
+};
+
+const findReferrer = async (code: unknown): Promise<string | null> => {
+    const clean = cleanCode(code);
+    if (!clean) return null;
+    const { rows } = await db.query('SELECT id FROM users WHERE referral_code = $1', [clean]);
+    return rows[0]?.id ?? null;
+};
+
+/**
+ * Move every uncredited reward onto the referrer's shop. One statement, so a
+ * reward is marked credited and paid in together or not at all. With no shop
+ * to credit the rewards simply wait for one.
+ */
+const settleRewards = async (referrerId: string): Promise<string | null> => {
+    const storeId = await creditStoreFor(referrerId);
+    if (!storeId) return null;
+    const { rowCount } = await db.query(
+        `WITH paid AS (
+             UPDATE referral_rewards
+                SET is_processed = TRUE, credited_store_id = $2, credited_at = NOW()
+              WHERE referrer_id = $1 AND is_processed IS NOT TRUE
+              RETURNING reward_value
+         )
+         UPDATE stores
+            SET discount_balance = COALESCE(discount_balance, 0) + (SELECT SUM(reward_value) FROM paid)
+          WHERE id = $2 AND EXISTS (SELECT 1 FROM paid)`,
+        [referrerId, storeId],
+    );
+    return rowCount ? storeId : null;
+};
+
+const rewardReferrer = async (referredUserId: string): Promise<void> => {
+    const { rows } = await db.query(
+        `INSERT INTO referral_rewards (id, referrer_id, referred_user_id, reward_value)
+         SELECT $1, r.id, u.id, $3
+           FROM users u JOIN users r ON r.id = u.referred_by
+          WHERE u.id = $2 AND r.id <> u.id
+         ON CONFLICT (referred_user_id) DO NOTHING
+         RETURNING referrer_id`,
+        [generateId('refrew'), referredUserId, REFERRAL_REWARD],
+    );
+    const referrerId = rows[0]?.referrer_id;
+    if (!referrerId) return; // not referred, or already rewarded
+
+    const storeId = await settleRewards(referrerId);
+    const { pushService } = await import('./push.service');
+    await pushService.sendToUsers([referrerId], {
+        title: `You earned K${REFERRAL_REWARD} 🎉`,
+        body: storeId
+            ? 'A business you referred just opened its shop. The credit comes off your next subscription payment.'
+            : 'A business you referred just opened its shop. The credit is waiting for you to open yours.',
+        url: '/account',
+    }, storeId ?? undefined);
+};
+
+export const referralService = {
+    ensureReferralCode,
+
+    isValidCode: async (code: unknown): Promise<boolean> => (await findReferrer(code)) !== null,
+
+    /**
+     * Record who referred a brand-new account. Never throws: a referral must
+     * not be able to fail a sign-up. False means the code matched nobody.
+     */
+    attribute: async (userId: string, code: unknown): Promise<boolean> => {
+        try {
+            const referrerId = await findReferrer(code);
+            if (!referrerId || referrerId === userId) return false;
+            const { rowCount } = await db.query(
+                'UPDATE users SET referred_by = $1 WHERE id = $2 AND referred_by IS NULL',
+                [referrerId, userId],
+            );
+            return !!rowCount;
+        } catch (error) {
+            console.error('[referral] attribution failed:', error);
+            return false;
+        }
+    },
+
+    /**
+     * A shop was opened. Pays whoever referred its owner, and credits the owner
+     * with anything they earned before they had a shop.
+     *
+     * A code is accepted here as well as at sign-up because Google sign-in has
+     * no form to type one into; only on a FIRST shop, so an established owner
+     * cannot be "referred" years later.
+     */
+    onShopOpened: async (userId: string, code?: unknown): Promise<void> => {
+        try {
+            if (cleanCode(code)) {
+                const { rows } = await db.query('SELECT COUNT(*)::int AS c FROM stores WHERE owner_id = $1', [userId]);
+                if (rows[0].c <= 1) await referralService.attribute(userId, code);
+            }
+            await rewardReferrer(userId);
+            await settleRewards(userId);
+        } catch (error) {
+            console.error('[referral] reward failed:', error);
+        }
+    },
+
+    /** Everything the "Refer a shop" card shows. */
+    getSummary: async (userId: string) => {
+        await settleRewards(userId);
+        const code = await ensureReferralCode(userId);
+        const storeId = await creditStoreFor(userId);
+        const [store, referrals, totals] = await Promise.all([
+            // Credit an unfinished checkout is holding counts: the next payment
+            // takes it back first, so it is still there to spend.
+            db.query(
+                `SELECT s.name, COALESCE(s.discount_balance, 0) + COALESCE((
+                            SELECT SUM(discount_applied) FROM subscription_payments
+                             WHERE store_id = s.id AND discount_held), 0) AS balance
+                   FROM stores s WHERE s.id = $1`,
+                [storeId],
+            ),
+            db.query(
+                `SELECT split_part(trim(u.name), ' ', 1) AS name, r.reward_value, r.is_processed,
+                        COALESCE(r.created_at, u.created_at) AS at, r.id IS NOT NULL AS rewarded
+                   FROM users u
+                   LEFT JOIN referral_rewards r ON r.referred_user_id = u.id
+                  WHERE u.referred_by = $1
+                  ORDER BY at DESC NULLS LAST
+                  LIMIT 50`,
+                [userId],
+            ),
+            db.query(
+                `SELECT (SELECT COUNT(*) FROM users WHERE referred_by = $1)::int AS signed_up,
+                        COALESCE(SUM(reward_value), 0) AS earned,
+                        COALESCE(SUM(reward_value) FILTER (WHERE is_processed IS NOT TRUE), 0) AS waiting
+                   FROM referral_rewards WHERE referrer_id = $1`,
+                [userId],
+            ),
+        ]);
+        return {
+            code,
+            rewardValue: REFERRAL_REWARD,
+            currency: 'ZMW',
+            /** Spendable on the next payment, on the shop named here. */
+            balance: Number(store.rows[0]?.balance ?? 0),
+            storeId,
+            storeName: store.rows[0]?.name ?? null,
+            totalEarned: Number(totals.rows[0].earned),
+            /** Earned, but there is no shop to put it on yet. */
+            waiting: Number(totals.rows[0].waiting),
+            signedUp: totals.rows[0].signed_up,
+            referrals: referrals.rows.map((r: any) => ({
+                name: r.name || 'Someone',
+                status: r.rewarded ? 'rewarded' : 'signed_up',
+                reward: r.rewarded ? Number(r.reward_value) : 0,
+                at: r.at,
+            })),
+        };
+    },
 };

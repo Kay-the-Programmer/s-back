@@ -484,9 +484,12 @@ export const getMessages = async (req: express.Request, res: express.Response) =
 export const sendManualMessage = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = req.user?.currentStoreId;
-        const { conversationId, content, message, to, customerId, system } = req.body as {
+        const { conversationId, content, message, to, customerId, system, template } = req.body as {
             conversationId?: string; content?: string; message?: string;
             to?: string; customerId?: string; system?: boolean;
+            /** An approved Meta template: the only send WhatsApp delivers once
+             *  the 24h service window has shut. */
+            template?: { name?: string; language?: string; params?: unknown };
         };
         const isSystemRequest = system === true && req.user?.role === 'superadmin';
 
@@ -505,8 +508,28 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             });
         }
 
-        const body = (content ?? message ?? '').trim();
+        // A template is named by its Meta name (lowercase, digits, _), filled
+        // with plain-text {{1}}, {{2}}… values. What we file in the thread is a
+        // readable stand-in, since Meta holds the real wording.
+        let tpl: { name: string; language: string; params: string[] } | null = null;
+        if (template) {
+            const name = String(template.name || '').trim();
+            if (!/^[a-z0-9_]{1,512}$/.test(name)) {
+                return res.status(400).json({ success: false, message: 'Enter the template name exactly as Meta shows it (lowercase letters, numbers and _).' });
+            }
+            const language = /^[A-Za-z]{2,3}(_[A-Za-z]{2,4})?$/.test(String(template.language || '')) ? String(template.language) : 'en_US';
+            const params = Array.isArray(template.params)
+                ? template.params.map(v => String(v ?? '').trim()).slice(0, 20)
+                : [];
+            if (params.some(v => !v)) return res.status(400).json({ success: false, message: 'Fill in every template value, or remove the empty ones.' });
+            tpl = { name, language, params };
+        }
+
+        const body = tpl
+            ? `[Template: ${tpl.name}]${tpl.params.length ? ' ' + tpl.params.join(' · ') : ''}`
+            : (content ?? message ?? '').trim();
         if (!body) return res.status(400).json({ success: false, message: 'Message text is required.' });
+        const msgType = tpl ? 'template' : 'text';
 
         // Resolve the conversation + recipient phone.
         let convId = conversationId;
@@ -541,14 +564,16 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
 
         let apiResp: any;
         try {
-            apiResp = await whatsAppService.sendTextMessage(targetStoreId, recipient, body);
+            apiResp = tpl
+                ? await whatsAppService.sendTemplateMessage(targetStoreId, recipient, tpl.name, tpl.language, tpl.params)
+                : await whatsAppService.sendTextMessage(targetStoreId, recipient, body);
         } catch (sendErr: any) {
             // Keep the rejected message in the thread, marked failed and with
             // the reason attached, so the shop can read it and try again
             // instead of watching its reply disappear.
             if (convId) {
                 await whatsAppService
-                    .logMessage(convId, targetStoreId, 'outbound', 'text', body, undefined, 'failed', false, {
+                    .logMessage(convId, targetStoreId, 'outbound', msgType, body, undefined, 'failed', false, {
                         message: sendErr?.message || 'WhatsApp rejected this message.',
                     })
                     .catch(() => { /* the error below is what matters */ });
@@ -556,7 +581,7 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             throw sendErr;
         }
         const waMessageId = apiResp?.messages?.[0]?.id;
-        await whatsAppService.logMessage(convId!, targetStoreId, 'outbound', 'text', body, waMessageId, 'sent', false);
+        await whatsAppService.logMessage(convId!, targetStoreId, 'outbound', msgType, body, waMessageId, 'sent', false);
 
         if (req.user) {
             auditService.log(req.user, 'WhatsApp Sent', `To ${recipient}${customerId ? ` (customer ${customerId})` : ''}`)
