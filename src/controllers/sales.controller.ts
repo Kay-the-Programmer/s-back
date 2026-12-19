@@ -9,6 +9,7 @@ import { kindOf, KIND_ERRORS, sendKindError, KindError } from '../services/itemK
 import { auditService } from '../services/audit.service';
 import { findOpenSessionId } from '../services/cash-session.service';
 import { computeTax, toTaxClass } from '../services/tax';
+import { priceLine } from '../services/wholesale-pricing';
 import { discountPercentOf, requiresOverride } from '../services/override-rules';
 import {
     OverrideError,
@@ -128,7 +129,7 @@ export const getSales = async (req: express.Request, res: express.Response) => {
                COALESCE(ret.total_refunded, 0) as "totalRefunded",
                (s.total - COALESCE(ret.total_refunded, 0)) as total,
                (s.amount_paid - COALESCE(ret.total_refunded, 0)) as amount_paid,
-               COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'stock', p.stock, 'costPrice', si.cost_at_sale, 'returnedQuantity', si.returned_quantity, 'taxClass', si.tax_class)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart,
+               COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'stock', p.stock, 'costPrice', si.cost_at_sale, 'returnedQuantity', si.returned_quantity, 'taxClass', si.tax_class, 'soldAs', si.sold_as)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart,
                COALESCE(json_agg(DISTINCT pay.*) FILTER (WHERE pay.id IS NOT NULL), '[]') as payments
         ${baseQuery}
         GROUP BY s.transaction_id, ret.total_refunded, cust.name
@@ -288,19 +289,41 @@ const taxClassesFor = async (cart: any[], storeId: string): Promise<Map<string, 
  * How far below the catalogue a cart is priced, in money: for each line, the
  * shortfall between the lowest price the catalogue offers for that item and
  * the price rung up, times the quantity. Zero for a cart at catalogue prices.
+ *
+ * In a shop that sells wholesale the catalogue offers more than one price: a
+ * wholesale price to customers marked as wholesale buyers, quantity breaks and
+ * packs to anyone. The customer comes from the database, so a till cannot
+ * claim the wholesale price for somebody who does not get it.
+ *
+ * `carton_price` is deliberately not read: it is what the SUPPLIER charges, and
+ * treating it as a selling price let a line go out at cost without approval.
  */
-const markdownBelowCatalogue = async (cart: any[], storeId: string): Promise<number> => {
+const markdownBelowCatalogue = async (cart: any[], storeId: string, customerId?: string | null): Promise<number> => {
     const ids = Array.from(new Set((cart ?? []).map(i => String(i?.productId)).filter(Boolean)));
     if (!ids.length) return 0;
-    const { rows } = await db.query(
-        'SELECT id, price, carton_price, units_per_carton, variants FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
-        [storeId, ids],
-    );
+    const [{ rows }, terms] = await Promise.all([
+        db.query(
+            'SELECT id, price, variants, wholesale_price, price_tiers, sell_packs FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
+            [storeId, ids],
+        ),
+        db.query(
+            `SELECT COALESCE((SELECT wholesale_enabled FROM store_settings WHERE store_id = $1), FALSE) AS enabled,
+                    COALESCE((SELECT is_wholesale FROM customers WHERE store_id = $1 AND id = $2), FALSE) AS buyer`,
+            [storeId, customerId || null],
+        ),
+    ]);
+    const { enabled, buyer } = terms.rows[0];
+    // Breaks and packs depend on how many units are bought altogether.
+    const units = new Map<string, number>();
+    for (const l of cart) units.set(String(l?.productId), (units.get(String(l?.productId)) || 0) + (Number(l?.quantity) || 0));
     const floor = new Map<string, number>();
     for (const r of rows) {
         const candidates = [Number(r.price)];
-        const perUnit = Number(r.carton_price) / Number(r.units_per_carton);
-        if (Number.isFinite(perUnit) && perUnit > 0) candidates.push(perUnit);
+        if (enabled) {
+            candidates.push(priceLine(r.price, {
+                wholesalePrice: r.wholesale_price, priceTiers: r.price_tiers, sellPacks: r.sell_packs,
+            }, units.get(String(r.id)), buyer).unitPrice);
+        }
         let variants: any = r.variants;
         if (typeof variants === 'string') { try { variants = JSON.parse(variants); } catch { variants = null; } }
         if (Array.isArray(variants)) for (const v of variants) { const vp = Number(v?.price); if (Number.isFinite(vp) && vp > 0) candidates.push(vp); }
@@ -443,7 +466,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             storeCreditUsed > 0
                 ? db.query('SELECT store_credit FROM customers WHERE id = $1 AND store_id = $2', [saleData.customerId, storeId])
                 : Promise.resolve(null),
-            markdownBelowCatalogue(saleData.cart, storeId),
+            markdownBelowCatalogue(saleData.cart, storeId, saleData.customerId),
             db.query('SELECT tax_rate, prices_include_tax FROM store_settings WHERE store_id = $1', [storeId]),
             taxClassesFor(saleData.cart, storeId),
         ]);
@@ -461,9 +484,9 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // the alternative is a code that survives to be tried once more.
         // A line rung up below the catalogue price is a discount by another
         // name, so it counts toward the same limit. The floor is the lowest
-        // price the catalogue itself offers for the item (unit, per-unit
-        // carton price, any variant), so legitimate carton and variant pricing
-        // never looks like a markdown. Only the shortfall below that counts.
+        // price the catalogue itself offers for the item (unit, any
+        // variant, and the wholesale price, break or pack this quantity and
+        // customer earn), so legitimate pricing never looks like a markdown. Only the shortfall below that counts.
         const discountPct = discountPercentOf(round2(discount + markdown), round2(cartSubtotal + markdown));
         if (!canSelfAuthorize(req.user?.role)) {
             const thresholds = await loadThresholds(storeId);
@@ -723,10 +746,10 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
         // Every line kept as its own row — the receipt and returns work per line.
         await client.query(
-            `INSERT INTO sale_items (sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class, est_cost_at_sale)
-             SELECT $1, v.product_id, v.quantity, v.price, v.cost, $2, v.tax_class, v.est
-               FROM unnest($3::text[], $4::numeric[], $5::numeric[], $6::numeric[], $7::text[], $8::numeric[])
-                    AS v(product_id, quantity, price, cost, tax_class, est)`,
+            `INSERT INTO sale_items (sale_id, product_id, quantity, price_at_sale, cost_at_sale, store_id, tax_class, est_cost_at_sale, sold_as)
+             SELECT $1, v.product_id, v.quantity, v.price, v.cost, $2, v.tax_class, v.est, v.sold_as
+               FROM unnest($3::text[], $4::numeric[], $5::numeric[], $6::numeric[], $7::text[], $8::numeric[], $9::text[])
+                    AS v(product_id, quantity, price, cost, tax_class, est, sold_as)`,
             [
                 transactionId, storeId,
                 saleData.cart.map(i => String(i.productId)),
@@ -735,6 +758,8 @@ export const createSale = async (req: express.Request, res: express.Response) =>
                 saleData.cart.map(i => Number(i.costPrice) || 0),
                 saleData.cart.map(i => toTaxClass(classes.get(String(i.productId)))),
                 saleData.cart.map(i => estCost.get(i) ?? null),
+                // "3 × Carton (24) + 5": how the customer asked for it, for the receipt.
+                saleData.cart.map(i => (typeof i.soldAs === 'string' && i.soldAs.trim().slice(0, 120)) || null),
             ],
         );
 

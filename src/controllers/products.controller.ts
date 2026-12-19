@@ -1,5 +1,6 @@
 import express from 'express';
 import { toTaxClass } from '../services/tax';
+import { cleanPacks, cleanTiers } from '../services/wholesale-pricing';
 import db from '../db_client';
 import { Product } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
@@ -28,6 +29,54 @@ export const parseTrackStock = (raw: unknown): boolean => {
     const s = String(raw).trim().toLowerCase();
     if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
     return true;
+};
+
+/**
+ * The wholesale fields of a save, ready for the database.
+ *
+ * A field left out is `undefined`: the caller keeps what is stored, because the
+ * Windows and Android apps do not know these fields and must not wipe them. A
+ * field sent empty clears it.
+ */
+const wholesaleFields = (body: any) => {
+    const price = body.wholesale_price ?? body.wholesalePrice;
+    const tiers = body.price_tiers ?? body.priceTiers;
+    const packs = body.sell_packs ?? body.sellPacks;
+    const n = parseFloat(String(price ?? ''));
+    return {
+        wholesalePrice: price === undefined ? undefined : (Number.isFinite(n) && n > 0 ? n : null),
+        priceTiers: tiers === undefined ? undefined : cleanTiers(tiers),
+        sellPacks: packs === undefined ? undefined : cleanPacks(packs),
+    };
+};
+
+/**
+ * A carton's barcode must lead to one thing. Returns the product already using
+ * one of these codes (as its own barcode or on one of its packs), or null.
+ */
+const codeTakenBy = async (storeId: string, codes: (string | null | undefined)[], exceptId: string): Promise<string | null> => {
+    const wanted = [...new Set(codes.map(c => String(c ?? '').trim()).filter(Boolean))];
+    if (!wanted.length) return null;
+    const { rows } = await db.query(
+        `SELECT p.name FROM products p
+          WHERE p.store_id = $1 AND p.id <> $2
+            AND (p.barcode = ANY($3::text[])
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.sell_packs) = 'array' THEN p.sell_packs ELSE '[]'::jsonb END) k
+                             WHERE k->>'barcode' = ANY($3::text[])))
+          LIMIT 1`,
+        [storeId, exceptId, wanted],
+    );
+    return rows[0]?.name ?? null;
+};
+
+/** Why these packs cannot be saved, or null. */
+const packProblem = async (storeId: string, packs: { barcode?: string | null }[], ownBarcode: string | null | undefined, exceptId: string): Promise<string | null> => {
+    const codes = packs.map(p => p.barcode).filter(Boolean) as string[];
+    if (new Set(codes).size !== codes.length || (ownBarcode && codes.includes(String(ownBarcode).trim()))) {
+        return 'Each pack needs its own barcode, different from the single item’s.';
+    }
+    const other = await codeTakenBy(storeId, codes, exceptId);
+    return other ? `A pack barcode is already used by “${other}”.` : null;
 };
 
 /**
@@ -267,9 +316,13 @@ export const createProduct = async (req: express.Request, res: express.Response)
             return res.status(400).json({ message: 'Stock cannot be negative' });
         }
 
+        const wholesale = wholesaleFields(req.body);
+        const packIssue = await packProblem(storeId, wholesale.sellPacks ?? [], processedValues.barcode, id);
+        if (packIssue) return res.status(409).json({ message: packIssue });
+
         const queryText = `
-            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock, sold_out, item_kind)
-            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+            INSERT INTO products(id, name, description, sku, barcode, category_id, supplier_id, price, cost_price, stock, unit_of_measure, image_urls, brand, status, reorder_point, weight, dimensions, safety_stock, variants, custom_attributes, store_id, carton_price, units_per_carton, cartons_received, tax_class, track_stock, sold_out, item_kind, wholesale_price, price_tiers, sell_packs)
+            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30::jsonb, $31::jsonb)
             RETURNING *;
         `;
         const values = [
@@ -310,6 +363,9 @@ export const createProduct = async (req: express.Request, res: express.Response)
             // Nothing arrives on the menu already sold out.
             parseSoldOut((req.body as any)?.soldOut ?? (req.body as any)?.sold_out),
             kind,
+            wholesale.wholesalePrice ?? null,
+            JSON.stringify(wholesale.priceTiers ?? []),
+            JSON.stringify(wholesale.sellPacks ?? []),
         ];
 
         console.log('Executing query with values:', values);
@@ -481,6 +537,12 @@ export const updateProduct = async (req: express.Request, res: express.Response)
         const nextKind = resolved.kind;
         if (nextKind === 'room') return sendKindError(res, KIND_ERRORS.roomNotCreatable());
 
+        const wholesale = wholesaleFields(body);
+        if (wholesale.sellPacks?.length) {
+            const packIssue = await packProblem(storeId, wholesale.sellPacks, barcode || currentRow.barcode, id);
+            if (packIssue) return res.status(409).json({ message: packIssue });
+        }
+
         const oldStock = parseFloat(currentRow.stock || 0);
         const oldCost = parseFloat(currentRow.cost_price || 0);
         let lockedStock = oldStock;
@@ -538,7 +600,8 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 cost_price = $8, stock = $9, unit_of_measure = $10, image_urls = $11, brand = $12, status = $13, reorder_point = $14,
                 custom_attributes = $15, weight = $16, dimensions = $17, safety_stock = $18, variants = $19,
                 carton_price = $20, units_per_carton = $21, cartons_received = $22,
-                tax_class = $23, track_stock = $26, sold_out = $27, item_kind = $28
+                tax_class = $23, track_stock = $26, sold_out = $27, item_kind = $28,
+                wholesale_price = $29, price_tiers = $30::jsonb, sell_packs = $31::jsonb
             WHERE id = $24 AND store_id = $25
             RETURNING *;
         `;
@@ -624,6 +687,9 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                 ? currentRow.sold_out === true
                 : parseSoldOut(sold_out),
             nextKind,
+            wholesale.wholesalePrice === undefined ? currentRow.wholesale_price : wholesale.wholesalePrice,
+            JSON.stringify(wholesale.priceTiers ?? currentRow.price_tiers ?? []),
+            JSON.stringify(wholesale.sellPacks ?? currentRow.sell_packs ?? []),
         ];
 
         const client = await (db as any)._pool.connect();
@@ -743,6 +809,74 @@ export const updateProduct = async (req: express.Request, res: express.Response)
 //         res.status(500).json({ message: 'Error updating product' });
 //     }
 // };
+
+/**
+ * Wholesale prices and packs for many products in one go (the Wholesale screen).
+ *
+ * All or nothing: a price list half saved is one nobody can trust. Only the
+ * fields sent are touched, so quantity breaks set on the product form survive.
+ */
+export const updateWholesalePrices = async (req: express.Request, res: express.Response) => {
+    const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
+    if (!storeId) {
+        return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
+    }
+    const raw: any[] = Array.isArray(req.body?.items) ? req.body.items : [];
+    const items = [...new Map(raw.filter(i => i && typeof i.id === 'string').map(i => [i.id, i])).values()];
+    if (!items.length) return res.status(400).json({ message: 'There are no prices to save.' });
+    if (items.length > 500) return res.status(400).json({ message: 'Save up to 500 products at a time.' });
+
+    const rows = items.map(i => {
+        const f = wholesaleFields(i);
+        return {
+            id: i.id,
+            set_price: f.wholesalePrice !== undefined, wholesale_price: f.wholesalePrice ?? null,
+            set_packs: f.sellPacks !== undefined, sell_packs: f.sellPacks?.length ? f.sellPacks : null,
+        };
+    });
+    try {
+        const codes = rows.flatMap(r => (r.sell_packs ?? []).map(p => p.barcode).filter(Boolean));
+        if (new Set(codes).size !== codes.length) {
+            return res.status(409).json({ message: 'Two of these packs have the same barcode. Each needs its own.' });
+        }
+        for (const r of rows) {
+            if (!r.sell_packs?.some(p => p.barcode)) continue;
+            const problem = await packProblem(storeId, r.sell_packs, null, r.id);
+            if (problem) return res.status(409).json({ message: problem });
+        }
+        // One statement, so it lands whole; the count guard undoes it when a
+        // product has gone (or was never this shop's).
+        const client = await (db as any)._pool.connect();
+        try {
+            await client.query('BEGIN');
+            const saved = await client.query(
+                `UPDATE products p
+                    SET wholesale_price = CASE WHEN x.set_price THEN x.wholesale_price ELSE p.wholesale_price END,
+                        sell_packs = CASE WHEN x.set_packs THEN x.sell_packs ELSE p.sell_packs END
+                   FROM jsonb_to_recordset($2::jsonb)
+                        AS x(id text, set_price boolean, wholesale_price numeric, set_packs boolean, sell_packs jsonb)
+                  WHERE p.id = x.id AND p.store_id = $1
+              RETURNING p.*`,
+                [storeId, JSON.stringify(rows)],
+            );
+            if (saved.rowCount !== rows.length) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ message: 'Some of these products are no longer here. Refresh and try again. Nothing was saved.' });
+            }
+            await client.query('COMMIT');
+            auditService.log(req.user!, 'Wholesale Prices Updated', `${rows.length} product${rows.length === 1 ? '' : 's'}`);
+            res.status(200).json(toCamelCase(saved.rows));
+        } catch (error) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw error;
+        } finally {
+            client.release();
+        }
+    } catch (error) {
+        console.error('Error saving wholesale prices:', error);
+        res.status(500).json({ message: 'The wholesale prices could not be saved. Try again.' });
+    }
+};
 
 export const deleteProduct = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;

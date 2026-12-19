@@ -55,6 +55,8 @@
     "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs",
     "test:scorecard": "node tests/scorecard.test.mjs",
     "test:profit": "node tests/profit-and-vat.test.mjs",
+    "test:wholesale-rules": "npm run build && node tests/wholesale-rules.test.mjs",
+    "test:wholesale": "node tests/wholesale.test.mjs",
     "test:metrics": "node tests/metrics.test.mjs",
     "test:books-health": "node tests/books-health-causes.test.mjs",
     "test:agent": "npm run build && node tests/agent.test.mjs",

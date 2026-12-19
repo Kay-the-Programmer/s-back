@@ -415,12 +415,13 @@ export const receiveTransfer = async (req: express.Request, res: express.Respons
                         toId = generateId('prod');
                         await c.query(
                             `INSERT INTO products (id, name, sku, barcode, price, cost_price, stock, unit_of_measure, status, store_id,
-                                                   carton_price, units_per_carton, tax_class, variant_group_id, variant_group_name, variant_options, tracks_expiry, variants)
-                             VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8,'unit'),'active',$9,$10,$11,$12,$13,$14,$15,$16,'[]')`,
+                                                   carton_price, units_per_carton, tax_class, variant_group_id, variant_group_name, variant_options, tracks_expiry, variants,
+                                                   wholesale_price, price_tiers, sell_packs)
+                             VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8,'unit'),'active',$9,$10,$11,$12,$13,$14,$15,$16,'[]',$17,$18::jsonb,$19::jsonb)`,
                             [toId, it.name, it.sku || generateId('sku'), s.barcode ?? null, n(s.price) || n(it.unit_cost), n(it.unit_cost), got,
                              s.unit_of_measure ?? null, storeId, s.carton_price ?? null, s.units_per_carton ?? null, s.tax_class ?? 'standard',
                              s.variant_group_id ?? null, s.variant_group_name ?? null, s.variant_options ? JSON.stringify(s.variant_options) : null,
-                             !!s.tracks_expiry]);
+                             !!s.tracks_expiry, s.wholesale_price ?? null, JSON.stringify(s.price_tiers ?? []), JSON.stringify(s.sell_packs ?? [])]);
                     }
                     if (it.batch_no || it.expiry_date) {
                         await addBatch(c, { storeId, productId: toId!, quantity: got, batchNo: it.batch_no, expiryDate: dateOut(it.expiry_date),

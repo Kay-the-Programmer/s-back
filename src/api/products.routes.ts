@@ -4,6 +4,7 @@ import {
     getProductById,
     createProduct,
     updateProduct,
+    updateWholesalePrices,
     deleteProduct,
     adjustStock,
     archiveProduct,
@@ -76,6 +77,9 @@ router.route('/')
  *     tags: [Products]
  *     summary: Delete a product
  */
+// Before '/:id': "wholesale" is not a product.
+router.patch('/wholesale', protect, canManageInventory, updateWholesalePrices);
+
 router.route('/:id')
     .get(protect, requirePermission('inventory:read'), getProductById)
     .put(protect, canManageInventory, upload.array('images', 5), updateProduct)

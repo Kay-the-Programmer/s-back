@@ -297,8 +297,8 @@ export const updateSettings = async (req: express.Request, res: express.Response
         forgetDayStartHour(storeId);
 
         const query = `
-            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode, lodge_enabled, day_start_hour)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'), COALESCE($28, FALSE), $29::smallint)
+            INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, tpin, business_tagline, bank_accounts, prices_include_tax, override_thresholds, sms_display_name, sms_sender_id, sms_sender_id_requested, sms_sender_id_status, business_mode, lodge_enabled, day_start_hour, wholesale_enabled)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::jsonb, '[]'::jsonb), COALESCE($20, FALSE), $21::jsonb, $22, $24, $25, COALESCE($26, 'none'), COALESCE($27, 'retail'), COALESCE($28, FALSE), $29::smallint, COALESCE($31, FALSE))
             ON CONFLICT (store_id) DO UPDATE SET
                                            name = EXCLUDED.name,
                                            address = EXCLUDED.address,
@@ -332,6 +332,8 @@ export const updateSettings = async (req: express.Request, res: express.Response
                                            -- it alone, so an older settings screen cannot switch a
                                            -- lodge's rooms off by saving its tax rate.
                                            lodge_enabled = COALESCE($28, store_settings.lodge_enabled),
+                                           -- Whether the till prices wholesale. Undefined leaves it alone.
+                                           wholesale_enabled = COALESCE($31, store_settings.wholesale_enabled),
                                            -- When the trading day starts. Undefined leaves it alone.
                                            day_start_hour = CASE WHEN $30 THEN $29::smallint ELSE store_settings.day_start_hour END,
                                            -- When a manager must be asked. Undefined leaves the
@@ -359,8 +361,10 @@ export const updateSettings = async (req: express.Request, res: express.Response
             newSettings.lencoSecretKey,
             // TPIN + trading line, printed on receipts, delivery notes,
             // quotations and invoices.
-            (newSettings as any).tpin === undefined ? null : String((newSettings as any).tpin).trim().slice(0, 40),
-            (newSettings as any).businessTagline === undefined ? null : String((newSettings as any).businessTagline).trim().slice(0, 120),
+            // An unset one comes back as null, which String() would store as the
+            // word "null" and print on every receipt.
+            (newSettings as any).tpin == null ? null : String((newSettings as any).tpin).trim().slice(0, 40),
+            (newSettings as any).businessTagline == null ? null : String((newSettings as any).businessTagline).trim().slice(0, 120),
             // Bank details for invoices; null = caller didn't send the field.
             bankAccounts,
             (newSettings as any).pricesIncludeTax === undefined
@@ -390,6 +394,9 @@ export const updateSettings = async (req: express.Request, res: express.Response
             // Trading-day start hour, 0-11. null clears it back to the default.
             dayStartHourIn === undefined ? null : dayStartHourIn,
             dayStartHourIn !== undefined,
+            typeof (newSettings as any).wholesaleEnabled === 'boolean'
+                ? (newSettings as any).wholesaleEnabled
+                : null,
         ];
 
         const result = await db.query(query, values);

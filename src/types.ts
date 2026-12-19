@@ -82,6 +82,8 @@ export interface CartItem {
   stock: number; // To check against when increasing quantity
   returnedQuantity?: number;
   costPrice?: number; // Cost of the item at the time of sale
+  /** "3 × Carton (24) + 5" when the line was sold by the pack. */
+  soldAs?: string | null;
 }
 
 export interface Customer {
@@ -99,6 +101,8 @@ export interface Customer {
   createdAt: string;
   storeCredit: number;
   accountBalance: number; // A/R Balance
+  /** Pays wholesale prices at the till. */
+  isWholesale?: boolean;
 }
 
 export interface Payment {
@@ -271,6 +275,8 @@ export interface StoreSettings {
    * had before the field existed, and stays the default.
    */
   businessMode?: 'retail' | 'hospitality';
+  /** The till offers wholesale prices, quantity breaks and packs. */
+  wholesaleEnabled?: boolean;
 
   // Accounting Mappings
   taxAccountId?: string;

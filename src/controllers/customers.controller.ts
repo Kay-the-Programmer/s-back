@@ -3,6 +3,7 @@ import db from '../db_client';
 import { Customer } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
+import { canSelfAuthorize } from '../services/override.service';
 import { accountingService, sendIfBooksLocked, PostingInputError } from '../services/accounting.service';
 
 export const getCustomers = async (req: express.Request, res: express.Response) => {
@@ -37,6 +38,12 @@ export const getCustomerById = async (req: express.Request, res: express.Respons
 };
 
 /**
+ * Who pays wholesale is a pricing decision, so it is the manager's: a cashier
+ * who could tick it would be giving away a discount that needs approval.
+ */
+const WHOLESALE_REFUSAL = { message: 'Only an owner or manager can change who buys at wholesale prices.', code: 'MANAGER_ONLY' };
+
+/**
  * Store credit and account balance are sub-ledgers of the books (Store Credit
  * Payable, Accounts Receivable), so neither is a field a form may simply set.
  * Opening store credit is posted against Owner's Equity (a balance brought over
@@ -45,10 +52,11 @@ export const getCustomerById = async (req: express.Request, res: express.Respons
  * returns — editing it directly is refused.
  */
 export const createCustomer = async (req: express.Request, res: express.Response) => {
-    const { name, email, phone, address, notes, storeCredit } = req.body;
+    const { name, email, phone, address, notes, storeCredit, isWholesale } = req.body;
     const id = generateId('cust');
     const createdAt = new Date().toISOString();
     const opening = Math.round((Number(storeCredit) || 0) * 100) / 100;
+    if (isWholesale === true && !canSelfAuthorize(req.user?.role)) return res.status(403).json(WHOLESALE_REFUSAL);
     if (opening < 0) return res.status(400).json({ message: 'Store credit cannot be negative.' });
 
     const storeId = req.tenant?.storeId || req.user?.currentStoreId;
@@ -59,8 +67,8 @@ export const createCustomer = async (req: express.Request, res: express.Response
     try {
         await client.query('BEGIN');
         await client.query(
-            'INSERT INTO customers (id, name, email, phone, address, notes, created_at, store_credit, account_balance, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8)',
-            [id, name, email, phone, address, notes, createdAt, storeId]
+            'INSERT INTO customers (id, name, email, phone, address, notes, created_at, store_credit, account_balance, store_id, is_wholesale) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, $9)',
+            [id, name, email, phone, address, notes, createdAt, storeId, isWholesale === true]
         );
         if (opening > 0) {
             await accountingService.recordStoreCreditChange(
@@ -85,7 +93,7 @@ export const createCustomer = async (req: express.Request, res: express.Response
 
 export const updateCustomer = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
-    const { name, email, phone, address, notes, storeCredit, accountBalance } = req.body;
+    const { name, email, phone, address, notes, storeCredit, accountBalance, isWholesale } = req.body;
 
     const storeId = req.tenant?.storeId || req.user?.currentStoreId;
     if (!storeId) {
@@ -100,6 +108,10 @@ export const updateCustomer = async (req: express.Request, res: express.Response
             return res.status(404).json({ message: 'Customer not found' });
         }
         const before = cur.rows[0];
+        if (typeof isWholesale === 'boolean' && isWholesale !== before.is_wholesale && !canSelfAuthorize(req.user?.role)) {
+            await client.query('ROLLBACK');
+            return res.status(403).json(WHOLESALE_REFUSAL);
+        }
         const sent = (v: unknown) => v !== undefined && v !== null && v !== '';
         if (sent(accountBalance) && Math.abs(Number(accountBalance) - Number(before.account_balance)) > 0.005) {
             await client.query('ROLLBACK');
@@ -122,9 +134,12 @@ export const updateCustomer = async (req: express.Request, res: express.Response
             }
         }
         const result = await client.query(
-            `UPDATE customers SET name=$1, email=$2, phone=$3, address=$4, notes=$5
+            `UPDATE customers SET name=$1, email=$2, phone=$3, address=$4, notes=$5,
+                    is_wholesale = COALESCE($8, is_wholesale)
              WHERE id=$6 AND store_id = $7 RETURNING *`,
-            [name ?? before.name, email ?? before.email, phone ?? before.phone, address ?? before.address, notes ?? before.notes, id, storeId]
+            [name ?? before.name, email ?? before.email, phone ?? before.phone, address ?? before.address, notes ?? before.notes, id, storeId,
+             // Left out means unchanged: an older app must not turn a wholesale buyer back into a retail one.
+             typeof isWholesale === 'boolean' ? isWholesale : null]
         );
         await client.query('COMMIT');
         const updatedCustomer = result.rows[0];
