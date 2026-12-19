@@ -21,7 +21,7 @@ const SYSTEM_EXPENSE_SUB_TYPES = ['cogs', 'inventory_adjustment'];
  */
 /**
  * Accounts an expense can be paid from — mirrors the web expense form
- * (components/accounting/ExpenseFormModal.tsx): cash, or on account.
+ * (components/expenses-app/ExpenseForm.tsx): cash, or on account.
  */
 // Ways an expense can be paid: cash, mobile money, bank, or a bill for later.
 const PAYMENT_SUB_TYPES = ['cash', 'mobile_money', 'bank', 'accounts_payable'];
@@ -64,6 +64,13 @@ export const checkExpenseAccounts = async (
     return { ok: true, expenseAccount, paymentAccount };
 };
 
+/**
+ * Expenses taken on account and not yet paid. The one definition of "still
+ * owed", shared by the list and by the books check. Needs `expenses` unaliased.
+ */
+export const UNPAID_EXPENSE_SQL = `settled_on IS NULL AND payment_account_id IN
+    (SELECT a.id FROM accounts a WHERE a.store_id = expenses.store_id AND a.sub_type = 'accounts_payable')`;
+
 const ownExpensesOnly = (req: express.Request): string | null =>
     roleHasPermission(req.user?.role as Role | undefined, 'expenses:manage')
         ? null
@@ -75,11 +82,12 @@ export const getExpenses = async (req: express.Request, res: express.Response) =
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
 
-        const { startDate, endDate, category, search, limit, offset } = req.query as {
+        const { startDate, endDate, category, search, unpaid, limit, offset } = req.query as {
             startDate?: string,
             endDate?: string,
             category?: string,
             search?: string,
+            unpaid?: string,
             limit?: string,
             offset?: string
         };
@@ -115,6 +123,8 @@ export const getExpenses = async (req: express.Request, res: express.Response) =
             params.push(`%${search}%`);
             paramIndex++;
         }
+
+        if (unpaid === 'true') query += ` AND ${UNPAID_EXPENSE_SQL}`;
 
         query += ' ORDER BY date DESC';
 
@@ -159,6 +169,8 @@ export const getExpenses = async (req: express.Request, res: express.Response) =
             countQuery += ` AND (description ILIKE $${countParamIndex} OR reference ILIKE $${countParamIndex})`;
             countParams.push(`%${search}%`);
         }
+
+        if (unpaid === 'true') countQuery += ` AND ${UNPAID_EXPENSE_SQL}`;
 
         const countResult = await db.query(countQuery, countParams);
         totalCount = parseInt(countResult.rows[0].count, 10);
@@ -310,6 +322,87 @@ export const createExpense = async (req: express.Request, res: express.Response)
     }
 };
 
+const CLEAR_SETTLEMENT = 'settled_on = NULL, settled_account_id = NULL, settled_account_name = NULL, settled_method = NULL, settled_by = NULL';
+
+/** Does one thing to a locked expense of this store, in a transaction. */
+const withLockedExpense = async (
+    req: express.Request,
+    res: express.Response,
+    failure: string,
+    work: (client: any, storeId: string, expense: any) => Promise<{ status: number; body: any; log?: [string, string] }>,
+) => {
+    const storeId = (req as any).tenant?.storeId;
+    if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
+    const client = await (db as any)._pool.connect();
+    try {
+        await client.query('BEGIN');
+        const found = await client.query(
+            `SELECT *, to_char(date, 'YYYY-MM-DD') AS day FROM expenses WHERE id = $1 AND store_id = $2 FOR UPDATE`,
+            [req.params.id, storeId],
+        );
+        const out = found.rowCount === 0
+            ? { status: 404, body: { message: 'Expense not found' } }
+            : await work(client, storeId, toCamelCase(found.rows[0]));
+        await client.query(out.status < 300 ? 'COMMIT' : 'ROLLBACK');
+        if (out.status < 300 && 'log' in out && out.log) auditService.log(req.user!, out.log[0], out.log[1]);
+        res.status(out.status).json(out.body);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error(failure, error);
+        if (sendIfBooksLocked(res, error)) return;
+        res.status(500).json({ message: failure });
+    } finally {
+        client.release();
+    }
+};
+
+/** POST /expenses/:id/payment { date, paymentAccountId, paymentMethod } — a pay-later expense has now been paid. */
+export const payExpense = (req: express.Request, res: express.Response) =>
+    withLockedExpense(req, res, 'Could not mark the expense as paid.', async (client, storeId, expense) => {
+        const { date, paymentAccountId, paymentMethod } = req.body ?? {};
+        const refuse = (status: number, message: string) => ({ status, body: { message } });
+
+        const accounts = (await client.query(
+            'SELECT id, name, sub_type FROM accounts WHERE store_id = $1 AND id = ANY($2::text[])',
+            [storeId, [expense.paymentAccountId, String(paymentAccountId ?? '')]],
+        )).rows;
+        if (accounts.find((a: any) => a.id === expense.paymentAccountId)?.sub_type !== 'accounts_payable') {
+            return refuse(400, 'This expense was paid when it was recorded.');
+        }
+        // The row is locked, so a second tap finds the first one's payment here.
+        if (expense.settledOn) return refuse(409, 'This expense is already marked as paid.');
+
+        const from = accounts.find((a: any) => a.id === paymentAccountId);
+        if (!from || !['cash', 'mobile_money', 'bank'].includes(from.sub_type)) return refuse(400, 'Pick how it was paid.');
+        if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+            return refuse(400, 'Pick the date it was paid.');
+        }
+        if (date < expense.day) return refuse(400, 'It cannot be paid before the day it was spent.');
+        // A day's grace: the shop's "today" can be ahead of the server's.
+        if (Date.parse(date) > Date.now() + 24 * 60 * 60 * 1000) return refuse(400, 'The date it was paid cannot be in the future.');
+
+        const method = typeof paymentMethod === 'string' && paymentMethod.trim() ? paymentMethod.trim() : null;
+        const row = (await client.query(
+            `UPDATE expenses SET settled_on = $3, settled_account_id = $4, settled_account_name = $5, settled_method = $6, settled_by = $7
+              WHERE id = $1 AND store_id = $2 RETURNING *`,
+            [expense.id, storeId, date, from.id, from.name, method, req.user?.id ?? 'unknown'],
+        )).rows[0];
+        // The day as sent: a DATE read back can shift with the timezone.
+        await accountingService.recordExpensePayment({ ...(toCamelCase(row) as any), settledOn: date }, client, storeId);
+        return { status: 200, body: toCamelCase(row), log: ['Expense Paid', `Expense: ${expense.description} - Amount: ${expense.amount}`] };
+    });
+
+/** DELETE /expenses/:id/payment — it was marked as paid by mistake, and is still owed. */
+export const unpayExpense = (req: express.Request, res: express.Response) =>
+    withLockedExpense(req, res, 'Could not undo the payment.', async (client, storeId, expense) => {
+        if (!expense.settledOn) return { status: 409, body: { message: 'This expense is not marked as paid.' } };
+        await accountingService.reverseExpensePayment(expense, client, storeId);
+        const row = (await client.query(
+            `UPDATE expenses SET ${CLEAR_SETTLEMENT} WHERE id = $1 AND store_id = $2 RETURNING *`, [expense.id, storeId],
+        )).rows[0];
+        return { status: 200, body: toCamelCase(row), log: ['Expense Payment Undone', `Expense: ${expense.description} - Amount: ${expense.amount}`] };
+    });
+
 export const updateExpense = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
     const { date, description, amount, expenseAccountId, expenseAccountName, paymentAccountId, paymentAccountName, category, reference } = req.body;
@@ -342,26 +435,51 @@ export const updateExpense = async (req: express.Request, res: express.Response)
 
         const oldExpense = toCamelCase(oldExpenseResult.rows[0]);
 
+        // The tender follows the money. A client that names one sets it, null
+        // clears it (on account), and an older client that says nothing keeps
+        // it unless the expense now posts to a different account: "paid by
+        // MTN" must not survive a move to Bank.
+        const sentMethod = req.body.paymentMethod;
+        const paymentMethod = sentMethod !== undefined
+            ? (typeof sentMethod === 'string' && sentMethod.trim() ? sentMethod.trim() : null)
+            : (paymentAccountId === oldExpense.paymentAccountId ? oldExpense.paymentMethod : null);
+
         // Reverse old journal entry
         await accountingService.reverseExpense(oldExpense, client, storeId);
+
+        // A payment already made against it: kept while the debt it cleared is
+        // unchanged, redone for a new amount, and dropped when the expense no
+        // longer sits on account.
+        const wasSettled = !!oldExpense.settledOn;
+        const stillOnAccount = checked.paymentAccount.sub_type === 'accounts_payable';
+        const redoPayment = wasSettled && (!stillOnAccount || paymentAccountId !== oldExpense.paymentAccountId
+            || Math.abs(Number(oldExpense.amount) - numericAmount) >= 0.005);
+        if (redoPayment) await accountingService.reverseExpensePayment(oldExpense, client, storeId);
 
         // Update expense record
         const result = await client.query(
             `UPDATE expenses 
              SET date = $1, description = $2, amount = $3, expense_account_id = $4, expense_account_name = $5,
-                 payment_account_id = $6, payment_account_name = $7, category = $8, reference = $9
+                 payment_account_id = $6, payment_account_name = $7, category = $8, reference = $9,
+                 payment_method = $12
              WHERE id = $10 AND store_id = $11 RETURNING *`,
             // Names from the ledger, never the request.
-            [date, description, numericAmount, expenseAccountId, checked.expenseAccount.name ?? expenseAccountName, paymentAccountId, checked.paymentAccount.name ?? paymentAccountName, category, reference, id, storeId]
+            [date, description, numericAmount, expenseAccountId, checked.expenseAccount.name ?? expenseAccountName, paymentAccountId, checked.paymentAccount.name ?? paymentAccountName, category, reference, id, storeId, paymentMethod]
         );
 
         // Record new journal entry
         await accountingService.recordExpense(toCamelCase(result.rows[0]), client, storeId);
+        let saved = result.rows[0];
+        if (redoPayment && stillOnAccount) {
+            await accountingService.recordExpensePayment(toCamelCase(saved), client, storeId);
+        } else if (redoPayment) {
+            saved = (await client.query(`UPDATE expenses SET ${CLEAR_SETTLEMENT} WHERE id = $1 AND store_id = $2 RETURNING *`, [id, storeId])).rows[0];
+        }
 
         await client.query('COMMIT');
 
         auditService.log(req.user!, 'Expense Updated', `Expense ID: ${id} - ${description}`);
-        res.status(200).json(toCamelCase(result.rows[0]));
+        res.status(200).json(toCamelCase(saved));
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error updating expense:', error);
@@ -384,7 +502,7 @@ export const deleteExpense = async (req: express.Request, res: express.Response)
 
         // Get expense to reverse its journal entry
         const expenseResult = await client.query(
-            'SELECT * FROM expenses WHERE id = $1 AND store_id = $2',
+            'SELECT * FROM expenses WHERE id = $1 AND store_id = $2 FOR UPDATE',
             [id, storeId]
         );
 
@@ -395,8 +513,9 @@ export const deleteExpense = async (req: express.Request, res: express.Response)
 
         const expense = toCamelCase(expenseResult.rows[0]);
 
-        // Reverse journal entry
+        // Reverse journal entry, and the later payment if it had one.
         await accountingService.reverseExpense(expense, client, storeId);
+        if (expense.settledOn) await accountingService.reverseExpensePayment(expense, client, storeId);
 
         // Delete expense
         await client.query('DELETE FROM expenses WHERE id = $1 AND store_id = $2', [id, storeId]);
@@ -408,6 +527,7 @@ export const deleteExpense = async (req: express.Request, res: express.Response)
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error deleting expense:', error);
+        if (sendIfBooksLocked(res, error)) return;
         res.status(500).json({ message: 'Error deleting expense' });
     } finally {
         client.release();

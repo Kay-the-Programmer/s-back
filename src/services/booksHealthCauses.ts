@@ -172,6 +172,7 @@ const payableCauses = async (storeId: string, money: Money): Promise<HealthCause
            JOIN journal_entries je ON je.id = l.journal_entry_id
           WHERE l.store_id = $1
             AND NOT EXISTS (SELECT 1 FROM supplier_invoices si WHERE si.store_id = $1 AND (si.id = je.source_id OR si.purchase_order_id = je.source_id))
+            AND NOT EXISTS (SELECT 1 FROM expenses e WHERE e.store_id = $1 AND e.id = je.source_id)
           GROUP BY je.id, je.date, je.description
          HAVING ABS(SUM(${NET})) >= 0.01
           ORDER BY ABS(SUM(${NET})) DESC LIMIT ${LIMIT}`,

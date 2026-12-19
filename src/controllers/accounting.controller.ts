@@ -1,3 +1,4 @@
+import { UNPAID_EXPENSE_SQL } from './expenses.controller';
 import { getDayStartHour } from '../utils/dayStart';
 import { dayStartIso, dayEndIso } from '../utils/businessTime';
 import express from 'express';
@@ -223,7 +224,9 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
         // 1. Sub-ledger Stats
         const inventoryQuery = `SELECT COALESCE(SUM(cost_price * stock), 0) as "inventoryValue" FROM products WHERE store_id = $1 AND status = 'active'`;
         const arQuery = `SELECT COALESCE(SUM(account_balance), 0) as "accountsReceivable" FROM customers WHERE store_id = $1`;
-        const apQuery = `SELECT COALESCE(SUM(amount - amount_paid), 0) as "accountsPayable" FROM supplier_invoices WHERE store_id = $1`;
+        const apQuery = `SELECT
+            (SELECT COALESCE(SUM(amount - amount_paid), 0) FROM supplier_invoices WHERE store_id = $1)
+            + (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE store_id = $1 AND ${UNPAID_EXPENSE_SQL}) as "accountsPayable"`;
         const storeCreditQuery = `SELECT COALESCE(SUM(store_credit), 0) as "storeCreditValue" FROM customers WHERE store_id = $1`;
 
         // 2. GL Balances

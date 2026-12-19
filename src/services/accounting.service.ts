@@ -1557,6 +1557,32 @@ const recordExpense = async (expense: any, client?: DBClient, storeIdParam?: str
     // ---------------------------------------
 };
 
+/** The two sides of paying an expense that was taken on account: the debt, and the money. */
+const expensePaymentLines = (expense: any, undo: boolean): JournalEntryLine[] => {
+    const amount = Number(expense.amount);
+    return [
+        { accountId: expense.paymentAccountId, accountName: expense.paymentAccountName, type: undo ? 'credit' : 'debit', amount },
+        { accountId: expense.settledAccountId, accountName: expense.settledAccountName, type: undo ? 'debit' : 'credit', amount },
+    ];
+};
+
+/** Dr Accounts Payable / Cr the money it was paid from. The cost itself was booked when it was recorded. */
+const recordExpensePayment = async (expense: any, client: DBClient, storeId: string) =>
+    addJournalEntry({
+        date: expense.settledOn,
+        description: `Paid: Expense ${expense.description}`,
+        source: { type: 'manual', id: expense.id },
+        lines: expensePaymentLines(expense, false),
+    }, storeId, client);
+
+const reverseExpensePayment = async (expense: any, client: DBClient, storeId: string) =>
+    addJournalEntry({
+        date: new Date().toISOString(),
+        description: `Reversal: Payment of expense ${expense.description}`,
+        source: { type: 'manual', id: expense.id },
+        lines: expensePaymentLines(expense, true),
+    }, storeId, client);
+
 const reverseExpense = async (expense: any, client?: DBClient, storeIdParam?: string) => {
     const dbClient = client || db;
     const storeId = storeIdParam || (expense as any).store_id;
@@ -1764,6 +1790,8 @@ export const accountingService = {
     voidSale,
     recordExpense,
     reverseExpense,
+    recordExpensePayment,
+    reverseExpensePayment,
     saleRemainder,
     recordCashMovement,
     recordCashOverShort,

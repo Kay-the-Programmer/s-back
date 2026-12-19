@@ -55,7 +55,7 @@ const seed = async () => {
     const hash = bcrypt.hashSync(PASSWORD, 10);
     for (const [id, name] of [[STORE_ID, `Expense Test Store ${RUN}`], [OTHER_STORE_ID, `Other Store ${RUN}`]]) {
         await db.query(
-            `INSERT INTO stores (id, name, status, subscription_status) VALUES ($1, $2, 'active', 'active')`,
+            `INSERT INTO stores (id, name, status, subscription_status, subscription_plan) VALUES ($1, $2, 'active', 'active', 'plan_enterprise')`,
             [id, name],
         );
     }
@@ -234,6 +234,71 @@ const run = async () => {
     );
     const adminEdit = await req('PUT', `/expenses/${expenseId}`, expensePayload('Corrected by owner', 50), admin);
     check('admin can still edit', adminEdit.status === 200, `status ${adminEdit.status}`);
+
+    // 8. The tender stays in step with the money when an expense is corrected.
+    const edited = (body) => req('PUT', `/expenses/${expenseId}`, { ...expensePayload('Corrected by owner', 50), ...body }, admin);
+    check('an edit can name the tender', (await edited({ paymentMethod: 'MTN' })).data?.paymentMethod === 'MTN');
+    check('an edit that says nothing about the tender keeps it', (await edited({})).data?.paymentMethod === 'MTN');
+    check('an edit can clear the tender', (await edited({ paymentMethod: null })).data?.paymentMethod === null);
+    await edited({ paymentMethod: 'MTN' });
+    const payable = (await req('GET', '/expenses/accounts', null, admin)).data?.paymentAccounts?.find(a => a.subType === 'accounts_payable');
+    const moved = await edited({ paymentAccountId: payable?.id });
+    check('moving it to another account drops the old tender', moved.status === 200 && moved.data?.paymentMethod === null,
+        `${moved.status} ${moved.data?.paymentMethod}`);
+
+    // 9. Paying what was taken on account. The expense above now sits there, 50 owed.
+    const owedInBooks = async () => Number((await db.query(
+        `SELECT COALESCE(SUM(CASE WHEN l.type = 'credit' THEN l.amount ELSE -l.amount END), 0) AS n
+           FROM journal_entry_lines l JOIN accounts a ON a.id = l.account_id
+          WHERE l.store_id = $1 AND a.sub_type = 'accounts_payable'`, [STORE_ID])).rows[0].n);
+    const cashOut = async () => Number((await db.query(
+        `SELECT COALESCE(SUM(CASE WHEN type = 'credit' THEN amount ELSE -amount END), 0) AS n
+           FROM journal_entry_lines WHERE store_id = $1 AND account_id = $2`, [STORE_ID, CASH_ACC])).rows[0].n);
+    const payablesCheck = async () => {
+        const h = await req('GET', '/accounting/health', null, admin);
+        const c = h.data?.checks?.find(x => x.key === 'payables');
+        return c ? `${c.ok} ${c.records}` : `status ${h.status}`;
+    };
+    const today = moved.data.date;
+    const before = new Date(Date.parse(today) - 864e5).toISOString().slice(0, 10);
+    const pay = (body = {}, who = admin, id = expenseId) =>
+        req('POST', `/expenses/${id}/payment`, { date: today, paymentAccountId: CASH_ACC, paymentMethod: 'CASH', ...body }, who);
+
+    check('an unpaid expense is owed in the books', await owedInBooks() === 50, String(await owedInBooks()));
+    check('the books check agrees about what is owed', await payablesCheck() === 'true 50', await payablesCheck());
+    const owing = await req('GET', '/expenses?unpaid=true', null, admin);
+    check('the unpaid list holds only what is owed', owing.data?.totalCount === 1 && owing.data.totalAmount === 50 && owing.data.items[0].id === expenseId);
+    check('staff cannot mark it as paid', (await pay({}, staff)).status === 403);
+    check('it cannot be paid before it was spent', (await pay({ date: before })).status === 400);
+    check('it cannot be paid in the far future', (await pay({ date: '2999-01-01' })).status === 400);
+    check('it cannot be paid out of stock', (await pay({ paymentAccountId: STOCK_ACC })).status === 400);
+    check('it cannot be paid from what is owed', (await pay({ paymentAccountId: payable?.id })).status === 400);
+    check('an expense paid on the day has nothing to settle', (await pay({}, admin, adminExpense.data?.id)).status === 400);
+
+    const cashBefore = await cashOut();
+    const twice = await Promise.all([pay(), pay()]);
+    check('two taps pay it once', twice.map(r => r.status).sort().join() === '200,409', twice.map(r => r.status).join());
+    const paidRow = twice.find(r => r.status === 200)?.data;
+    check('it says when and how it was paid', paidRow?.settledOn === today && paidRow?.settledMethod === 'CASH', JSON.stringify(paidRow));
+    check('paying clears the debt and takes the money once', await owedInBooks() === 0 && await cashOut() === cashBefore + 50);
+    check('the books check still agrees', await payablesCheck() === 'true 0', await payablesCheck());
+
+    const onAccount = { paymentAccountId: payable?.id, paymentMethod: null };
+    const reworded = await edited({ ...onAccount, description: 'Reworded' });
+    check('rewording it keeps it paid', reworded.data?.settledOn === today && await owedInBooks() === 0);
+    await edited({ ...onAccount, amount: 70 });
+    check('a new amount corrects the payment too', await owedInBooks() === 0 && await cashOut() === cashBefore + 70, String(await cashOut() - cashBefore));
+    const undone = await req('DELETE', `/expenses/${expenseId}/payment`, null, admin);
+    check('undoing the payment leaves it owed again', undone.status === 200 && undone.data?.settledOn === null && await owedInBooks() === 70 && await cashOut() === cashBefore);
+    check('there is nothing left to undo', (await req('DELETE', `/expenses/${expenseId}/payment`, null, admin)).status === 409);
+    await pay();
+    const direct = await edited({ paymentAccountId: CASH_ACC, paymentMethod: 'CASH', amount: 70 });
+    check('changing it to paid on the day drops the later payment', direct.data?.settledOn === null && await owedInBooks() === 0 && await cashOut() === cashBefore + 70);
+    await edited({ ...onAccount, amount: 70 });
+    await pay();
+    const gone = await req('DELETE', `/expenses/${expenseId}`, null, admin);
+    check('deleting a paid one takes back both sides', gone.status === 200 && await owedInBooks() === 0 && await cashOut() === cashBefore, `${gone.status} ${await owedInBooks()} ${await cashOut() - cashBefore}`);
+    check('the books check agrees at the end', await payablesCheck() === 'true 0', await payablesCheck());
 };
 
 run()

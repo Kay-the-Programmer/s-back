@@ -5,7 +5,9 @@ import {
     getExpenseAccountOptions,
     createExpense,
     updateExpense,
-    deleteExpense
+    deleteExpense,
+    payExpense,
+    unpayExpense,
 } from '../controllers/expenses.controller';
 import { protect } from '../middleware/auth.middleware';
 import { requirePermission, requireAnyPermission } from '../auth/rbac';
@@ -102,5 +104,23 @@ router.route('/:id')
     // Editing or deleting rewrites the journal — admin only.
     .put(canManage, updateExpense)
     .delete(canManage, deleteExpense);
+
+/**
+ * @openapi
+ * /expenses/{id}/payment:
+ *   post:
+ *     tags: [Expenses]
+ *     summary: Mark an expense taken on account as paid
+ *     security:
+ *       - bearerAuth: []
+ *   delete:
+ *     tags: [Expenses]
+ *     summary: Undo that payment, leaving the expense owed again
+ *     security:
+ *       - bearerAuth: []
+ */
+router.route('/:id/payment')
+    .post(canManage, payExpense)
+    .delete(canManage, unpayExpense);
 
 export default router;

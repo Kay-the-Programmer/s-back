@@ -9,6 +9,7 @@
  *
  * All routes are admin-only (mounted under /accounting).
  */
+import { UNPAID_EXPENSE_SQL } from './expenses.controller';
 import express from 'express';
 import db from '../db_client';
 import { accountingService } from '../services/accounting.service';
@@ -413,7 +414,10 @@ export const computeBooksHealth = async (storeId: string, opts: { withCauses?: b
             // What is really owed: an overpaid bill owes nothing (it does not
             // owe a negative amount), so an overpayment shows as a difference
             // here instead of quietly netting against other bills.
-            records: await one(`SELECT COALESCE(SUM(GREATEST(amount - amount_paid, 0)), 0) FROM supplier_invoices WHERE store_id = $1`),
+            // Expenses taken on account are owed too, until they are paid.
+            records: round2(
+                await one(`SELECT COALESCE(SUM(GREATEST(amount - amount_paid, 0)), 0) FROM supplier_invoices WHERE store_id = $1`)
+                + await one(`SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE store_id = $1 AND ${UNPAID_EXPENSE_SQL}`)),
             hint: 'A bill paid more than once, or a bill from before 16 Nov 2026 still at the full order value. Void any duplicate payment; run the bill reconciliation for old bills.',
         },
         {
