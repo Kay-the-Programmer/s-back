@@ -298,6 +298,12 @@ const run = async () => {
     const todayKey = (summary.data?.stores?.[0]?.trend || []).at(-1)?.date;
     check('Business Manager trend ends on the shop\'s local today', todayKey === day, `trend=${todayKey} metrics=${day}`);
 
+    // Passes on a UTC server either way; run where TZ is ahead of UTC it caught
+    // every day drawn under the name of the day before.
+    const trend = (await req('GET', '/metrics?keys=revenue_trend&period=week', null, OH)).data?.metrics?.revenue_trend?.series || [];
+    check('the week chart runs Sunday to Saturday under the right names',
+        trend.map(t => t.label).join() === 'Sun,Mon,Tue,Wed,Thu,Fri,Sat'.split(',').slice(0, trend.length).join() && trend.length > 0, trend.map(t => `${t.label} ${t.value}`).join(', '));
+
     // Bad input is harmless.
     const unknown = await req('GET', '/metrics?keys=revenue,not_a_metric', null, OH);
     check('an unknown key is reported, not a 500',

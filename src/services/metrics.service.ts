@@ -170,15 +170,15 @@ const trendSeries = async (ctx: MetricContext) => {
     // Bucket in the shop's local time, shifted by the trading-day start. Read
     // from the ledger, so the bars add up to the Sales figure beside them.
     const buckets = await loadProfitTrend(ctx.storeId, start, end, ctx.dayStartHour, at =>
-        `date_trunc('${unit}', (${at} AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours')`);
+        `date_trunc('${unit}', (${at} AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AT TIME ZONE 'UTC'`);
     const key = (d: Date) => d.toISOString().slice(0, unit === 'hour' ? 13 : 10);
     const byBucket = new Map<string, number>();
     for (const b of buckets) byBucket.set(key(new Date(b.bucket)), (byBucket.get(key(new Date(b.bucket))) || 0) + b.revenue);
 
     // Walk the buckets so empty ones show as zero rather than vanishing.
     const out: { label: string; value: number }[] = [];
-    const firstLocal = (await q1(`SELECT date_trunc('${unit}', ($1::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AS b,
-                                         ($2::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours' AS e`, [start, end]));
+    const firstLocal = (await q1(`SELECT date_trunc('${unit}', ($1::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AT TIME ZONE 'UTC' AS b,
+                                         (($2::timestamptz AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AT TIME ZONE 'UTC' AS e`, [start, end]));
     let cur = new Date(firstLocal.b);
     const last = new Date(firstLocal.e);
     const step = (d: Date) => {
@@ -189,8 +189,8 @@ const trendSeries = async (ctx: MetricContext) => {
         else x.setUTCMonth(x.getUTCMonth() + 1);
         return x;
     };
-    // Node reads `timestamp without time zone` as local-to-the-server; our
-    // containers run UTC, so the getUTC* parts are the shop's wall clock.
+    // The queries hand back the shop's wall clock marked as UTC, so the getUTC*
+    // parts are right whatever timezone the server itself runs in.
     const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const label = (d: Date) => unit === 'hour' ? `${String(d.getUTCHours()).padStart(2, '0')}:00`
