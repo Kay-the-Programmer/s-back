@@ -216,7 +216,7 @@ const main = async () => {
     const reported = String(done.data?.archivePath || '');
     const localPath = existsSync(reported)
         ? reported
-        : join('archives', reported.split(/[\/]/).pop() || '');
+        : join('archives', reported.split(/[\\/]/).pop() || '');
     if (localPath && existsSync(localPath)) {
         const dump = JSON.parse(gunzipSync(readFileSync(localPath)).toString());
         check('the archive holds the store row', (dump.stores || []).length === 1);
@@ -276,11 +276,11 @@ const main = async () => {
         Number(held.data?.retentionDays) > 0, `days=${held.data?.retentionDays}`);
     check('the archive just written is among them',
         (held.data?.archives || []).some(a => reported.endsWith(a.name)),
-        `looking for ${reported.split(/[\/]/).pop()}`);
+        `looking for ${reported.split(/[\\/]/).pop()}`);
 
     // Somebody asking to be erased after the fact should not have to wait out
     // a ninety-day window.
-    const name = reported.split(/[\/]/).pop();
+    const name = reported.split(/[\\/]/).pop();
     const removed = await req('DELETE', '/superadmin/store-archives', { name }, SU);
     check('an archive can be deleted on request', removed.status === 200,
         `status=${removed.status}`);

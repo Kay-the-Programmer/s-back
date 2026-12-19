@@ -221,7 +221,8 @@ export const registerStore = async (req: express.Request, res: express.Response)
 
       await db.query('COMMIT');
 
-      // Opening a shop is what a referral pays out on (never throws).
+      // Records who referred them, and credits anything they had already
+      // earned. Their referrer is paid on their first payment (never throws).
       await referralService.onShopOpened(user.id, req.body.referralCode);
 
       // 5. Paid plan + an actionable payment method → initiate payment now.

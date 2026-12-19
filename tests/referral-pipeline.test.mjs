@@ -119,6 +119,19 @@ const run = async () => {
 
     const benShop = await openShop('ben', ben.token);
     check('the referred shop opens', benShop.status === 201, benShop.status);
+    const sOpen = await summary(anna);
+    check('opening a shop earns nothing: it costs nothing to open one', sOpen.totalEarned === 0 && sOpen.referrals[0]?.status === 'signed_up', JSON.stringify(sOpen));
+    const firstPayment = async shopId => {
+        const p = await subs.initiatePayment(shopId, 'plan_basic', 'card');
+        gateway = 'successful';
+        return Promise.all([subs.verifyPayment(p.reference, shopId), subs.verifyPayment(p.reference, shopId)]);
+    };
+    const benShopId = benShop.data.store.id;
+    await setBalance(benShopId, 100000);
+    await subs.initiatePayment(benShopId, 'plan_basic', 'card');
+    check('a month paid for with credit alone earns nothing', (await summary(anna)).totalEarned === 0);
+    await setBalance(benShopId, 0);
+    await firstPayment(benShopId);
     const s2 = await summary(anna);
     check('a reward earned before having a shop waits', s2.waiting === 20 && s2.balance === 0, JSON.stringify(s2));
     const annaId = await idOf('anna');
@@ -133,12 +146,14 @@ const run = async () => {
     check('a wrong code does not block sign-up, and says so', bad.res.status === 201 && bad.res.data.referralApplied === false);
 
     const dora = await googleUser('dora');
-    await openShop('dora', dora, { referralCode: code });
+    const doraShop = (await openShop('dora', dora, { referralCode: code })).data.store.id;
+    await firstPayment(doraShop);
     check('a Google sign-up can give the code when opening its shop', (await balance(annaShop)) === 40, await balance(annaShop));
 
     const benId = await idOf('ben');
     const { referralService } = require('../dist/services/referral.service.js');
-    await Promise.all([referralService.onShopOpened(benId), referralService.onShopOpened(benId)]);
+    await firstPayment(benShopId);
+    await Promise.all([referralService.onPayment(benShopId, 149), referralService.onPayment(benShopId, 149)]);
     check('a referred account pays out once only', (await balance(annaShop)) === 40);
     await referralService.onShopOpened(annaId, code);
     check('nobody refers themselves', (await balance(annaShop)) === 40);
@@ -149,7 +164,7 @@ const run = async () => {
     await db.query('UPDATE users SET current_store_id = $1 WHERE id = $2', [annaShop, await idOf('cash')]);
     const cashCode = (await summary(cash)).code;
     const ed = await signUp('ed', cashCode);
-    await openShop('ed', ed.token);
+    await firstPayment((await openShop('ed', ed.token)).data.store.id);
     check("a cashier's reward is not given to the shop they work in",
         (await balance(annaShop)) === 40 && (await summary(cash)).waiting === 20);
 

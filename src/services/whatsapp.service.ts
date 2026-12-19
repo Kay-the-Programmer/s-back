@@ -173,6 +173,37 @@ export class WhatsAppService {
     }
 
     /**
+     * Note that a delivery for this number was accepted or refused. At most
+     * one write a minute per outcome, so a flood of forged requests costs
+     * nothing, and never allowed to fail the webhook itself.
+     */
+    async noteInbound(phoneNumberId: string, accepted: boolean): Promise<void> {
+        if (!phoneNumberId) return;
+        const col = accepted ? 'inbound_ok_at' : 'inbound_refused_at';
+        await db.query(
+            `UPDATE whatsapp_config SET ${col} = NOW()
+              WHERE phone_number_id = $1 AND (${col} IS NULL OR ${col} < NOW() - INTERVAL '1 minute')`,
+            [stripInvisible(phoneNumberId)],
+        ).catch((e: any) => console.warn('[whatsapp] could not note inbound health (non-fatal):', e.message));
+    }
+
+    /**
+     * Why customers' replies are not reaching this shop, or null when they
+     * are (or nothing says otherwise). A reply accepted since the last refusal
+     * settles it, whatever is or is not saved: the platform's own app secret
+     * may be the one Meta signs with.
+     */
+    inboundProblem(config: WhatsAppConfig | null): 'no_secret' | 'wrong_secret' | null {
+        if (!config?.access_token || !config.phone_number_id) return null;
+        const at = (v: any) => (v ? new Date(v).getTime() : 0);
+        const ok = at((config as any).inbound_ok_at);
+        const refused = at((config as any).inbound_refused_at);
+        if (ok && ok >= refused) return null;
+        if (!config.app_secret) return 'no_secret';
+        return refused ? 'wrong_secret' : null;
+    }
+
+    /**
      * Create or update a store's connection.
      *
      * Partial by design: the UI sends only what changed, and an absent secret
@@ -197,6 +228,8 @@ export class WhatsAppService {
 
         if (exists.rows.length > 0) {
             const sets = entries.map(([col], i) => `${col} = $${i + 1}`);
+            // A new secret has refused nothing yet.
+            if ('app_secret' in config) sets.push('inbound_refused_at = NULL');
             const values: any[] = entries.map(([, v]) => v);
             values.push(storeId);
             await db.query(

@@ -3,6 +3,7 @@ import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../uti
 import { resolvePeriod } from '../services/metricsPeriod';
 import { lowStockSql } from '../services/reorder';
 import { getDayStartHour } from '../utils/dayStart';
+import { loadProfit } from '../services/profit.service';
 import express from 'express';
 import axios from 'axios';
 import db from '../db_client';
@@ -350,20 +351,16 @@ async function getFinancialContext(storeId: string) {
     const today = new Date().toISOString().split('T')[0];
     const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
 
-    // Revenue and COGS
-    const financials = await db.query(
-        `SELECT 
-            COALESCE(SUM(s.total), 0) as revenue,
-            COALESCE(SUM(si.quantity * si.cost_at_sale), 0) as cogs
-         FROM sales s
-         LEFT JOIN sale_items si ON s.transaction_id = si.sale_id
-         WHERE s.store_id = $1 AND DATE(s."timestamp") >= $2`,
-        [storeId, monthAgo]
+    // The ledger's profit, as Reports and Books show it. This used to join
+    // sales to their lines and sum the sale total once PER LINE, so a basket
+    // of five items counted its takings five times.
+    const profit = await loadProfit(
+        storeId,
+        new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+        new Date().toISOString(),
+        await getDayStartHour(storeId),
     );
-
-    const revenue = parseFloat(financials.rows[0].revenue || 0);
-    const cogs = parseFloat(financials.rows[0].cogs || 0);
-    const grossProfit = revenue - cogs;
+    const { revenue, cogs, grossProfit } = profit;
     const profitMargin = revenue > 0 ? ((grossProfit / revenue) * 100).toFixed(1) : '0';
 
     // Accounts receivable

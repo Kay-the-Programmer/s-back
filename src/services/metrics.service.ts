@@ -26,11 +26,12 @@ import db from '../db_client';
 import { Permission, Role, roleHasPermission } from '../auth/rbac';
 import { isModuleEnabled } from './entitlements.service';
 import { MODULES } from './plans';
-import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_COST, LINE_QUANTITY } from '../utils/revenue';
+import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
 import { lowStockSql } from './reorder';
 import { getDayStartHour } from '../utils/dayStart';
 import { ResolvedPeriod, resolvePeriod, tradingToday } from './metricsPeriod';
 import { computeBooksHealth, computeVatReport } from '../controllers/books.controller';
+import { loadProfit, loadProfitTrend } from './profit.service';
 
 export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books';
 export type MetricFormat = 'money' | 'count' | 'pct' | 'number';
@@ -110,39 +111,32 @@ export const LAPSING_DAYS = 60;
 export const DEAD_STOCK_DAYS = 60;
 
 /**
- * Revenue, orders, refunds and cost of sales for a window — the platform
- * definition (utils/revenue): accrual, ex-tax, net of discount, cancelled
- * excluded, refunds and restocked cost dated by the RETURN. Identical to
- * /reports/dashboard, so the home screen and Reports always agree.
+ * Sales, cost of sales and gross profit come from the ledger (services/profit),
+ * the one figure Reports and Books → Profit & Loss also show. Counts, refunds
+ * and the average sale come from the sales themselves.
  */
 const salesTotals = (ctx: MetricContext, start: string, end: string) =>
     ctx.memo(`sales:${start}:${end}`, async () => {
         const p = [ctx.storeId, start, end];
-        const [sales, cogs, reversed, refunds] = await Promise.all([
+        const [sales, cogs, refunds, ledger] = await Promise.all([
             q1(`SELECT COALESCE(SUM(${SALE_REVENUE}), 0) AS revenue, COUNT(*)::int AS orders
                   FROM sales s WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
-            q1(`SELECT COALESCE(SUM(${LINE_COST}), 0) AS cogs, COUNT(*) FILTER (WHERE si.cost_at_sale IS NULL)::int AS uncosted
+            q1(`SELECT COUNT(*) FILTER (WHERE si.cost_at_sale IS NULL)::int AS uncosted
                   FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
                  WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
-            q1(`SELECT COALESCE(SUM(si.cost_at_sale * ri.quantity), 0) AS reversed
-                  FROM return_items ri
-                  JOIN returns r ON r.id = ri.return_id AND r.store_id = ri.store_id
-                  JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = r.store_id
-                 WHERE r.store_id = $1 AND r.timestamp >= $2 AND r.timestamp < $3 AND ri.add_to_stock = true`, p),
             q1(`SELECT COALESCE(SUM(subtotal_amount), 0) AS refunds FROM returns
                  WHERE store_id = $1 AND timestamp >= $2 AND timestamp < $3`, p),
+            loadProfit(ctx.storeId, start, end, ctx.dayStartHour),
         ]);
         const gross = n(sales.revenue);
         const refundsTotal = n(refunds.refunds);
-        const revenue = gross - refundsTotal;
-        const cost = n(cogs.cogs) - n(reversed.reversed);
         return {
-            revenue: round2(revenue),
+            revenue: ledger.revenue,
             grossRevenue: round2(gross),
             refunds: round2(refundsTotal),
             orders: n(sales.orders),
-            cogs: round2(cost),
-            grossProfit: round2(revenue - cost),
+            cogs: ledger.cogs,
+            grossProfit: ledger.grossProfit,
             uncostedLines: n(cogs.uncosted),
         };
     });
@@ -173,23 +167,13 @@ const trendSeries = async (ctx: MetricContext) => {
     const spanDays = (Date.parse(end) - Date.parse(start)) / 86400_000;
     const unit = spanDays <= 1.5 ? 'hour' : spanDays <= 35 ? 'day' : spanDays <= 190 ? 'week' : 'month';
     const tz = process.env.BUSINESS_TZ || process.env.AUTOMATION_TZ || 'Africa/Lusaka';
-    // Bucket in the shop's local time, shifted by the trading-day start.
-    const shifted = `(s.timestamp AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours'`;
-    const shiftedR = `(r.timestamp AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours'`;
-    const [sales, refunds] = await Promise.all([
-        db.query(
-            `SELECT date_trunc('${unit}', ${shifted}) AS b, COALESCE(SUM(${SALE_REVENUE}), 0) AS v
-               FROM sales s WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}
-              GROUP BY 1`, [ctx.storeId, start, end]),
-        db.query(
-            `SELECT date_trunc('${unit}', ${shiftedR}) AS b, COALESCE(SUM(r.subtotal_amount), 0) AS v
-               FROM returns r WHERE r.store_id = $1 AND r.timestamp >= $2 AND r.timestamp < $3
-              GROUP BY 1`, [ctx.storeId, start, end]),
-    ]);
+    // Bucket in the shop's local time, shifted by the trading-day start. Read
+    // from the ledger, so the bars add up to the Sales figure beside them.
+    const buckets = await loadProfitTrend(ctx.storeId, start, end, ctx.dayStartHour, at =>
+        `date_trunc('${unit}', (${at} AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours')`);
     const key = (d: Date) => d.toISOString().slice(0, unit === 'hour' ? 13 : 10);
     const byBucket = new Map<string, number>();
-    for (const r of sales.rows) byBucket.set(key(new Date(r.b)), (byBucket.get(key(new Date(r.b))) || 0) + n(r.v));
-    for (const r of refunds.rows) byBucket.set(key(new Date(r.b)), (byBucket.get(key(new Date(r.b))) || 0) - n(r.v));
+    for (const b of buckets) byBucket.set(key(new Date(b.bucket)), (byBucket.get(key(new Date(b.bucket))) || 0) + b.revenue);
 
     // Walk the buckets so empty ones show as zero rather than vanishing.
     const out: { label: string; value: number }[] = [];
@@ -256,8 +240,10 @@ export const METRICS: MetricDef[] = [
         key: 'aov', label: 'Average sale', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
             const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
-            const cur = c.orders ? c.revenue / c.orders : 0;
-            const prev = p.orders ? p.revenue / p.orders : 0;
+            // Per sale made, from those sales: other income is not a sale.
+            const each = (t: typeof c) => (t.orders ? (t.grossRevenue - t.refunds) / t.orders : 0);
+            const cur = each(c);
+            const prev = each(p);
             return { value: round2(cur), ...periodic(ctx, cur, prev), upIsGood: true };
         },
     },

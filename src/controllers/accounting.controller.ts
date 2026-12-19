@@ -6,6 +6,7 @@ import { Account, JournalEntry, SupplierInvoice, SupplierPayment, Sale, Customer
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
+import { afterInclusive, loadProfit } from '../services/profit.service';
 
 
 // --- Chart of Accounts ---
@@ -236,55 +237,18 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
             GROUP BY type, sub_type
         `;
 
-        // 3. Profit & Loss (Period-bound) — ACCRUAL basis, matching the general ledger.
-        // Revenue/COGS are recognised when the sale occurs (all non-cancelled sales),
-        // not only when cash is collected. This keeps the Overview, the Reports tab, and
-        // the GL in agreement. Cancelled sales are excluded (their GL postings are voided).
-        const revenueQuery = `
-            SELECT COALESCE(SUM(subtotal - COALESCE(discount, 0)), 0) as revenue
-            FROM sales
-            WHERE store_id = $1 AND fulfillment_status IS DISTINCT FROM 'cancelled' AND timestamp BETWEEN $2 AND $3
-        `;
-        // Matching principle: sales carry full cost in their own period; returns
-        // to stock reverse cost in the period of the RETURN (same as the GL and
-        // /reports/dashboard). Write-offs (not restocked) stay in COGS.
-        const cogsQuery = `
-            SELECT COALESCE(SUM(si.cost_at_sale * si.quantity), 0) as cogs
-            FROM sale_items si
-            JOIN sales s ON si.sale_id = s.transaction_id
-            WHERE s.store_id = $1 AND s.fulfillment_status IS DISTINCT FROM 'cancelled' AND s.timestamp BETWEEN $2 AND $3
-        `;
-        const cogsReversalQuery = `
-            SELECT COALESCE(SUM(si.cost_at_sale * ri.quantity), 0) as cogs_reversed
-            FROM return_items ri
-            JOIN returns r ON ri.return_id = r.id AND r.store_id = $1
-            JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $1
-            WHERE r.store_id = $1 AND ri.add_to_stock = true AND r.timestamp BETWEEN $2 AND $3
-        `;
-        const expensesQuery = `
-            SELECT COALESCE(SUM(amount), 0) as expenses 
-            FROM expenses 
-            WHERE store_id = $1 AND date BETWEEN $2 AND $3
-        `;
-        const refundsQuery = `
-            SELECT COALESCE(SUM(subtotal_amount), 0) as refunds
-            FROM returns
-            WHERE store_id = $1 AND timestamp BETWEEN $2 AND $3
-        `;
+        // 3. Profit & Loss for the period comes from services/profit, the same
+        // ledger figure Reports, Home and Books → Profit & Loss show.
 
         const [
-            invResult, arResult, apResult, scResult, glResult, revResult, cogsResult, cogsRevResult, expResult, refResult
+            invResult, arResult, apResult, scResult, glResult, profit
         ] = await Promise.all([
             db.query(inventoryQuery, [storeId]),
             db.query(arQuery, [storeId]),
             db.query(apQuery, [storeId]),
             db.query(storeCreditQuery, [storeId]),
             db.query(glBalancesQuery, [storeId]),
-            db.query(revenueQuery, [storeId, start, adjustedEndDate]),
-            db.query(cogsQuery, [storeId, start, adjustedEndDate]),
-            db.query(cogsReversalQuery, [storeId, start, adjustedEndDate]),
-            db.query(expensesQuery, [storeId, start, adjustedEndDate]),
-            db.query(refundsQuery, [storeId, start, adjustedEndDate])
+            loadProfit(storeId, start, afterInclusive(adjustedEndDate), dayStartHour),
         ]);
 
         const inventoryValue = parseFloat(invResult.rows[0].inventoryValue);
@@ -295,12 +259,7 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
         const glBalances = glResult.rows.map(r => ({ ...r, balance: parseFloat(r.balance) }));
         const cashBalance = glBalances.filter(b => b.subType === 'cash').reduce((sum, b) => sum + b.balance, 0);
 
-        const periodGrossSales = parseFloat(revResult.rows[0].revenue);
-        const periodRefunds = parseFloat(refResult.rows[0].refunds);
-        const periodNetRevenue = periodGrossSales - periodRefunds;
-        const periodCogs = parseFloat(cogsResult.rows[0].cogs) - parseFloat(cogsRevResult.rows[0].cogs_reversed);
-        const periodExpenses = parseFloat(expResult.rows[0].expenses);
-        const periodNetIncome = (periodNetRevenue - periodCogs) - periodExpenses;
+        const periodNetRevenue = profit.revenue;
 
         // Total Assets / Liabilities / Equity from GL.
         const totalAssetsGL = glBalances.filter(b => b.type === 'asset').reduce((sum, b) => sum + b.balance, 0);
@@ -333,10 +292,10 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
             },
             period: {
                 revenue: periodNetRevenue,
-                cogs: periodCogs,
-                expenses: periodExpenses,
-                grossProfit: periodNetRevenue - periodCogs,
-                netIncome: periodNetIncome
+                cogs: profit.cogs,
+                expenses: profit.operating,
+                grossProfit: profit.grossProfit,
+                netIncome: profit.netProfit
             },
             checks: {
                 arMatch: Math.abs(accountsReceivable - (glBalances.find(b => b.subType === 'accounts_receivable')?.balance || 0)) < 0.01,

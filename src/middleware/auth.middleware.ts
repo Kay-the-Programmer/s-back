@@ -80,7 +80,7 @@ export const protect = async (req: express.Request, res: express.Response, next:
                 }
             }
             if (!dbUser) {
-                return res.status(401).json({ message: 'Not authorized, user not found' });
+                return res.status(401).json({ message: 'Not authorized, user not found', code: 'USER_NOT_FOUND' });
             }
 
             // ── Session revocation ──────────────────────────────────────────────

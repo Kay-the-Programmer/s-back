@@ -560,10 +560,8 @@ const main = async () => {
     check('a cancelled sale drops out of room revenue',
         near(afterCancelRevenue.data?.roomRevenue, 0),
         `roomRevenue=${afterCancelRevenue.data?.roomRevenue}`);
-    const dashAfter = await req('GET', `/reports/dashboard?startDate=${day(-1)}&endDate=${day(1)}`, undefined, H);
-    check('and out of the dashboard too, so the two still agree',
-        near(Number(dashAfter.data?.sales?.totalRevenue), 0, 0.05),
-        `dashboard=${dashAfter.data?.sales?.totalRevenue}`);
+    // The dashboard reads the books, which a flipped column does not move; a real
+    // cancellation leaving every screen is checked in profit-and-vat.test.mjs.
     // Restore it; fulfillment_status is NOT NULL, so put back what was there.
     await db.query(
         `UPDATE sales SET fulfillment_status = $3 WHERE transaction_id = $1 AND store_id = $2`,

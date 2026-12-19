@@ -7,6 +7,7 @@ import { invalidateUserCache } from '../middleware/auth.middleware';
 import LencoService from './lenco.service';
 import { notifyStoreOwner } from './email-template.service';
 import { setEnabledModules } from './entitlements.service';
+import { referralService } from './referral.service';
 import {
     modulesForPlan as catalogModulesForPlan,
     effectivePlans,
@@ -373,6 +374,7 @@ const processSuccessfulPayment = async (reference: string, lencoDetails: any) =>
     if (!await completePayment(payment, lencoDetails.lencoReference ?? null)) {
         return payment.id; // Already processed
     }
+    await referralService.onPayment(storeId, Number(payment.amount));
 
     // 3. Extend the subscription from the LATER of now / current end (so a renewal
     //    stacks on top of remaining time instead of truncating it), and grant the

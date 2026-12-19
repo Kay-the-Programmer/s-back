@@ -5,6 +5,7 @@ import { getDayStartHour } from '../utils/dayStart';
 import { sqlTradingDay } from '../utils/businessTime';
 import { LINE_REVENUE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
 import { roleHasPermission, Role } from '../auth/rbac';
+import { afterInclusive, loadProfit, loadProfitTrend } from '../services/profit.service';
 
 /**
  * May this caller be shown cost, profit and margin?
@@ -61,6 +62,9 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         const dayStartHour = await getDayStartHour(storeId);
         const [periodStart, adjustedEndDate] = periodBounds(startDate, endDate, dayStartHour);
         // --- Sales Calculations ---
+        // The headline profit is the LEDGER's (services/profit), the same figure
+        // as Books → Profit & Loss. The sums below serve the per-channel view,
+        // which the ledger does not split.
         // Basis: ACCRUAL, matching the general ledger and /accounting/summary —
         // revenue is recognised when the sale occurs (all non-cancelled sales),
         // NET of order-level discounts and excluding sales tax. Cancelled sales
@@ -153,17 +157,18 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
 
         const netIncome = grossProfit - totalOperatingExpenses;
 
+        const ledger = channel ? null : await loadProfit(storeId, periodStart, afterInclusive(adjustedEndDate), dayStartHour);
         const salesData = {
-            totalRevenue: netRevenue,
-            grossProfit: grossProfit,
-            totalProfit: grossProfit, // Legacy support for "Gross Profit" shown as "Total Profit"
-            netIncome: netIncome,
-            totalOperatingExpenses: totalOperatingExpenses,
-            expensesBreakdown: expenseBreakdownResult.rows.map(row => ({
+            totalRevenue: ledger?.revenue ?? netRevenue,
+            grossProfit: ledger?.grossProfit ?? grossProfit,
+            totalProfit: ledger?.grossProfit ?? grossProfit, // Legacy support for "Gross Profit" shown as "Total Profit"
+            netIncome: ledger?.netProfit ?? netIncome,
+            totalOperatingExpenses: ledger?.operating ?? totalOperatingExpenses,
+            expensesBreakdown: ledger?.operatingLines ?? expenseBreakdownResult.rows.map(row => ({
                 title: row.title,
                 amount: parseFloat(row.amount)
             })),
-            totalCogs: totalCogs,
+            totalCogs: ledger?.cogs ?? totalCogs,
             totalTransactions: totalTransactions
         };
 
@@ -285,6 +290,22 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
             entry.expenses += exp;
             entry.netIncome -= exp;
         });
+
+        // Without a channel filter the days come from the ledger too, so they
+        // add up to the headline above them.
+        if (!channel) {
+            for (const k of Object.keys(trendMap)) delete trendMap[k];
+            const days = await loadProfitTrend(storeId, periodStart, afterInclusive(adjustedEndDate), dayStartHour,
+                at => `${sqlTradingDay(at, dayStartHour)}::text`);
+            for (const d of days) {
+                trendMap[d.bucket] = {
+                    revenue: d.revenue,
+                    grossProfit: d.revenue - d.cogs,
+                    expenses: d.operating,
+                    netIncome: d.revenue - d.cogs - d.operating,
+                };
+            }
+        }
 
         // For backward compatibility, also include "profit" which maps to grossProfit
         Object.keys(trendMap).forEach(date => {

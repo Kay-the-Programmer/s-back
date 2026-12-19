@@ -87,6 +87,30 @@ const sale = async ({ id, store = STORE, at = 'NOW()', subtotal, discount = 0, t
             [id, l.product, l.qty, l.price, l.cost ?? null, store],
         );
     }
+    if (status !== 'cancelled') {
+        await post(store, at, [['sales_revenue', 'credit', subtotal - discount], ['sales_tax_payable', 'credit', tax], ['cash', 'debit', total]]);
+        const cost = lines.reduce((s, l) => s + (l.cost ?? 0) * l.qty, 0);
+        if (cost) await post(store, at, [['cogs', 'debit', cost], ['inventory', 'credit', cost]]);
+    }
+};
+
+/** A journal entry beside a planted record: every figure is read from the books. */
+let entries = 0;
+const ACCOUNTS = { cash: ['1010', 'asset', true], inventory: ['1200', 'asset', true], sales_tax_payable: ['2200', 'liability', false], sales_revenue: ['4010', 'revenue', false], cogs: ['5010', 'expense', true] };
+const post = async (store, at, lines) => {
+    const id = `je-${RUN}-${++entries}`;
+    await db.query(`INSERT INTO journal_entries (id, date, description, source_type, store_id) VALUES ($1, ${at}, 'planted', 'manual', $2)`, [id, store]);
+    for (const [sub, side, amount] of lines.filter(l => l[2] > 0)) {
+        const [number, type, debit] = ACCOUNTS[sub];
+        await db.query(
+            `INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, balance, store_id)
+             VALUES ($1, $2, $3, $4, $2, $5, 0, $6) ON CONFLICT (store_id, number) DO NOTHING`,
+            [`acc-${store}-${number}`, sub, number, type, debit, store]);
+        await db.query(
+            `INSERT INTO journal_entry_lines (journal_entry_id, account_id, type, amount, account_name, store_id)
+             SELECT $1, id, $2, $3, name, store_id FROM accounts WHERE store_id = $4 AND number = $5`,
+            [id, side, amount, store, number]);
+    }
 };
 
 const run = async () => {
@@ -141,6 +165,7 @@ const run = async () => {
          VALUES ($1, $2, NOW(), 50, 0, 50, 'cash', $3)`,
         [`R-${RUN}`, `OLD-${RUN}`, STORE],
     );
+    await post(STORE, 'NOW()', [['sales_revenue', 'debit', 50], ['cash', 'credit', 50]]);
     // Store two: one sale so the portfolio has something to sum.
     await db.query(
         `INSERT INTO products (id, name, sku, price, cost_price, stock, status, reorder_point, store_id, track_stock)

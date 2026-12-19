@@ -14,6 +14,9 @@ import db from '../db_client';
 import { accountingService } from '../services/accounting.service';
 import { causesFor, HealthCause } from '../services/booksHealthCauses';
 import { moneyFormatter } from '../utils/storeMoney';
+import { getDayStartHour } from '../utils/dayStart';
+import { dayEndIso, dayStartIso } from '../utils/businessTime';
+import { COST_OF_SALES, afterInclusive, sqlEntryTime } from '../services/profit.service';
 
 const storeOf = (req: express.Request): string | undefined =>
     (req as any).tenant?.storeId || req.user?.currentStoreId;
@@ -33,11 +36,14 @@ const periodOf = (req: express.Request) => {
 /** Every account with its movement in [from, to] and its balance at the end of `asOf`. */
 const accountFigures = async (storeId: string, from: string, to: string, asOf: string) => {
     await accountingService.ensureCoreAccounts(storeId);
+    // The same trading day as Reports and Home, so one period is one profit.
+    const h = await getDayStartHour(storeId);
+    const at = sqlEntryTime('je.date', h);
     const { rows } = await db.query(
         `SELECT a.id, a.number, a.name, a.type, a.sub_type, a.is_debit_normal,
-                COALESCE(SUM(CASE WHEN je.date >= $2::date AND je.date < ($3::date + 1)
+                COALESCE(SUM(CASE WHEN ${at} >= $2::timestamptz AND ${at} < $3::timestamptz
                                   THEN CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END END), 0) AS period_net,
-                COALESCE(SUM(CASE WHEN je.date < ($4::date + 1)
+                COALESCE(SUM(CASE WHEN ${at} < $4::timestamptz
                                   THEN CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END END), 0) AS cumulative_net
            FROM accounts a
            LEFT JOIN journal_entry_lines l ON l.account_id = a.id AND l.store_id = a.store_id
@@ -45,7 +51,7 @@ const accountFigures = async (storeId: string, from: string, to: string, asOf: s
           WHERE a.store_id = $1
           GROUP BY a.id
           ORDER BY a.number`,
-        [storeId, from, to, asOf],
+        [storeId, dayStartIso(from, h), afterInclusive(dayEndIso(to, h)), afterInclusive(dayEndIso(asOf, h))],
     );
     return rows.map((r: any) => ({
         id: r.id,
@@ -78,7 +84,6 @@ export const getStatements = async (req: express.Request, res: express.Response)
         // Cost of sales is what was sold AND what the kitchen used to make
         // it. Kitchen Cost sat under running costs before it existed as its
         // own line, which made every restaurant's gross margin look perfect.
-        const COST_OF_SALES = new Set(['cogs', 'kitchen_cost']);
         const cogs = expenses.filter(e => COST_OF_SALES.has(String(e.subType)));
         const operating = expenses.filter(e => !COST_OF_SALES.has(String(e.subType)));
         const totalRevenue = round2(revenue.reduce((s, l) => s + l.amount, 0));
@@ -137,7 +142,10 @@ export const getStatements = async (req: express.Request, res: express.Response)
 /**
  * GET /accounting/tax-report?from&to
  * VAT on sales by class (standard / zero / exempt), less VAT refunded, less VAT
- * paid on purchases (VAT Input) = VAT to pay.
+ * on cancelled sales, less VAT paid on purchases (VAT Input) = VAT to pay.
+ *
+ * A sale always counts in the month it was made and a cancellation in the month
+ * it was cancelled, so a return that has been filed never changes afterwards.
  */
 /**
  * The VAT position for [from, to] — shared by GET /accounting/tax-report and
@@ -146,8 +154,7 @@ export const getStatements = async (req: express.Request, res: express.Response)
 export const computeVatReport = async (storeId: string, from: string, to: string) => {
     const sales = await db.query(
         `SELECT subtotal, discount, tax, tax_breakdown FROM sales
-          WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)
-            AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
+          WHERE store_id = $1 AND "timestamp" >= $2::date AND "timestamp" < ($3::date + 1)`,
         [storeId, from, to],
     );
     const byClass = new Map<string, { taxClass: string; ratePct: number; net: number; tax: number }>();
@@ -185,6 +192,21 @@ export const computeVatReport = async (storeId: string, from: string, to: string
     const refundsTax = round2(refunds.rows[0].tax);
     const refundsNet = round2(refunds.rows[0].net);
 
+    // What a cancellation took back: the sale less anything already returned,
+    // because those returns are in the refunds line above.
+    const cancelled = await db.query(
+        `SELECT COALESCE(SUM(GREATEST(COALESCE(s.tax, 0) - COALESCE(r.tax, 0), 0)), 0) AS tax,
+                COALESCE(SUM(GREATEST(s.subtotal - COALESCE(s.discount, 0) - COALESCE(r.net, 0), 0)), 0) AS net
+           FROM sales s
+           LEFT JOIN (SELECT original_sale_id, SUM(tax_amount) AS tax, SUM(subtotal_amount) AS net
+                        FROM returns WHERE store_id = $1 GROUP BY original_sale_id) r ON r.original_sale_id = s.transaction_id
+          WHERE s.store_id = $1 AND s.fulfillment_status = 'cancelled'
+            AND COALESCE(s.cancelled_at, s."timestamp") >= $2::date AND COALESCE(s.cancelled_at, s."timestamp") < ($3::date + 1)`,
+        [storeId, from, to],
+    );
+    const cancelledTax = round2(cancelled.rows[0].tax);
+    const cancelledNet = round2(cancelled.rows[0].net);
+
     const input = await db.query(
         `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
            FROM journal_entry_lines l
@@ -201,8 +223,9 @@ export const computeVatReport = async (storeId: string, from: string, to: string
         salesCount: sales.rowCount,
         output, outputTax,
         refundsTax, refundsNet,
+        cancelledTax, cancelledNet,
         inputTax,
-        netPayable: round2(outputTax - refundsTax - inputTax),
+        netPayable: round2(outputTax - refundsTax - cancelledTax - inputTax),
     };
 };
 

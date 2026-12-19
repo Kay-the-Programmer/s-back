@@ -65,24 +65,36 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
     // one (and only the unique index stopped it from being used). Renumbering a
     // system account is now refused at the controller, and this guard keeps an
     // already-renumbered store from being given a duplicate.
-    const existingSubTypes = new Set<string>(
-        (await dbClient.query('SELECT sub_type FROM accounts WHERE store_id = $1 AND sub_type IS NOT NULL', [storeId]))
-            .rows.map((r: any) => String(r.sub_type)),
-    );
-    for (const a of accounts) {
-        if (a.sub && existingSubTypes.has(a.sub)) continue;
+    const existing = (await dbClient.query('SELECT number, sub_type FROM accounts WHERE store_id = $1', [storeId])).rows;
+    const numbers = new Set(existing.map((r: any) => String(r.number)));
+    const subTypes = new Set(existing.map((r: any) => r.sub_type).filter(Boolean).map(String));
+    const missing = accounts.filter(a => !(a.sub && subTypes.has(a.sub)) && !numbers.has(a.number));
+    if (missing.length > 0) {
+        // One statement behind a per-shop lock. Two tills making a new shop's
+        // first sales together used to insert these row by row at the same
+        // time, deadlock, and one of the two sales was refused.
         await dbClient.query(
-            'INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8) ON CONFLICT (store_id, number) DO NOTHING',
-            [generateId('acc'), a.name, a.number, a.type, a.sub ?? null, a.debit, a.desc, storeId]
+            `INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, description, balance, store_id)
+             SELECT v.id, v.name, v.number, v.type, v.sub_type, v.debit, v.description, 0, $1
+               FROM (SELECT pg_advisory_xact_lock(hashtext('core-accounts:' || $1::text))) AS lock,
+                    unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::boolean[], $8::text[])
+                        AS v(id, name, number, type, sub_type, debit, description)
+             ON CONFLICT DO NOTHING`,
+            [
+                storeId, missing.map(() => generateId('acc')), missing.map(a => a.name), missing.map(a => a.number),
+                missing.map(a => a.type), missing.map(a => a.sub ?? null), missing.map(a => a.debit), missing.map(a => a.desc),
+            ],
         );
     }
 
     // Backfill: stores created before Owner's Equity carried a sub_type need it
     // tagged so 'Initial Stock' capitalisation can find the account by sub_type.
-    await dbClient.query(
-        "UPDATE accounts SET sub_type = 'owner_equity' WHERE store_id = $1 AND number = '3010' AND sub_type IS NULL",
-        [storeId]
-    );
+    if (existing.some((r: any) => String(r.number) === '3010' && !r.sub_type)) {
+        await dbClient.query(
+            "UPDATE accounts SET sub_type = 'owner_equity' WHERE store_id = $1 AND number = '3010' AND sub_type IS NULL",
+            [storeId]
+        );
+    }
 };
 
 export const findAccount = async (subType: Account['subType'], storeId: string, client?: DBClient) => {

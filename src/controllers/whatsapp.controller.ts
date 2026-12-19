@@ -155,7 +155,9 @@ export const verifyWebhook = async (req: express.Request, res: express.Response)
 export const handleWebhook = async (req: express.Request, res: express.Response) => {
     try {
         // Reject forged payloads before trusting any of their contents.
-        if (!(await isValidSignature(req))) {
+        const accepted = await isValidSignature(req);
+        void whatsAppService.noteInbound(claimedPhoneNumberId(req.body), accepted);
+        if (!accepted) {
             console.warn('[whatsapp] webhook signature mismatch — rejecting.');
             return res.sendStatus(401);
         }
@@ -330,6 +332,7 @@ export const getStatus = async (req: express.Request, res: express.Response) => 
         let enabled = false;
         let appSecretSet = false;
         let displayPhoneNumber: string | null = null;
+        let inboundProblem: string | null = null;
 
         if (storeId) {
             const config = await whatsAppService.getStoreConfig(storeId);
@@ -337,12 +340,13 @@ export const getStatus = async (req: express.Request, res: express.Response) => 
                 configured = !!(config.access_token && config.phone_number_id);
                 // Outbound works without it; inbound cannot be verified without it.
                 appSecretSet = !!config.app_secret;
+                inboundProblem = whatsAppService.inboundProblem(config);
                 enabled = !!config.is_enabled;
                 displayPhoneNumber = config.display_phone_number || null;
             }
         }
 
-        res.json({ configured, enabled, entitled, appSecretSet, displayPhoneNumber });
+        res.json({ configured, enabled, entitled, appSecretSet, inboundProblem, displayPhoneNumber });
     } catch (error) {
         res.status(500).json({ message: 'Failed to fetch WhatsApp status' });
     }

@@ -7,6 +7,7 @@ import { MODULES } from '../services/plans';
 import { SUBSCRIPTION_PLANS, getPlans } from '../services/subscription.service';
 import { planStoreDeletion, executeStoreDeletion, listArchives, deleteArchive, archiveRetentionDays } from '../services/store-deletion.service';
 import { storageService } from '../services/storage.service';
+import { referralService } from '../services/referral.service';
 import { sanitizeSenderId } from '../services/sms-branding';
 import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
 
@@ -603,6 +604,8 @@ export const recordSubscriptionPayment = async (req: express.Request, res: expre
     );
 
     await client.query('COMMIT');
+
+    await referralService.onPayment(storeId, numericAmount);
 
     await auditService.log(req.user!, 'Subscription Payment Recorded', `Store: ${storeId}, Amount: ${numericAmount} ${currency}, +${days}d (active until ${periodEnd.toISOString().slice(0, 10)})`);
 

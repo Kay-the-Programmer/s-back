@@ -11,6 +11,8 @@
  */
 
 import db from '../../db_client';
+import { getDayStartHour } from '../../utils/dayStart';
+import { loadProfit } from '../profit.service';
 import { parsePolicy, type AgentPolicy } from './policy';
 import type {
     CancellationRow, CountRow, InvoiceRow, ProductRow, SaleRow, SessionRow, SuspiciousInput,
@@ -230,18 +232,9 @@ export const loadRevenue = async (storeId: string, from: Date, to: Date) => {
     };
 };
 
-/** Cost of what was sold in the window, from the cost stamped on each line. */
-export const loadCostOfSales = async (storeId: string, from: Date, to: Date): Promise<number> => {
-    const { rows } = await db.query(
-        `SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost_at_sale, 0)), 0) AS cogs
-           FROM sale_items si
-           JOIN sales sa ON sa.transaction_id = si.sale_id
-          WHERE sa.store_id = $1 AND sa."timestamp" >= $2 AND sa."timestamp" < $3
-            AND sa.fulfillment_status IS DISTINCT FROM 'cancelled'`,
-        [storeId, from.toISOString(), to.toISOString()],
-    );
-    return num(rows[0]?.cogs);
-};
+/** Profit for the window, from the ledger: the same figure as Reports and Books. */
+export const loadProfitWindow = async (storeId: string, from: Date, to: Date) =>
+    loadProfit(storeId, from.toISOString(), to.toISOString(), await getDayStartHour(storeId));
 
 /** What was taken, by tender. Cash, card and mobile money reconcile separately. */
 export const loadTenders = async (storeId: string, from: Date, to: Date) => {

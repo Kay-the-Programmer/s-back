@@ -5,15 +5,16 @@ import { generateId } from '../utils/helpers';
 /**
  * Refer a shop, get money off your own subscription.
  *
- *   share code → friend signs up with it → friend opens their first shop
- *     → K20 lands on the referrer's shop → the next subscription payment,
+ *   share code → friend signs up with it → friend makes their first
+ *   subscription payment → K20 lands on the referrer's shop → the next subscription payment,
  *       manual or auto-renewed, is that much cheaper.
  *
  * This file owns everything up to the credit landing. Spending it belongs to
  * subscription.service, which reserves it when a payment opens.
  *
- * The reward waits for a SHOP, not just a verified email: the offer is for
- * "every business that signs up", and an inbox is not a business.
+ * The reward waits for the friend's first PAYMENT. It used to land when they
+ * opened a shop, which costs nothing, so made-up shops could farm credit.
+ * Rewards already given under that rule stand.
  */
 
 /** ZMW credited to the referrer per business. The clients print this figure. */
@@ -107,8 +108,8 @@ const rewardReferrer = async (referredUserId: string): Promise<void> => {
     await pushService.sendToUsers([referrerId], {
         title: `You earned K${REFERRAL_REWARD} 🎉`,
         body: storeId
-            ? 'A business you referred just opened its shop. The credit comes off your next subscription payment.'
-            : 'A business you referred just opened its shop. The credit is waiting for you to open yours.',
+            ? 'A business you referred just made its first payment. The credit comes off your next subscription payment.'
+            : 'A business you referred just made its first payment. The credit is waiting for you to open a shop.',
         url: '/account',
     }, storeId ?? undefined);
 };
@@ -138,8 +139,8 @@ export const referralService = {
     },
 
     /**
-     * A shop was opened. Pays whoever referred its owner, and credits the owner
-     * with anything they earned before they had a shop.
+     * A shop was opened. Credits its owner with anything they earned before
+     * they had one. Whoever referred them is paid later, by onPayment.
      *
      * A code is accepted here as well as at sign-up because Google sign-in has
      * no form to type one into; only on a FIRST shop, so an established owner
@@ -151,8 +152,30 @@ export const referralService = {
                 const { rows } = await db.query('SELECT COUNT(*)::int AS c FROM stores WHERE owner_id = $1', [userId]);
                 if (rows[0].c <= 1) await referralService.attribute(userId, code);
             }
-            await rewardReferrer(userId);
             await settleRewards(userId);
+        } catch (error) {
+            console.error('[referral] credit failed:', error);
+        }
+    },
+
+    /**
+     * A subscription payment went through for a shop. Its owner's referrer is
+     * paid once, on the first payment of real money: a period covered entirely
+     * by referral credit earns nothing, or credit would breed more credit.
+     * Never throws: a reward must not be able to fail a payment.
+     */
+    onPayment: async (storeId: string, amount: number): Promise<void> => {
+        if (!(Number(amount) > 0)) return;
+        try {
+            const { rows } = await db.query(
+                `SELECT COALESCE(s.owner_id, (
+                            SELECT u.id FROM users u
+                             WHERE u.current_store_id = s.id AND u.role = 'admin'
+                             ORDER BY u.created_at LIMIT 1)) AS owner
+                   FROM stores s WHERE s.id = $1`,
+                [storeId],
+            );
+            if (rows[0]?.owner) await rewardReferrer(rows[0].owner);
         } catch (error) {
             console.error('[referral] reward failed:', error);
         }

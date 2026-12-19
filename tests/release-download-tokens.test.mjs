@@ -133,7 +133,12 @@ const main = async () => {
         dl.headers.get('content-disposition') || ''
     );
 
-    const after = (await db.query('SELECT download_count FROM desktop_releases WHERE id = $1', [PUB_ID])).rows[0].download_count;
+    // The count is written after the file is sent, so give it a moment to land.
+    let after = before;
+    for (let i = 0; i < 20 && Number(after) === Number(before); i++) {
+        await new Promise(r => setTimeout(r, 100));
+        after = (await db.query('SELECT download_count FROM desktop_releases WHERE id = $1', [PUB_ID])).rows[0].download_count;
+    }
     check('download counter still increments', Number(after) === Number(before) + 1, `${before} -> ${after}`);
 
     /* 2. replay is rejected ------------------------------------------- */

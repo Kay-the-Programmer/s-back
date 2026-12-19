@@ -89,11 +89,13 @@ const grossProfit: ActionSpec = {
     },
     plan: async (ctx, params) => {
         const w = windowFor(params, ctx.asOf);
-        const [revenue, cogs] = await Promise.all([
+        const [sold, books] = await Promise.all([
             q.loadRevenue(ctx.storeId, w.from, w.to),
-            q.loadCostOfSales(ctx.storeId, w.from, w.to),
+            q.loadProfitWindow(ctx.storeId, w.from, w.to),
         ]);
-        const profit = round2(revenue.net - cogs);
+        const revenue = { ...sold, net: books.revenue };
+        const cogs = books.cogs;
+        const profit = books.grossProfit;
         const margin = revenue.net > 0 ? round2((profit / revenue.net) * 100) : 0;
         const top = await q.loadTopProducts(ctx.storeId, w.from, w.to, ctx.policy.maxRows);
         return planOf('finance.gross_profit', params, {
@@ -235,14 +237,16 @@ const financialReport: ActionSpec = {
     },
     plan: async (ctx, params) => {
         const w = windowFor(params, ctx.asOf);
-        const [revenue, cogs, expenses] = await Promise.all([
+        const [sold, books] = await Promise.all([
             q.loadRevenue(ctx.storeId, w.from, w.to),
-            q.loadCostOfSales(ctx.storeId, w.from, w.to),
-            q.loadExpenses(ctx.storeId, w.from, w.to, ctx.policy.maxRows),
+            q.loadProfitWindow(ctx.storeId, w.from, w.to),
         ]);
-        const expenseTotal = round2(expenses.reduce((s, e) => s + e.total, 0));
-        const gross = round2(revenue.net - cogs);
-        const operating = round2(gross - expenseTotal);
+        const revenue = { ...sold, net: books.revenue };
+        const cogs = books.cogs;
+        const expenses = books.operatingLines;
+        const expenseTotal = books.operating;
+        const gross = books.grossProfit;
+        const operating = books.netProfit;
         const margin = revenue.net > 0 ? round2((operating / revenue.net) * 100) : 0;
         return planOf('finance.report', params, {
             headline: revenue.sales || expenseTotal
@@ -271,14 +275,14 @@ const financialReport: ActionSpec = {
                 },
                 ...(expenses.length ? [capped({
                     title: 'Expenses by account',
-                    headers: ['Account', 'Entries', 'Amount'],
-                    rows: expenses.map(e => [e.account, String(e.count), money(ctx, e.total)]),
+                    headers: ['Account', 'Amount'],
+                    rows: expenses.map(e => [e.title, money(ctx, e.amount)]),
                 }, ctx.policy.maxRows)] : []),
             ],
             basis: [
                 windowBasis(w, ctx.asOf),
                 'Accrual: a sale counts when it is made, an expense when it is dated — not when the money moves.',
-                'This is an operating view from sales, stock cost and recorded expenses. It is not the general ledger: /books is the ledger, and a difference between them is worth chasing rather than ignoring.',
+                'Read from the books, so it is the same profit as Reports and Books → Profit & Loss, stock losses and till shortages included.',
             ],
         });
     },

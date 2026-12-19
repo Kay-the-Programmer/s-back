@@ -61,7 +61,7 @@ export const cancelSaleInTx = async (client: Q, storeId: string, transactionId: 
     await voidPointsForSale({ storeId, saleId: transactionId }, client);
 
     const updated = await client.query(
-        `UPDATE sales SET fulfillment_status = 'cancelled' WHERE transaction_id = $1 AND store_id = $2 RETURNING *`,
+        `UPDATE sales SET fulfillment_status = 'cancelled', cancelled_at = NOW() WHERE transaction_id = $1 AND store_id = $2 RETURNING *`,
         [transactionId, storeId],
     );
     return { before: sale, after: updated.rows[0], undone };
