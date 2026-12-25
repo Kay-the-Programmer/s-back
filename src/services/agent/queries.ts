@@ -13,6 +13,7 @@
 import db from '../../db_client';
 import { getDayStartHour } from '../../utils/dayStart';
 import { loadProfit } from '../profit.service';
+import { LINE_REVENUE, NOT_CANCELLED } from '../../utils/revenue';
 import { parsePolicy, type AgentPolicy } from './policy';
 import type {
     CancellationRow, CountRow, InvoiceRow, ProductRow, SaleRow, SessionRow, SuspiciousInput,
@@ -256,13 +257,13 @@ export const loadTopProducts = async (storeId: string, from: Date, to: Date, lim
     const { rows } = await db.query(
         `SELECT p.id, p.name, p.sku,
                 COALESCE(SUM(si.quantity), 0) AS units,
-                COALESCE(SUM(si.quantity * si.price_at_sale), 0) AS revenue,
+                COALESCE(SUM(${LINE_REVENUE}), 0) AS revenue,
                 COALESCE(SUM(si.quantity * COALESCE(si.cost_at_sale, 0)), 0) AS cost
            FROM sale_items si
-           JOIN sales sa ON sa.transaction_id = si.sale_id
+           JOIN sales s ON s.transaction_id = si.sale_id
            JOIN products p ON p.id = si.product_id
-          WHERE sa.store_id = $1 AND sa."timestamp" >= $2 AND sa."timestamp" < $3
-            AND sa.fulfillment_status IS DISTINCT FROM 'cancelled'
+          WHERE s.store_id = $1 AND s."timestamp" >= $2 AND s."timestamp" < $3
+            AND ${NOT_CANCELLED}
           GROUP BY p.id, p.name, p.sku
           ORDER BY revenue DESC, p.id
           LIMIT $4`,

@@ -92,7 +92,7 @@ const main = async () => {
         // ── Online order: accept, then cancel ──
         const sale = await req('POST', '/sales', {
             cart: [{ productId: PROD, name: 'Soap', price: 20, quantity: 3 }],
-            subtotal: 60, discount: 0, tax: 0, total: 60, paymentStatus: 'unpaid', amountPaid: 0, storeCreditUsed: 0, payments: [], customerPhone: '0977000111',
+            subtotal: 60, discount: 0, tax: 0, total: 60, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, storeCreditUsed: 0, payments: [], customerPhone: '0977000111',
         }, A);
         const id = sale.data?.transactionId;
         await db.query(`UPDATE sales SET fulfillment_status = 'pending', channel = 'online' WHERE transaction_id = $1`, [id]);

@@ -15,6 +15,7 @@ import {
 } from './catalog.service';
 import { processSuccessfulModulePayment } from './module-purchase.service';
 import { PLANS, PlanDef, PlanLimits } from './plans';
+import { collectedProblem } from './collected';
 
 dotenv.config();
 
@@ -210,9 +211,25 @@ const failPayment = (storeId: string, reference: string) => withStoreLock(storeI
     await returnHeldCredit(client, storeId, reference);
 });
 
+/** The gateway took money, but not the money that was due. The plan does not start. */
+export class ShortPaymentError extends Error {}
+
+/** Keep the money on record for support to sort out, and stop asking about it. */
+const holdShortPayment = (payment: any, problem: string) => withStoreLock(payment.store_id, async (client) => {
+    await client.query(
+        `UPDATE subscription_payments
+            SET status = 'short_paid', notes = CONCAT_WS(' | ', NULLIF(notes, ''), $2::text)
+          WHERE id = $1 AND status NOT IN ('completed', 'short_paid')`,
+        [payment.id, problem],
+    );
+    await returnHeldCredit(client, payment.store_id, payment.reference);
+});
+
 /**
- * Mark a payment completed and spend its credit. False if it already was, so
- * two confirmations of one payment cannot both extend the subscription.
+ * Mark a payment completed, spend its credit and extend the subscription, all
+ * in one transaction: a crash between the two used to leave a payment marked
+ * completed that had bought nothing. False if it was already completed, so two
+ * confirmations of one payment cannot both extend.
  */
 const completePayment = (payment: any, transactionId: string | null) => withStoreLock(payment.store_id, async (client) => {
     const { rows } = await client.query('SELECT status, discount_applied, discount_held FROM subscription_payments WHERE id = $1 FOR UPDATE', [payment.id]);
@@ -231,6 +248,24 @@ const completePayment = (payment: any, transactionId: string | null) => withStor
             [rows[0].discount_applied, payment.store_id],
         );
     }
+
+    // From the LATER of now and the current end, so a renewal stacks on top of
+    // the time remaining instead of cutting it short.
+    const cur = await client.query('SELECT subscription_ends_at FROM stores WHERE id = $1', [payment.store_id]);
+    const curEnd = cur.rows[0]?.subscription_ends_at ? new Date(cur.rows[0].subscription_ends_at) : null;
+    const endDate = new Date(curEnd && curEnd.getTime() > Date.now() ? curEnd : new Date());
+    endDate.setMonth(endDate.getMonth() + (payment.billing_cycle === 'annual' ? 12 : 1));
+    await client.query(
+        `UPDATE stores
+            SET subscription_status = 'active',
+                subscription_plan = $1,
+                subscription_ends_at = $2,
+                subscription_billing_cycle = $4,
+                plan_renewal_attempts = 0,
+                updated_at = NOW()
+          WHERE id = $3`,
+        [payment.plan_id || 'plan_pro', endDate, payment.store_id, payment.billing_cycle || 'monthly'],
+    );
     return true;
 });
 
@@ -351,6 +386,9 @@ export const verifyPayment = async (reference: string, storeId: string) => {
         if (lencoStatus === 'failed') await failPayment(storeId, reference);
         return { success: false, status: 'failed', message: lencoData.data?.reasonForFailure || `Payment ${lencoStatus || 'failed'}` };
     } catch (error: any) {
+        if (error instanceof ShortPaymentError) {
+            return { success: false, status: 'failed', message: `${error.message} Your plan has not started. Contact SalePilot support with reference ${reference}.` };
+        }
         console.error('Lenco Verification Error:', error.response?.data || error.message);
         throw new Error('Failed to verify payment with Lenco');
     }
@@ -363,6 +401,17 @@ const processSuccessfulPayment = async (reference: string, lencoDetails: any) =>
 
     const payment = paymentRes.rows[0];
     const storeId = payment.store_id;
+    if (payment.status === 'completed') return payment.id;
+
+    // Nothing is due when referral credit covered it all.
+    if (Number(payment.amount) > 0) {
+        const problem = collectedProblem(lencoDetails, payment);
+        if (problem) {
+            console.error(`[subscription] ${reference} not applied: ${problem}`);
+            await holdShortPayment(payment, problem);
+            throw new ShortPaymentError(problem);
+        }
+    }
 
     // Add-on purchases are tagged with module_ids — process them as à-la-carte
     // grants (their own billing periods) rather than a plan subscription.
@@ -376,28 +425,7 @@ const processSuccessfulPayment = async (reference: string, lencoDetails: any) =>
     }
     await referralService.onPayment(storeId, Number(payment.amount));
 
-    // 3. Extend the subscription from the LATER of now / current end (so a renewal
-    //    stacks on top of remaining time instead of truncating it), and grant the
-    //    plan's add-on modules so paying actually unlocks features.
     const planId = payment.plan_id || 'plan_pro';
-    const curRes = await db.query('SELECT subscription_ends_at FROM stores WHERE id = $1', [storeId]);
-    const curEnd = curRes.rows[0]?.subscription_ends_at ? new Date(curRes.rows[0].subscription_ends_at) : null;
-    const base = curEnd && curEnd.getTime() > Date.now() ? curEnd : new Date();
-    const endDate = new Date(base);
-    // Annual payments extend a full year; monthly extend one month.
-    endDate.setMonth(endDate.getMonth() + (payment.billing_cycle === 'annual' ? 12 : 1));
-
-    await db.query(
-        `UPDATE stores
-         SET subscription_status = 'active',
-             subscription_plan = $1,
-             subscription_ends_at = $2,
-             subscription_billing_cycle = $4,
-             plan_renewal_attempts = 0,
-             updated_at = NOW()
-         WHERE id = $3`,
-        [planId, endDate, storeId, payment.billing_cycle || 'monthly']
-    );
 
     // Reconcile the tier checkout with the entitlement system: grant the modules
     // this plan includes (free-core + paid add-ons model). Without this, a paying
@@ -479,42 +507,6 @@ export const cancelPayment = async (reference: string, storeId: string) => {
     // ----------------------------------------------------
 
     return result.rows[0];
-};
-
-export const processMockPayment = async (paymentId: string) => {
-    // This remains for backward compatibility or direct mock testing
-    const paymentRes = await db.query('SELECT * FROM subscription_payments WHERE id = $1', [paymentId]);
-    if (paymentRes.rowCount === 0) throw new Error('Payment not found');
-
-    const payment = paymentRes.rows[0];
-    const storeId = payment.store_id;
-
-    await db.query(
-        'UPDATE subscription_payments SET paid_at = NOW(), status = $1 WHERE id = $2',
-        ['completed', paymentId]
-    );
-
-    const planId = payment.plan_id || 'plan_pro';
-    const endDate = new Date();
-    endDate.setMonth(endDate.getMonth() + (payment.billing_cycle === 'annual' ? 12 : 1));
-
-    await db.query(
-        `UPDATE stores
-         SET subscription_status = 'active',
-             subscription_plan = $1,
-             subscription_ends_at = $2,
-             updated_at = NOW()
-         WHERE id = $3`,
-        [planId, endDate, storeId]
-    );
-
-    try {
-        await setEnabledModules(storeId, await catalogModulesForPlan(planId));
-    } catch (modErr) {
-        console.error('Failed to grant plan modules after mock payment:', modErr);
-    }
-
-    return { success: true, newStatus: 'active', expiresAt: endDate };
 };
 
 export const getSubscriptionHistory = async (storeId: string) => {
@@ -659,6 +651,58 @@ export const renewStorePlan = async (store: {
 };
 
 /**
+ * Ask Lenco about one subscription payment and act on the answer.
+ *
+ * For everything that is not the payer's own screen: the webhook and the
+ * sweeps below. A payer who closes the app after approving the prompt has
+ * still paid, and used to get nothing for it.
+ *
+ *  settled — nothing more will come of it (paid, failed, or short)
+ *  pending — not decided yet; ask again later
+ *  unknown — no subscription payment has this reference
+ */
+export const confirmSubscriptionPayment = async (reference: string): Promise<'settled' | 'pending' | 'unknown'> => {
+    const { rows } = await db.query('SELECT store_id, status FROM subscription_payments WHERE reference = $1', [reference]);
+    if (!rows.length) return 'unknown';
+    if (rows[0].status === 'completed' || rows[0].status === 'short_paid') return 'settled';
+    const resp = await LencoService.verifyTransaction(reference);
+    const status = resp?.data?.status;
+    if (resp?.status && status === 'successful') {
+        try {
+            await processSuccessfulPayment(reference, resp.data);
+        } catch (e) {
+            if (!(e instanceof ShortPaymentError)) throw e;
+        }
+        return 'settled';
+    }
+    if (status === 'failed') {
+        await failPayment(rows[0].store_id, reference);
+        return 'settled';
+    }
+    return 'pending';
+};
+
+/** Confirm open plan payments started within the last `hours`. */
+export const confirmPendingSubscriptionPayments = async (hours: number): Promise<number> => {
+    const { rows } = await db.query(
+        `SELECT reference FROM subscription_payments
+          WHERE status = 'pending' AND (reference LIKE 'SP_RENEW_PLAN_%' OR reference LIKE 'SP_SUB_%')
+            AND created_at BETWEEN NOW() - make_interval(hours => $1) AND NOW() - INTERVAL '2 minutes'
+          ORDER BY created_at LIMIT 200`,
+        [hours],
+    );
+    let settled = 0;
+    for (const row of rows) {
+        try {
+            if (await confirmSubscriptionPayment(row.reference) === 'settled') settled++;
+        } catch (e: any) {
+            console.warn(`[subscription] could not check ${row.reference}:`, e?.message);
+        }
+    }
+    return settled;
+};
+
+/**
  * Auto-renew & dunning for subscription PLANS (mirrors the add-on renewal job).
  * Mobile-money has no stored mandate, so renewals are *initiated* near expiry and
  * the merchant approves a USSD prompt — never a silent debit. Phases:
@@ -669,7 +713,8 @@ export const renewStorePlan = async (store: {
 export const runPlanRenewals = async (): Promise<number> => {
     let actions = 0;
 
-    // --- Phase 1: confirm pending plan renewals ------------------------------
+    // --- Phase 1: confirm pending payments, before any is given up on --------
+    actions += await confirmPendingSubscriptionPayments(7 * 24);
     const stale = await db.query(
         `SELECT store_id, reference FROM subscription_payments
           WHERE status = 'pending' AND reference LIKE 'SP_RENEW_PLAN_%'
@@ -685,24 +730,6 @@ export const runPlanRenewals = async (): Promise<number> => {
     );
     for (const row of abandoned.rows) {
         await withStoreLock(row.store_id, client => returnHeldCredit(client, row.store_id, row.reference));
-    }
-    const pending = await db.query(
-        `SELECT store_id, reference FROM subscription_payments
-          WHERE status = 'pending' AND reference LIKE 'SP_RENEW_PLAN_%'
-            AND created_at > NOW() - INTERVAL '2 days'`
-    );
-    for (const row of pending.rows) {
-        try {
-            const resp = await LencoService.verifyTransaction(row.reference);
-            if (resp?.status && resp?.data?.status === 'successful') {
-                await processSuccessfulPayment(row.reference, resp.data);
-                actions++;
-            } else if (resp?.data?.status === 'failed') {
-                await failPayment(row.store_id, row.reference);
-            }
-        } catch (e: any) {
-            console.warn(`[plan-renewal] verify failed for ${row.reference}:`, e.message);
-        }
     }
 
     // --- Phase 2: initiate renewals near expiry ------------------------------

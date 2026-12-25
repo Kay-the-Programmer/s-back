@@ -103,7 +103,7 @@ const main = async () => {
     }
     const H = { Authorization: `Bearer ${login.data.token}` };
 
-    const today = new Date().toISOString().split('T')[0];
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: process.env.BUSINESS_TZ || 'Africa/Lusaka' });
     const range = `startDate=${today}&endDate=${today}`;
 
     const base = await req('GET', `/reports/dashboard?${range}`, null, H);

@@ -26,12 +26,14 @@ import db from '../db_client';
 import { Permission, Role, roleHasPermission } from '../auth/rbac';
 import { isModuleEnabled } from './entitlements.service';
 import { MODULES } from './plans';
-import { SALE_REVENUE, NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
+import { NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
 import { lowStockSql } from './reorder';
 import { getDayStartHour } from '../utils/dayStart';
 import { ResolvedPeriod, resolvePeriod, tradingToday } from './metricsPeriod';
 import { computeBooksHealth, computeVatReport } from '../controllers/books.controller';
-import { loadProfit, loadProfitTrend } from './profit.service';
+import { BUSINESS_TZ } from '../utils/businessTime';
+import { loadProfitTrend } from './profit.service';
+import { isRealGap, loadSalesBridge, SalesBridge } from './sales-bridge.service';
 
 export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books';
 export type MetricFormat = 'money' | 'count' | 'pct' | 'number';
@@ -60,7 +62,7 @@ export interface MetricValue {
     /** Web route of the filtered list this number stands for. */
     href?: string;
     series?: { label: string; value: number }[];
-    items?: { id: string; name: string; value: number; units?: number }[];
+    items?: { id: string; name: string; value: number; units?: number; note?: string; href?: string }[];
     attention?: AttentionItem | null;
 }
 
@@ -111,40 +113,63 @@ export const LAPSING_DAYS = 60;
 export const DEAD_STOCK_DAYS = 60;
 
 /**
- * Sales, cost of sales and gross profit come from the ledger (services/profit),
- * the one figure Reports and Books → Profit & Loss also show. Counts, refunds
- * and the average sale come from the sales themselves.
+ * Sales, cost of sales and profit come from the ledger (services/profit), the
+ * one figure Reports and Books → Profit & Loss also show. How they are reached
+ * from the sales themselves is services/sales-bridge.
  */
-const salesTotals = (ctx: MetricContext, start: string, end: string) =>
+type SalesTotals = Pick<SalesBridge, 'goods' | 'delivery' | 'salesMade' | 'orders' | 'refunds' | 'refundCount' | 'cancelled' | 'other' | 'unexplained'> & {
+    revenue: number; cogs: number; grossProfit: number; expenses: number; netProfit: number; realGap: boolean;
+};
+const salesTotals = (ctx: MetricContext, start: string, end: string): Promise<SalesTotals> =>
     ctx.memo(`sales:${start}:${end}`, async () => {
-        const p = [ctx.storeId, start, end];
-        const [sales, cogs, refunds, ledger] = await Promise.all([
-            q1(`SELECT COALESCE(SUM(${SALE_REVENUE}), 0) AS revenue, COUNT(*)::int AS orders
-                  FROM sales s WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
-            q1(`SELECT COUNT(*) FILTER (WHERE si.cost_at_sale IS NULL)::int AS uncosted
-                  FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
-                 WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`, p),
-            q1(`SELECT COALESCE(SUM(subtotal_amount), 0) AS refunds FROM returns
-                 WHERE store_id = $1 AND timestamp >= $2 AND timestamp < $3`, p),
-            loadProfit(ctx.storeId, start, end, ctx.dayStartHour),
-        ]);
-        const gross = n(sales.revenue);
-        const refundsTotal = n(refunds.refunds);
+        const b = await loadSalesBridge(ctx.storeId, start, end, ctx.dayStartHour);
         return {
-            revenue: ledger.revenue,
-            grossRevenue: round2(gross),
-            refunds: round2(refundsTotal),
-            orders: n(sales.orders),
-            cogs: ledger.cogs,
-            grossProfit: ledger.grossProfit,
-            uncostedLines: n(cogs.uncosted),
+            ...b,
+            revenue: b.netSales,
+            cogs: b.profit.cogs,
+            grossProfit: b.profit.grossProfit,
+            expenses: b.profit.operating,
+            netProfit: b.profit.netProfit,
+            realGap: isRealGap(b),
         };
     });
+
+/** Items sold with no cost recorded, which make the profit look too good. */
+const uncostedLines = (ctx: MetricContext) => ctx.memo('uncosted', async () => n((await q1(
+    `SELECT COUNT(*) FILTER (WHERE si.cost_at_sale IS NULL)::int AS c
+       FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
+      WHERE s.store_id = $1 AND s.timestamp >= $2 AND s.timestamp < $3 AND ${NOT_CANCELLED}`,
+    [ctx.storeId, ctx.period.start, ctx.period.end])).c));
+
+const booksHealth = (ctx: MetricContext) =>
+    ctx.memo('books-health', () => computeBooksHealth(ctx.storeId, { withCauses: false }));
+
+const NO_SALES: SalesTotals = {
+    goods: 0, delivery: 0, salesMade: 0, orders: 0, refunds: 0, refundCount: 0, cancelled: 0, other: 0, unexplained: 0,
+    revenue: 0, cogs: 0, grossProfit: 0, expenses: 0, netProfit: 0, realGap: false,
+};
+
+/** A link to Sales History over the same days the figure was counted. */
+const historyHref = (ctx: MetricContext, show?: 'refunds') => {
+    const q = new URLSearchParams(ctx.period.preset === 'custom'
+        ? { from: ctx.period.startDay, to: ctx.period.endDay }
+        : { period: ctx.period.preset });
+    if (show) q.set('show', show);
+    return `/pos/history?${q.toString()}`;
+};
+/** How net sales was reached, naming every part, so the note always adds up. */
+const netSalesNote = (ctx: MetricContext, c: SalesTotals) => {
+    const parts: [number, string][] = [[-c.refunds, 'refunds'], [c.cancelled, 'cancelled'], [c.other, 'other']];
+    const some = parts.filter(([v]) => Math.abs(v) >= 0.005);
+    if (!some.length) return 'before tax, after discounts';
+    return `${ctx.money(c.salesMade)} sales${some.map(([v, what]) => ` ${v < 0 ? '−' : '+'} ${ctx.money(Math.abs(v))} ${what}`).join('')}`;
+};
+const plural = (c: number, one: string, many = `${one}s`) => `${c.toLocaleString('en')} ${c === 1 ? one : many}`;
 
 const current = (ctx: MetricContext) => salesTotals(ctx, ctx.period.start, ctx.period.end);
 const previous = (ctx: MetricContext) => ctx.period.comparable
     ? salesTotals(ctx, ctx.period.prevStart, ctx.period.prevEnd)
-    : Promise.resolve({ revenue: 0, grossRevenue: 0, refunds: 0, orders: 0, cogs: 0, grossProfit: 0, uncostedLines: 0 });
+    : Promise.resolve(NO_SALES);
 
 const stockCounts = (ctx: MetricContext) => ctx.memo('stock', async () => {
     const r = await q1(
@@ -219,21 +244,45 @@ const MONEY_READERS: Permission[] = ['reports:dashboard'];
 export const METRICS: MetricDef[] = [
     /* ---- money, for the owner's home screen and Reports ---- */
     {
-        key: 'revenue', label: 'Sales', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        key: 'sales_made', label: 'Sales made', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
             const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
             return {
-                value: c.revenue, ...periodic(ctx, c.revenue, p.revenue), upIsGood: true,
-                note: c.refunds > 0 ? `after ${ctx.money(c.refunds)} refunded` : 'before tax, after discounts',
-                href: '/pos/history',
+                value: c.salesMade, ...periodic(ctx, c.salesMade, p.salesMade), upIsGood: true,
+                note: plural(c.orders, 'sale'), href: historyHref(ctx),
             };
         },
     },
     {
-        key: 'orders', label: 'Sales made', format: 'count', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        // Always answered, zero included: a refund card that vanished on a
+        // quiet day would leave the owner wondering whether it was checked.
+        key: 'refunds', label: 'Refunds', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
             const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
-            return { value: c.orders, ...periodic(ctx, c.orders, p.orders), upIsGood: true, href: '/pos/history' };
+            return {
+                value: c.refunds ? -c.refunds : 0,
+                ...(ctx.period.comparable ? { prev: p.refunds ? -p.refunds : 0, deltaPct: deltaPct(c.refunds, p.refunds) } : { prev: null, deltaPct: null }),
+                upIsGood: false,
+                note: c.refundCount ? plural(c.refundCount, 'refund') : 'none given', href: historyHref(ctx, 'refunds'),
+            };
+        },
+    },
+    {
+        key: 'revenue', label: 'Net sales', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return {
+                value: c.revenue, ...periodic(ctx, c.revenue, p.revenue), upIsGood: true,
+                note: netSalesNote(ctx, c),
+                href: historyHref(ctx),
+            };
+        },
+    },
+    {
+        key: 'orders', label: 'Number of sales', format: 'count', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return { value: c.orders, ...periodic(ctx, c.orders, p.orders), upIsGood: true, href: historyHref(ctx) };
         },
     },
     {
@@ -241,7 +290,7 @@ export const METRICS: MetricDef[] = [
         async compute(ctx) {
             const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
             // Per sale made, from those sales: other income is not a sale.
-            const each = (t: typeof c) => (t.orders ? (t.grossRevenue - t.refunds) / t.orders : 0);
+            const each = (t: typeof c) => (t.orders ? (t.goods - t.refunds) / t.orders : 0);
             const cur = each(c);
             const prev = each(p);
             return { value: round2(cur), ...periodic(ctx, cur, prev), upIsGood: true };
@@ -250,10 +299,10 @@ export const METRICS: MetricDef[] = [
     {
         key: 'gross_profit', label: 'Gross profit', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
-            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            const [c, p, uncosted] = await Promise.all([current(ctx), previous(ctx), uncostedLines(ctx)]);
             return {
                 value: c.grossProfit, ...periodic(ctx, c.grossProfit, p.grossProfit), upIsGood: true,
-                note: c.uncostedLines > 0 ? `${c.uncostedLines} item${c.uncostedLines === 1 ? '' : 's'} sold with no cost recorded` : 'sales less cost of goods',
+                note: uncosted > 0 ? `${plural(uncosted, 'item')} sold with no cost recorded` : 'sales less cost of goods',
             };
         },
     },
@@ -268,6 +317,90 @@ export const METRICS: MetricDef[] = [
                 ...(ctx.period.comparable ? { prev: round2(pct(p)), deltaPct: p.revenue > 0 ? round2(cur - pct(p)) : null } : { prev: null, deltaPct: null }),
                 upIsGood: true,
                 note: 'of sales kept after cost of goods',
+            };
+        },
+    },
+    {
+        key: 'expenses', label: 'Total expenses', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
+            return { value: c.expenses, ...periodic(ctx, c.expenses, p.expenses), upIsGood: false, note: 'running costs, not stock', href: '/expenses' };
+        },
+    },
+    {
+        key: 'net_profit', label: 'Net profit', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [c, p, uncosted] = await Promise.all([current(ctx), previous(ctx), uncostedLines(ctx)]);
+            return {
+                value: c.netProfit, ...periodic(ctx, c.netProfit, p.netProfit), upIsGood: true,
+                tone: c.netProfit < 0 ? 'danger' : 'neutral',
+                note: uncosted > 0 ? `${plural(uncosted, 'item')} sold with no cost recorded` : 'after stock cost and expenses',
+            };
+        },
+    },
+    {
+        // The dashboard's sum, line by line. Every line is signed, so they can
+        // be read straight down: the ones before a total add up to it.
+        key: 'breakdown', label: 'How the figures add up', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const c = await current(ctx);
+            const line = (id: string, name: string, value: number, href?: string, note?: string) => ({ id, name, value: value || 0, href, note });
+            const some = (v: number) => Math.abs(v) >= 0.005;
+            return {
+                value: c.netProfit,
+                items: [
+                    line('sales_made', 'Sales made', c.salesMade, historyHref(ctx), c.delivery > 0 ? `includes ${ctx.money(c.delivery)} delivery` : undefined),
+                    line('refunds', 'Refunds', -c.refunds, historyHref(ctx, 'refunds')),
+                    ...(some(c.cancelled) ? [line('cancelled', 'Sales cancelled on another day', c.cancelled)] : []),
+                    ...(some(c.other) ? [line('other', 'Other income and adjustments', c.other)] : []),
+                    line('revenue', 'Net sales', c.revenue, historyHref(ctx)),
+                    line('cogs', 'Cost of stock sold', -c.cogs, '/dash/sales'),
+                    line('expenses', 'Total expenses', -c.expenses, '/expenses'),
+                    line('net_profit', 'Net profit', c.netProfit),
+                ],
+            };
+        },
+    },
+    {
+        /**
+         * Things that do not match, as a COUNT. A till short by K40 and stock
+         * off by K310 are different kinds of money, and their sum means nothing.
+         * Till counts belong to the period; the books checks are as of now.
+         */
+        key: 'discrepancies', label: 'Discrepancies', format: 'count', scopes: ['home', 'sales'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const [till, c, seesBooks] = await Promise.all([
+                q1(`SELECT COALESCE(-SUM(variance) FILTER (WHERE variance < 0), 0) AS short,
+                           COALESCE(SUM(variance) FILTER (WHERE variance > 0), 0) AS over,
+                           COUNT(*) FILTER (WHERE variance < 0)::int AS shorts, COUNT(*) FILTER (WHERE variance > 0)::int AS overs,
+                           (ARRAY_AGG(json_build_object('who', COALESCE(closed_by, opened_by), 'at', closed_at) ORDER BY closed_at DESC) FILTER (WHERE variance < 0))[1] AS last_short,
+                           (ARRAY_AGG(json_build_object('who', COALESCE(closed_by, opened_by), 'at', closed_at) ORDER BY closed_at DESC) FILTER (WHERE variance > 0))[1] AS last_over
+                      FROM cash_sessions
+                     WHERE store_id = $1 AND status = 'closed' AND closed_at >= $2 AND closed_at < $3`,
+                    [ctx.storeId, ctx.period.start, ctx.period.end]),
+                current(ctx),
+                roleHasPermission(ctx.role, 'accounting:manage')
+                    ? (ctx.role === 'superadmin' ? true : isModuleEnabled(ctx.storeId, MODULES.BOOKS)) : false,
+            ]);
+            const items: NonNullable<MetricValue['items']> = [];
+            // There is no screen of past closings, so the line says whose it was.
+            const closing = (count: number, last: { who: string; at: string } | null) => {
+                const said = last ? `${last.who}, ${new Date(last.at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: BUSINESS_TZ })}` : '';
+                return count === 1 ? said : `${plural(count, 'closing')}, last by ${said}`;
+            };
+            if (n(till.shorts)) items.push({ id: 'till_short', name: 'Till short at closing', value: round2(n(till.short)), note: closing(n(till.shorts), till.last_short) });
+            if (n(till.overs)) items.push({ id: 'till_over', name: 'Till over at closing', value: round2(n(till.over)), note: closing(n(till.overs), till.last_over) });
+            if (c.realGap) items.push({ id: 'sales_books', name: 'Sales differ from your books', value: round2(Math.abs(c.unexplained)), href: seesBooks ? '/books#journal' : undefined });
+            if (seesBooks) {
+                const h = await booksHealth(ctx);
+                for (const x of h.checks.filter((y: any) => !y.ok)) {
+                    items.push({ id: `books_${x.key}`, name: `${x.label}: books and records differ`, value: round2(Math.abs(x.difference)), note: 'as of now', href: '/books#overview:health' });
+                }
+                if (h.unbalancedEntries > 0) items.push({ id: 'books_unbalanced', name: 'Unbalanced book entries', value: 0, units: h.unbalancedEntries, note: plural(h.unbalancedEntries, 'entry', 'entries'), href: '/books#overview:health' });
+            }
+            return {
+                value: items.length, items, tone: items.length ? 'warn' : 'neutral',
+                note: items.length ? 'to check' : 'All clear',
             };
         },
     },
@@ -430,7 +563,7 @@ export const METRICS: MetricDef[] = [
         },
     },
     {
-        key: 'receivables', label: 'Customers owe you', format: 'money', scopes: ['crm', 'books'], requires: ['customers:manage'],
+        key: 'receivables', label: 'Customers owe you', format: 'money', scopes: ['home', 'crm', 'books'], requires: ['customers:manage'],
         async compute(ctx) {
             const r = await q1(`SELECT COALESCE(SUM(account_balance), 0) AS v, COUNT(*) FILTER (WHERE account_balance > 0)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
             return { value: round2(n(r.v)), note: `${n(r.c)} customer${n(r.c) === 1 ? '' : 's'} on account`, href: '/books#ar_management' };
@@ -564,7 +697,7 @@ export const METRICS: MetricDef[] = [
         key: 'books_warnings', label: 'Books to check', format: 'count', scopes: ['home', 'books'], requires: ['accounting:manage'],
         module: MODULES.BOOKS,
         async compute(ctx) {
-            const h = await computeBooksHealth(ctx.storeId, { withCauses: false });
+            const h = await booksHealth(ctx);
             const failing = h.checks.filter((c: any) => !c.ok);
             const c = failing.length + (h.unbalancedEntries > 0 ? 1 : 0);
             // Name what is off and by how much, and open the health card where

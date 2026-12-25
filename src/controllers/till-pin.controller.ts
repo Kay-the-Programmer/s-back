@@ -1,3 +1,4 @@
+import { soldByToken } from '../services/sold-by';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import db from '../db_client';
@@ -14,7 +15,11 @@ import { auditService } from '../services/audit.service';
  * the till can hand it over by typing the next person's PIN; the session then
  * belongs to that person, so every sale is stamped with who really made it.
  * A PIN only works for staff of the shop the till is signed in to, and
- * guessing is limited to 5 wrong tries per 5 minutes per till.
+ * guessing is limited (see the limits below).
+ *
+ * A PIN is short enough to guess or watch over a shoulder, so it hands over a
+ * TILL and no more: reaching an admin's account from a cashier's session also
+ * takes that admin's password.
  */
 
 const PIN_RE = /^\d{4,6}$/;
@@ -44,6 +49,9 @@ export const setTillPin = async (req: express.Request, res: express.Response) =>
     if (typeof pin !== 'string' || !PIN_RE.test(pin)) {
         return res.status(400).json({ message: 'Use 4 to 6 digits.' });
     }
+    if (/^(\d)\1+$/.test(pin) || '0123456789'.includes(pin) || '9876543210'.includes(pin)) {
+        return res.status(400).json({ message: 'Choose a PIN that is not a run or a repeat, like 1234 or 0000.' });
+    }
     // Two people with one PIN would make the switch ambiguous.
     for (const row of await staffOf(storeId)) {
         if (row.id !== userId && bcrypt.compareSync(pin, row.till_pin_hash)) {
@@ -61,14 +69,27 @@ export const getTillPin = async (req: express.Request, res: express.Response) =>
     res.json({ hasTillPin: !!r.rows[0]?.has });
 };
 
-// Wrong-PIN tries per till session (user) and per address.
+// Wrong tries, counted three ways. Nothing but time clears them: a right PIN
+// used to, so anybody could guess four, type their own, and start again.
+//   - per signed-in person, 5 in 5 minutes: ordinary fat fingers;
+//   - per signed-in person, 40 in a day: patient guessing;
+//   - per shop, 20 in 5 minutes: guessing from several logins at once.
+// Per shop rather than per address: one mobile network puts many shops behind
+// one address, and they must not lock each other out.
 const tries = new Map<string, { n: number; until: number }>();
-const WINDOW = 5 * 60 * 1000;
-const MAX_TRIES = 5;
-const blocked = (k: string) => { const t = tries.get(k); return !!t && t.until > Date.now() && t.n >= MAX_TRIES; };
-const miss = (k: string) => {
-    const t = tries.get(k);
-    if (!t || t.until < Date.now()) tries.set(k, { n: 1, until: Date.now() + WINDOW });
+const FIVE_MINUTES = 5 * 60 * 1000;
+const limitsFor = (userId: string, storeId: string) => [
+    { key: `u:${userId}`, max: 5, window: FIVE_MINUTES },
+    { key: `d:${userId}`, max: 40, window: 24 * 60 * 60 * 1000 },
+    { key: `s:${storeId}`, max: 20, window: FIVE_MINUTES },
+];
+type Limit = ReturnType<typeof limitsFor>[number];
+const blocked = ({ key, max }: Limit) => { const t = tries.get(key); return !!t && t.until > Date.now() && t.n >= max; };
+const miss = ({ key, window }: Limit) => {
+    const now = Date.now();
+    if (tries.size > 5000) for (const [k, t] of tries) if (t.until < now) tries.delete(k);
+    const t = tries.get(key);
+    if (!t || t.until < now) tries.set(key, { n: 1, until: now + window });
     else t.n += 1;
 };
 
@@ -76,9 +97,9 @@ const miss = (k: string) => {
 export const switchCashier = async (req: express.Request, res: express.Response) => {
     const storeId = storeOf(req);
     if (!storeId || !req.user?.id) return res.status(400).json({ message: 'No shop is selected.' });
-    const keys = [`u:${req.user.id}`, `ip:${req.ip}`];
-    if (keys.some(blocked)) {
-        return res.status(429).json({ message: 'Too many wrong PINs. Wait 5 minutes, or sign in with email and password.' });
+    const limits = limitsFor(req.user.id, storeId);
+    if (limits.some(blocked)) {
+        return res.status(429).json({ message: 'Too many wrong PINs. Wait a while, or sign in with email and password.' });
     }
     const pin = String(req.body?.pin ?? '');
     if (!PIN_RE.test(pin)) return res.status(400).json({ message: 'Enter a 4 to 6 digit PIN.' });
@@ -89,10 +110,19 @@ export const switchCashier = async (req: express.Request, res: express.Response)
         if (bcrypt.compareSync(pin, row.till_pin_hash) && !match) match = row;
     }
     if (!match || !STAFF_ROLES.includes(String(match.role))) {
-        keys.forEach(miss);
+        limits.forEach(miss);
         return res.status(401).json({ message: 'That PIN doesn’t match anyone in this shop.' });
     }
-    keys.forEach(k => tries.delete(k));
+    if (match.role === 'admin' && !['admin', 'superadmin'].includes(String(req.user.role))) {
+        const password = String(req.body?.password ?? '');
+        if (!password) {
+            return res.status(403).json({ message: `${match.name} is an admin. Enter their password as well.`, code: 'PASSWORD_REQUIRED' });
+        }
+        if (!match.password_hash || !bcrypt.compareSync(password, match.password_hash)) {
+            limits.forEach(miss);
+            return res.status(403).json({ message: 'That password is not right.', code: 'PASSWORD_REQUIRED' });
+        }
+    }
 
     const token = generateToken(match.id, match.token_version);
     setSessionCookies(res, token);
@@ -102,6 +132,7 @@ export const switchCashier = async (req: express.Request, res: express.Response)
         profile_picture: match.profile_picture, current_store_id: match.current_store_id, is_verified: match.is_verified,
         store_status: match.store_status, subscription_status: match.subscription_status,
         subscription_ends_at: match.subscription_ends_at, subscription_plan: match.subscription_plan,
+        sold_by_token: soldByToken(match.id, match.current_store_id),
         token,
     }));
 };

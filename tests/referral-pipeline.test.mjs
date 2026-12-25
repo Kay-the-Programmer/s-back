@@ -24,10 +24,12 @@ const charges = [];
 const lenco = http.createServer((req, res) => {
     let body = '';
     req.on('data', c => { body += c; });
-    req.on('end', () => {
+    req.on('end', async () => {
         if (req.method === 'POST') charges.push(body ? JSON.parse(body) : {});
+        // Like Lenco, say how much came in: what was asked for.
+        const asked = req.method === 'GET' ? await payment(decodeURIComponent(req.url.split('/').pop())) : null;
         res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ status: true, data: { status: gateway, lencoReference: 'fake' } }));
+        res.end(JSON.stringify({ status: true, data: { status: gateway, lencoReference: 'fake', ...(asked ? { amount: String(asked.amount), currency: asked.currency || 'ZMW' } : {}) } }));
     });
 });
 await new Promise(r => lenco.listen(0, '127.0.0.1', r));

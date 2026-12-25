@@ -75,7 +75,8 @@ export const BACKOFF_MINUTES = (attempts: number): number =>
     Math.min(60, Math.max(1, 2 ** Math.max(0, attempts - 1)));
 
 /** What produced a filing, which is also how to rebuild it. */
-export type FilingKind = 'sale' | 'refund';
+/** `cancel` is ours: to ZRA, and so to the till that files it, it is a credit note like any refund. */
+export type FilingKind = 'sale' | 'refund' | 'cancel';
 
 /** A filing as the till receives it. */
 export interface Filing {
@@ -164,7 +165,7 @@ export const claim = async (storeId: string, limit = 10): Promise<Filing[]> => {
     return rows.map((r: any) => ({
         id: r.id,
         saleId: r.sale_id,
-        kind: (r.kind as FilingKind) ?? 'sale',
+        kind: (r.kind === 'cancel' ? 'refund' : r.kind as FilingKind) ?? 'sale',
         payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload,
         followUps: asFollowUps(r.follow_ups),
         attempts: Number(r.attempts) || 0,
@@ -175,6 +176,19 @@ const asFollowUps = (value: unknown): FollowUp[] => {
     const parsed = typeof value === 'string' ? JSON.parse(value) : value;
     return Array.isArray(parsed) ? (parsed as FollowUp[]) : [];
 };
+
+/** The till reported a receipt number the shop has already used. */
+export class ReceiptNumberUsedError extends Error {
+    constructor(public rcptNo: number, public saleId: string) {
+        super(`Receipt number ${rcptNo} already belongs to sale ${saleId}. Check both with ZRA.`);
+    }
+}
+
+/** Leave a note on a filing without un-filing it. */
+const noteOnFiled = (storeId: string, filingId: string, note: string) => db.query(
+    `UPDATE zra_filings SET last_error = $3 WHERE id = $2 AND store_id = $1 AND status = 'filed'`,
+    [storeId, filingId, note],
+);
 
 /**
  * The VSDC accepted it. This is the moment the sale becomes compliant.
@@ -192,13 +206,32 @@ export const settle = async (
     const rcptNo = Number(result?.rcptNo);
     if (!Number.isFinite(rcptNo) || rcptNo <= 0) return false;
 
+    // The number comes from the till, which is a machine a cashier controls, so
+    // it is checked against the shop's other receipts. ZRA never gives one
+    // number to two invoices: sales and credit notes each count on their own.
+    const { rows: seen } = await db.query(
+        `SELECT id, sale_id, rcpt_no FROM zra_filings
+          WHERE store_id = $1 AND id <> $2 AND status = 'filed' AND rcpt_no IS NOT NULL
+            AND (kind = 'sale') = (SELECT kind = 'sale' FROM zra_filings WHERE id = $2 AND store_id = $1)
+            AND (sdc_id = $3 OR sdc_id IS NULL OR $3::text IS NULL)
+            AND rcpt_no >= $4
+          ORDER BY rcpt_no DESC`,
+        [storeId, filingId, result.sdcId ?? null, rcptNo],
+    );
+    const twin = seen.find((r: any) => Number(r.rcpt_no) === rcptNo);
+    if (twin) {
+        // Either could be the false one, so both are put in front of a person.
+        await noteOnFiled(storeId, twin.id, `Check this receipt with ZRA: its number, ${rcptNo}, was also returned for another sale.`);
+        throw new ReceiptNumberUsedError(rcptNo, twin.sale_id);
+    }
+
     await db.query(
         `UPDATE zra_filings
             SET status = 'filed', filed_at = NOW(), last_error = NULL,
                 claimed_at = NULL, next_attempt_at = NULL,
                 rcpt_no = $3, intrl_data = $4, rcpt_sign = $5,
                 sdc_id = $6, mrc_no = $7, qr_code_url = $8, vsdc_date = $9
-          WHERE id = $2 AND store_id = $1`,
+          WHERE id = $2 AND store_id = $1 AND status <> 'filed'`,
         [
             storeId, filingId,
             rcptNo, result.intrlData ?? null, result.rcptSign ?? null,
@@ -206,6 +239,9 @@ export const settle = async (
             result.vsdcRcptPbctDate ?? null,
         ],
     );
+    if (seen.length) {
+        await noteOnFiled(storeId, filingId, `Check this receipt with ZRA: its number, ${rcptNo}, is lower than one already used.`);
+    }
     return true;
 };
 
@@ -267,12 +303,12 @@ export const rejectedFilings = async (storeId: string, limit = 50) => {
     }));
 };
 
-/** Every rejected filing, so a caller can rebuild each one from its source. */
-export const listRejected = async (storeId: string) => {
+/** Every rejected filing (or only those for `sources`), so a caller can rebuild each one. */
+export const listRejected = async (storeId: string, sources?: string[]) => {
     const { rows } = await db.query(
         `SELECT id, sale_id, kind, sar_no FROM zra_filings
-          WHERE store_id = $1 AND status = 'rejected'`,
-        [storeId],
+          WHERE store_id = $1 AND status = 'rejected' AND ($2::text[] IS NULL OR sale_id = ANY($2::text[]))`,
+        [storeId, sources ?? null],
     );
     return rows.map((r: any) => ({
         id: r.id,

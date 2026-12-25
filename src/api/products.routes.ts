@@ -11,6 +11,7 @@ import {
     lookupExternalProduct,
 } from '../controllers/products.controller';
 import { protect, canManageInventory, requirePermission } from '../middleware/auth.middleware';
+import { getPastCosts, postPastCosts } from '../controllers/past-costs.controller';
 import { importProducts } from '../controllers/product-import.controller';
 import upload from '../middleware/upload.middleware';
 
@@ -86,6 +87,10 @@ router.route('/:id')
     .delete(protect, canManageInventory, deleteProduct);
 
 router.patch('/:id/stock', protect, canManageInventory, adjustStock);
+// Past sales rung up with a mistyped cost: see services/past-costs.service.
+router.route('/:id/past-costs')
+    .get(protect, canManageInventory, getPastCosts)
+    .post(protect, canManageInventory, postPastCosts);
 router.patch('/:id/archive', protect, canManageInventory, archiveProduct);
 router.get('/external-lookup/:barcode', protect, requirePermission('inventory:read'), lookupExternalProduct);
 

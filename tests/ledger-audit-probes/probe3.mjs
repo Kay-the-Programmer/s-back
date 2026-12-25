@@ -64,7 +64,7 @@ try {
   out('    close: expected / variance', JSON.stringify(cl));
 
   // pay an invoice with store credit
-  r = await req('POST', '/sales', { cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: `c-${RUN}`, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+  r = await req('POST', '/sales', { cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: `c-${RUN}`, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
   const inv = r.d.transactionId; const sc0 = Number((await db.query('SELECT store_credit FROM customers WHERE id=$1', [`c-${RUN}`])).rows[0].store_credit); const scg = await gl('store_credit_payable');
   r = await req('POST', `/sales/${inv}/payments`, { amount: 11.6, method: 'store_credit' });
   out('N5 pay invoice w/ store credit -> status', r.s);

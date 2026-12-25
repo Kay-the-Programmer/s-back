@@ -353,8 +353,10 @@ const main = async () => {
         [`Second Shop ${RUN}`],
     );
     if (secondRow.rowCount > 0) storeIds.push(secondRow.rows[0].id);
-    check('the second shop starts its own trial, so it bills on its own',
-        secondRow.rows[0]?.subscription_status === 'trial', secondRow.rows[0]?.subscription_status);
+    // It bills on its own, but the free trial is one per owner: a new shop every
+    // fortnight was a free SalePilot for ever.
+    check('the second shop has no second trial and waits for its first payment',
+        secondRow.rows[0]?.subscription_status === 'past_due', secondRow.rows[0]?.subscription_status);
 
     // ------------------------------------------------- the catalogue --------
     const plansRes = await req('GET', '/subscriptions/plans', null, TILL);

@@ -1,11 +1,15 @@
 import express from 'express';
 import { getSales, createSale, createQuickSale, recordPayment, updateFulfillmentStatus, updateSaleDate } from '../controllers/sales.controller';
+import { getSalesActivity } from '../controllers/sales-activity.controller';
 import { protect, canPerformSales, requirePermission, adminOnly } from '../middleware/auth.middleware';
 
 const router = express.Router();
 
 // Hustle Mode quick sale (freeform amounts, no catalogue products required).
 router.post('/quick', protect, canPerformSales, createQuickSale);
+
+// Sales and refunds as separate entries, each on its own day.
+router.get('/activity', protect, requirePermission('sales:read'), getSalesActivity);
 
 /**
  * @openapi

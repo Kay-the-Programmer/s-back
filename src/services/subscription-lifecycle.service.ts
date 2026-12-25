@@ -19,7 +19,8 @@ import { getActivePurchasedModuleIds } from './module-purchase.service';
  *   2. Add-on expiry: an à-la-carte `module_purchases` row past its period is
  *      marked expired and its module revoked, unless an active plan still grants it.
  *
- * Core POS stays free and fully usable throughout; only paid add-ons lock.
+ * There is no free tier: once the grace days are over the whole shop is locked
+ * until it pays (see `protect`). What we tell people here has to say so.
  */
 
 const bustStoreCache = async (storeId: string): Promise<string[]> => {
@@ -57,16 +58,13 @@ export const runSubscriptionLifecycle = async (): Promise<number> => {
             const stillPurchased = new Set(await getActivePurchasedModuleIds(storeId));
             const toRevoke = planMods.filter(m => !stillPurchased.has(m));
 
-            await db.query('BEGIN');
             await db.query(
                 `UPDATE stores SET subscription_status = 'past_due', updated_at = NOW() WHERE id = $1`,
                 [storeId]
             );
-            await db.query('COMMIT');
             if (toRevoke.length) await removeEnabledModules(storeId, toRevoke);
             processed++;
         } catch (e: any) {
-            await db.query('ROLLBACK').catch(() => {});
             console.error(`[lifecycle] failed plan lapse for store ${storeId}:`, e.message);
             continue;
         }
@@ -78,8 +76,8 @@ export const runSubscriptionLifecycle = async (): Promise<number> => {
                 userIds,
                 wasTrial ? 'Your free trial has ended' : 'Your subscription has expired',
                 wasTrial
-                    ? 'Plan add-ons are now locked. Your core POS keeps working — subscribe to switch them back on.'
-                    : 'Plan add-ons are now locked. Renew to restore your included add-ons.',
+                    ? 'Your shop is locked until you choose a plan. Everything you entered is safe and waiting.'
+                    : 'Your shop is locked until you renew. Everything you entered is safe and waiting.',
             );
         } catch (e: any) {
             console.warn(`[lifecycle] notify failed for ${storeId}:`, e.message);

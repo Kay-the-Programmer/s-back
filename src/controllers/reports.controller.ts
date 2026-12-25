@@ -3,9 +3,10 @@ import db from '../db_client';
 import { toCamelCase } from '../utils/helpers';
 import { getDayStartHour } from '../utils/dayStart';
 import { sqlTradingDay } from '../utils/businessTime';
-import { LINE_REVENUE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
+import { LINE_REVENUE, LINE_SHARE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { afterInclusive, loadProfit, loadProfitTrend } from '../services/profit.service';
+import { loadSalesBridge } from '../services/sales-bridge.service';
 
 /**
  * May this caller be shown cost, profit and margin?
@@ -109,7 +110,7 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
             FROM return_items ri
             JOIN returns r ON ri.return_id = r.id AND r.store_id = $3
             JOIN sales s ON r.original_sale_id = s.transaction_id AND s.store_id = $3
-            JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $3
+            JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $3 AND (ri.sale_item_id IS NULL OR ri.sale_item_id = si.id)
             WHERE r.timestamp BETWEEN $1 AND $2 AND ri.add_to_stock = true AND ri.store_id = $3
                 ${channelClause('s')};
         `;
@@ -207,7 +208,7 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
             FROM return_items ri
             JOIN returns r ON ri.return_id = r.id AND r.store_id = $3
             JOIN sales s ON r.original_sale_id = s.transaction_id AND s.store_id = $3
-            JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $3
+            JOIN sale_items si ON si.sale_id = r.original_sale_id AND si.product_id = ri.product_id AND si.store_id = $3 AND (ri.sale_item_id IS NULL OR ri.sale_item_id = si.id)
             WHERE r.timestamp BETWEEN $1 AND $2 AND ri.add_to_stock = true AND ri.store_id = $3
                 ${channelClause('s')}
             GROUP BY ${sqlTradingDay('r.timestamp', dayStartHour)}
@@ -729,14 +730,15 @@ export const getProductSales = async (req: express.Request, res: express.Respons
                     MAX(p.sku) as sku,
                     MAX(c.name) as category_name,
                     SUM(ri.quantity) as returned_quantity,
-                    SUM(ri.quantity * si.price_at_sale) as returned_value
+                    SUM(ri.quantity * si.price_at_sale * ${LINE_SHARE}) as returned_value
              FROM return_items ri
              JOIN returns r ON ri.return_id = r.id AND r.store_id = $3
              LEFT JOIN products p ON p.id = ri.product_id AND p.store_id = $3
              LEFT JOIN categories c ON p.category_id = c.id
+             LEFT JOIN sales s ON s.transaction_id = r.original_sale_id AND s.store_id = $3
              LEFT JOIN sale_items si ON si.sale_id = r.original_sale_id
-                  AND si.product_id = ri.product_id AND si.store_id = $3
-             WHERE r.timestamp BETWEEN $1 AND $2 AND ri.store_id = $3
+                  AND si.product_id = ri.product_id AND si.store_id = $3 AND (ri.sale_item_id IS NULL OR ri.sale_item_id = si.id)
+             WHERE ${NOT_CANCELLED} AND r.timestamp BETWEEN $1 AND $2 AND ri.store_id = $3
              GROUP BY ri.product_id`,
             [periodStart, adjustedEndDate, storeId],
         );
@@ -800,16 +802,34 @@ export const getProductSales = async (req: express.Request, res: express.Respons
             profit: a.profit + i.profit,
         }), { products: 0, quantity: 0, returnedQuantity: 0, revenue: 0, profit: 0 });
 
+        // From the product lines to the dashboard's Net sales, line by line
+        // (services/sales-bridge). Only meaningful for the whole shop, so a
+        // filtered report leaves it out. The rows above stay gross so they add
+        // up; `other` also takes the odd cent of rounding between them.
+        let net: Record<string, number> | null = null;
+        if (!search && !channel) {
+            const b = await loadSalesBridge(storeId, periodStart, afterInclusive(adjustedEndDate), dayStartHour);
+            const r2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
+            net = {
+                returnsValue: b.refunds,
+                delivery: b.delivery,
+                cancelled: b.cancelled,
+                other: r2(b.netSales - (r2(totals.revenue) + b.delivery - b.refunds + b.cancelled)),
+                netRevenue: b.netSales,
+            };
+        }
+        const fullTotals = { ...totals, ...(net || {}) };
+
         // The money columns are REMOVED from the response, not blanked to zero:
         // a zero is a figure a client would render and a reader would believe.
         // An absent key renders as nothing.
         if (!canSeeMoney(req)) {
-            const { profit: _p, ...safeTotals } = totals;
+            const { profit: _p, ...safeTotals } = fullTotals;
             const safeItems = items.map(({ cost: _c, profit: _pr, ...rest }) => rest);
             return res.status(200).json({ items: safeItems, totals: safeTotals, startDate, endDate });
         }
 
-        res.status(200).json({ items, totals, startDate, endDate });
+        res.status(200).json({ items, totals: fullTotals, startDate, endDate });
     } catch (error) {
         console.error('Error generating product sales report:', error);
         res.status(500).json({ message: 'Error generating product sales report' });

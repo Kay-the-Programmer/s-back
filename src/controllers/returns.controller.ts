@@ -4,9 +4,11 @@ import { Return, Sale, Product, StoreSettings } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
-import { findOpenSessionId } from '../services/cash-session.service';
+import { tillFor } from '../services/cash-session.service';
+import { isCashMethod } from '../services/payment-methods';
 import { reversePointsForReturn } from '../services/loyalty.service';
-import { computeRefund } from '../services/refund';
+import { allocateReturn, computeRefund } from '../services/refund';
+import { restoreBatches } from '../services/inventory-depth.service';
 import { queueRefundForZra } from '../services/zra/enqueueSale';
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -83,19 +85,35 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         // 0. Validate against the original sale — a return can never exceed what
         // was sold (per line).
         const soldRows = await client.query(
-            `SELECT si.product_id, si.price_at_sale, si.quantity, si.returned_quantity, si.tax_class, p.name
+            `SELECT si.id, si.product_id, si.price_at_sale, si.quantity, si.returned_quantity, si.tax_class, p.name
                FROM sale_items si LEFT JOIN products p ON p.id = si.product_id AND p.store_id = si.store_id
-              WHERE si.sale_id = $1 AND si.store_id = $2`,
+              WHERE si.sale_id = $1 AND si.store_id = $2
+              ORDER BY si.id`,
             [originalSaleId, storeId],
         );
-        const saleItemMap = new Map<string, any>(soldRows.rows.map((r: any) => [r.product_id, r]));
+        const soldLines = soldRows.rows.map((r: any) => ({
+            productId: r.product_id,
+            price: Number(r.price_at_sale) || 0,
+            quantity: Number(r.quantity) || 0,
+            returned: Number(r.returned_quantity) || 0,
+            taxClass: r.tax_class,
+        }));
+        const wanted = returnedItems.map((i: any) => ({
+            productId: i.productId, quantity: Number(i.quantity) || 0,
+            ...(Number.isFinite(Number(i.price)) && i.price != null ? { price: Number(i.price) } : {}),
+        }));
+        // All of a product's returned lines are counted TOGETHER against all of
+        // its sold lines.
+        const { taken, short } = allocateReturn(soldLines, wanted);
         for (const item of returnedItems) {
-            const si = saleItemMap.get(item.productId);
-            const remainingQty = si ? Number(si.quantity) - Number(si.returned_quantity) : 0;
-            if (!si || !(Number(item.quantity) > 0) || Number(item.quantity) > remainingQty + 0.0001) {
+            const si = soldRows.rows.find((r: any) => r.product_id === item.productId);
+            if (!si || !(Number(item.quantity) > 0) || short.has(item.productId)) {
+                const remainingQty = soldLines.filter((l: any) => l.productId === item.productId)
+                    .reduce((a: number, l: any) => a + Math.max(0, l.quantity - l.returned), 0);
+                const asked = wanted.filter(w => w.productId === item.productId).reduce((a, w) => a + w.quantity, 0);
                 await client.query('ROLLBACK');
                 return res.status(400).json({
-                    message: `Cannot return ${item.quantity} × ${item.productName || si?.name || item.productId}: only ${Math.max(0, remainingQty)} eligible for return on this sale.`
+                    message: `Cannot return ${asked} × ${item.productName || si?.name || item.productId}: only ${remainingQty} eligible for return on this sale.`
                 });
             }
             // The receipt line needs a name; a till that omits it gets the
@@ -110,6 +128,7 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         // it refunded a store-credit sale short.
         const prior = await client.query(
             `SELECT COALESCE(SUM(refund_amount), 0) AS refunded,
+                    COALESCE(SUM(refund_amount) FILTER (WHERE approved_by IS NULL), 0) AS unapproved,
                     COALESCE(SUM(store_credit_restored), 0) AS sc,
                     COALESCE(SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method NOT IN ('on_account', 'accounts_receivable', 'store_credit') OR refund_method IS NULL), 0) AS money
                FROM returns WHERE original_sale_id = $1 AND store_id = $2`,
@@ -122,14 +141,8 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         let breakdown = originalSale.taxBreakdown;
         if (typeof breakdown === 'string') { try { breakdown = JSON.parse(breakdown); } catch { breakdown = null; } }
         const refund = computeRefund(
-            soldRows.rows.map((r: any) => ({
-                productId: r.product_id,
-                price: Number(r.price_at_sale) || 0,
-                quantity: Number(r.quantity) || 0,
-                returned: Number(r.returned_quantity) || 0,
-                taxClass: r.tax_class,
-            })),
-            returnedItems.map(i => ({ productId: i.productId, quantity: Number(i.quantity) || 0 })),
+            soldLines,
+            wanted,
             {
                 subtotal: Number(originalSale.subtotal) || 0,
                 total: grossTotal,
@@ -182,9 +195,13 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         // A large refund is where a till leaks money: goods that never came back,
         // signed off by nobody. Past the store's limit it takes a manager, and the
         // approval names them in the audit log.
+        let approvedBy: string | null = canSelfAuthorize(req.user?.role) ? (req.user?.name || req.user?.id || null) : null;
         if (!canSelfAuthorize(req.user?.role)) {
+            // Counted with what this sale has already given back unapproved, or
+            // one large refund could go out as several small ones.
+            const runningTotal = round2((Number(prior.rows[0]?.unapproved) || 0) + refundAmount);
             const thresholds = await loadThresholds(storeId);
-            if (requiresOverride('refund', refundAmount, thresholds)) {
+            if (requiresOverride('refund', runningTotal, thresholds)) {
                 try {
                     const { authorizedBy } = await consumeOverride({
                         overrideId: (returnData as any).overrideId,
@@ -192,6 +209,7 @@ export const createReturn = async (req: express.Request, res: express.Response) 
                         action: 'refund',
                         amount: refundAmount,
                     });
+                    approvedBy = authorizedBy;
                     await auditService.log(
                         req.user!,
                         'Refund Override Used',
@@ -214,37 +232,40 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         // Attribute the refund to the till it was paid out of, so a cash
         // refund shows up as money that left the drawer rather than as a
         // shortage at closing time.
-        const cashSessionId = await findOpenSessionId(storeId, req.user?.id);
+        const cashSessionId = await tillFor(storeId, req.user, isCashMethod(refundMethod));
 
         const returnResult = await client.query(
             // `processed_by_id` records WHO took the refund, the way
             // `sales.attended_by_id` records who took the sale.
-            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id, processed_by_id, store_credit_restored) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *',
-            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, methodPart), storeId, cashSessionId, req.user?.id || null, storeCreditRestored]
+            'INSERT INTO returns (id, original_sale_id, "timestamp", refund_amount, tax_amount, subtotal_amount, refund_method, exchange_credit_applied, store_id, cash_session_id, processed_by_id, store_credit_restored, approved_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *',
+            [id, originalSaleId, timestamp, refundAmount, refundTax, refundSubtotal, refundMethod, Math.min(exchangeCreditApplied, methodPart), storeId, cashSessionId, req.user?.id || null, storeCreditRestored, approvedBy]
         );
         const newReturn = toCamelCase(returnResult.rows[0]);
 
-        // 2. Process each returned item
-        for (const item of returnedItems) {
+        // 2. Process each returned item, line by line of the sale it came from
+        for (const t of taken) {
+            const item = returnedItems[t.item];
+            const saleItemId = soldRows.rows[t.line].id;
             await client.query(
-                'INSERT INTO return_items (return_id, product_id, product_name, quantity, reason, add_to_stock, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+                'INSERT INTO return_items (return_id, product_id, product_name, quantity, reason, add_to_stock, store_id, sale_item_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
                 // `add_to_stock` is NOT NULL; absent means "do not put it back",
                 // the safe reading for goods that may be damaged.
-                [id, item.productId, item.productName, item.quantity, item.reason,
-                 item.addToStock === true, storeId]
+                [id, item.productId, item.productName, t.quantity, item.reason,
+                 item.addToStock === true, storeId, saleItemId]
             );
 
             // `AND track_stock` keeps the restore symmetrical with the sale.
             if (item.addToStock) {
                 await client.query(
                     'UPDATE products SET stock = stock + $1 WHERE id = $2 AND store_id = $3 AND track_stock',
-                    [item.quantity, item.productId, storeId]
+                    [t.quantity, item.productId, storeId]
                 );
+                await restoreBatches(client, storeId, originalSaleId, item.productId, t.quantity);
             }
 
             await client.query(
-                'UPDATE sale_items SET returned_quantity = returned_quantity + $1 WHERE sale_id = $2 AND product_id = $3 AND store_id = $4',
-                [item.quantity, originalSaleId, item.productId, storeId]
+                'UPDATE sale_items SET returned_quantity = returned_quantity + $1 WHERE id = $2 AND store_id = $3',
+                [t.quantity, saleItemId, storeId]
             );
         }
 
@@ -330,6 +351,11 @@ export const createReturn = async (req: express.Request, res: express.Response) 
  *
  * Money is not moved here. The ledger already balances through the return and
  * the replacement sale; this only labels what the refund was settled with.
+ *
+ * The replacement sale now marks the return itself (services/exchange-credit),
+ * so this mostly confirms what is already there. It still counts toward the
+ * cash a till should hold, so a cashier may only report their own refund, and
+ * only upwards: lowering it later would explain away missing cash.
  */
 export const setExchangeCreditApplied = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
@@ -344,15 +370,21 @@ export const setExchangeCreditApplied = async (req: express.Request, res: expres
     }
 
     try {
+        const manager = canSelfAuthorize(req.user?.role);
         const result = await db.query(
             `UPDATE returns
-                SET exchange_credit_applied = LEAST($1, refund_amount)
-              WHERE id = $2 AND store_id = $3
+                SET exchange_credit_applied = LEAST(
+                        CASE WHEN $4 THEN $1::numeric ELSE GREATEST($1::numeric, exchange_credit_applied) END,
+                        refund_amount - store_credit_restored)
+              WHERE id = $2 AND store_id = $3 AND ($4 OR processed_by_id IS NULL OR processed_by_id = $5)
               RETURNING *`,
-            [applied, id, storeId],
+            [applied, id, storeId, manager, req.user?.id ?? null],
         );
         if (result.rowCount === 0) {
-            return res.status(404).json({ message: 'Return not found' });
+            const there = await db.query('SELECT 1 FROM returns WHERE id = $1 AND store_id = $2', [id, storeId]);
+            return there.rowCount
+                ? res.status(403).json({ message: 'Only the person who took this return, or a manager, can change it.' })
+                : res.status(404).json({ message: 'Return not found' });
         }
         return res.status(200).json(toCamelCase(result.rows[0]));
     } catch (error) {

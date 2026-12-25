@@ -7,8 +7,9 @@ import { storeInitService } from '../services/store-init.service';
 import { subscriptionService, SUBSCRIPTION_PLANS, getEffectivePlan } from '../services/subscription.service';
 import { sendStoreOTPVerificationEmail } from '../services/email.service';
 import { invalidateUserCache } from '../middleware/auth.middleware';
+import SocketService from '../services/socket.service';
 import { setEnabledModules } from '../services/entitlements.service';
-import { TRIAL_MODULES, TRIAL_DAYS } from '../services/plan-modules';
+import { TRIAL_MODULES, TRIAL_DAYS, GRACE_DAYS } from '../services/plan-modules';
 import { limitsForOwner, withinLimit, describeLimit } from '../services/plan-limits';
 import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
 import { lowStockSql } from '../services/reorder';
@@ -167,15 +168,40 @@ export const registerStore = async (req: express.Request, res: express.Response)
     const storeId = generateId('store');
     const plan = (await getEffectivePlan(planId)) || SUBSCRIPTION_PLANS[0];
 
-    await db.query('BEGIN');
+    // One connection for the whole sign-up. BEGIN and COMMIT on the shared pool
+    // can each land on a different one, which left shops half made and
+    // connections stuck inside a transaction when several people signed up.
+    const client = await db._pool.connect();
+    let committed = false;
     try {
-      // 2. Every new store starts on the trial. There is no free tier any
-      // more, so a zero-priced plan no longer means "active forever" — the
-      // only free period a shop gets is TRIAL_DAYS, after which it pays.
+      await client.query('BEGIN');
+
+      // One free trial per person. Every extra shop used to start its own, so
+      // opening a new shop every fortnight was free for ever. The phone number
+      // counts too: a second email address is easier to get than a second line.
+      const phone9 = (normalizedPhone || '').replace(/\D/g, '').slice(-9);
+      const phoneKey = phone9.length === 9 ? phone9 : null;
+      let trialUsed = false;
+      if (user.role !== 'superadmin') {
+        // Two sign-ups at once must not both find the trial unused.
+        for (const who of [user.id, phoneKey].filter(Boolean).sort()) {
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`trial:${who}`]);
+        }
+        trialUsed = ((await client.query(
+          'SELECT 1 FROM trial_claims WHERE owner_id = $1 OR phone9 = $2 LIMIT 1', [user.id, phoneKey],
+        )).rowCount ?? 0) > 0;
+        if (!trialUsed) {
+          await client.query('INSERT INTO trial_claims (owner_id, phone9, first_shop) VALUES ($1, $2, $3)', [user.id, phoneKey, storeId]);
+        }
+      }
+
+      // 2. The only free period a shop gets is TRIAL_DAYS, after which it pays.
+      // With the trial already used, the shop is created and waits for its
+      // first payment: dated past the grace days, so it asks for a plan at once.
       // When the email was verified up front (hasOtp), the store is created already verified and
       // we skip the legacy "store OTP" email. Otherwise we keep the old verify-after-create flow.
-      const subscriptionStatus = 'trial';
-      const trialEndsAt = (() => { const e = new Date(); e.setDate(e.getDate() + TRIAL_DAYS); return e; })();
+      const subscriptionStatus = trialUsed ? 'past_due' : 'trial';
+      const trialEndsAt = (() => { const e = new Date(); e.setDate(e.getDate() + (trialUsed ? -(GRACE_DAYS + 1) : TRIAL_DAYS)); return e; })();
       // Store verification is about proving the owner's email. If the account
       // email is already verified (registration OTP or Google sign-in), the
       // store inherits it — no second OTP ceremony.
@@ -183,30 +209,32 @@ export const registerStore = async (req: express.Request, res: express.Response)
       const storeOtp = isVerifiedStore ? null : crypto.randomInt(100000, 999999).toString();
       const storeOtpExpires = isVerifiedStore ? null : (() => { const e = new Date(); e.setHours(e.getHours() + 24); return e; })();
 
-      await db.query(
+      await client.query(
         "INSERT INTO stores (id, name, status, subscription_status, subscription_plan, subscription_ends_at, is_verified, verification_token, verification_token_expires, owner_id) VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9)",
         [storeId, String(name).trim(), subscriptionStatus, planId, trialEndsAt, isVerifiedStore, storeOtp, storeOtpExpires, user.id]
       );
-
-      // Fire and forget OTP email (legacy verify-after-create path only)
-      if (!isVerifiedStore && user.email) {
-        sendStoreOTPVerificationEmail(user.email, String(name).trim(), storeOtp!).catch(console.error);
-      }
 
       // 3. Make the registering user an admin of the new store (superadmin keeps
       //    the platform role — registering a store must never demote it), set
       //    current store, and clear any pending setup OTP now that it's consumed.
       const newRole = user.role === 'superadmin' ? 'superadmin' : 'admin';
-      await db.query(
+      await client.query(
         'UPDATE users SET role = $1, current_store_id = $2, store_setup_otp = NULL, store_setup_otp_expires = NULL WHERE id = $3',
         [newRole, storeId, user.id]
       );
 
-      invalidateUserCache(user.id);
-
       // 4. Initialize the new store with defaults (creates the store_settings row).
       const businessTypes = req.body.businessTypes || [];
-      await storeInitService.initializeNewStore(storeId, String(name).trim(), businessTypes, normalizedPhone ?? undefined, address);
+      await storeInitService.initializeNewStore(storeId, String(name).trim(), businessTypes, normalizedPhone ?? undefined, address, client);
+      await client.query('COMMIT');
+      committed = true;
+      invalidateUserCache(user.id);
+      SocketService.getInstance()?.dropUser(user.id);
+
+      // Fire and forget OTP email (legacy verify-after-create path only)
+      if (!isVerifiedStore && user.email) {
+        sendStoreOTPVerificationEmail(user.email, String(name).trim(), storeOtp!).catch(console.error);
+      }
 
       // Grant the premium add-ons for the duration of the intro trial so the user
       // experiences the paid features. The lifecycle job revokes these at trial end
@@ -218,8 +246,6 @@ export const registerStore = async (req: express.Request, res: express.Response)
           console.error('Failed to grant trial modules:', modErr);
         }
       }
-
-      await db.query('COMMIT');
 
       // Records who referred them, and credits anything they had already
       // earned. Their referrer is paid on their first payment (never throws).
@@ -243,12 +269,16 @@ export const registerStore = async (req: express.Request, res: express.Response)
 
       return res.status(201).json(toCamelCase({
         store,
-        payment: paymentInfo
+        payment: paymentInfo,
+        trialUsed,
+        ...(trialUsed ? { message: 'Your free trial was used on your first shop, so this one starts when you choose a plan.' } : {}),
       }));
 
     } catch (err) {
-      await db.query('ROLLBACK');
+      if (!committed) await client.query('ROLLBACK').catch(() => {});
       throw err;
+    } finally {
+      client.release();
     }
   } catch (error: any) {
     // Unique-index race: two requests claimed the same name between the SELECT
@@ -522,6 +552,7 @@ export const switchStore = async (req: express.Request, res: express.Response) =
     if ((owns.rowCount ?? 0) === 0) return res.status(403).json({ message: 'You do not have access to that business.' });
     await db.query('UPDATE users SET current_store_id = $1 WHERE id = $2', [storeId, userId]);
     invalidateUserCache(userId);
+    SocketService.getInstance()?.dropUser(userId);
     res.json({ success: true, storeId });
   } catch (error: any) {
     res.status(500).json({ message: error.message || 'Failed to switch business.' });

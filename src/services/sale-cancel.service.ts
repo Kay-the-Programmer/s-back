@@ -1,6 +1,7 @@
 import { toCamelCase } from '../utils/helpers';
 import { accountingService } from './accounting.service';
 import { voidPointsForSale } from './loyalty.service';
+import { restoreBatches } from './inventory-depth.service';
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
 
@@ -22,8 +23,13 @@ export class CancelRefusedError extends Error {
  * Before this, a cancel reversed the WHOLE sale regardless of its returns, and
  * a return could be taken on a cancelled sale: either order put the goods back
  * twice and paid the money out twice.
+ *
+ * `by` is who cancelled it and the till they had open: money given back leaves
+ * THAT drawer, whichever one took it.
  */
-export const cancelSaleInTx = async (client: Q, storeId: string, transactionId: string) => {
+export const cancelSaleInTx = async (
+    client: Q, storeId: string, transactionId: string, by: { userId?: string; cashSessionId?: string | null } = {},
+) => {
     const locked = await client.query('SELECT * FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE', [transactionId, storeId]);
     if (!locked.rowCount) throw new CancelRefusedError('Sale not found', 404, 'NOT_FOUND');
     const sale = toCamelCase(locked.rows[0]);
@@ -45,6 +51,7 @@ export const cancelSaleInTx = async (client: Q, storeId: string, transactionId: 
             'UPDATE products SET stock = stock + $1 WHERE id = $2 AND store_id = $3 AND track_stock',
             [line.quantity, line.productId, storeId],
         );
+        await restoreBatches(client, storeId, transactionId, line.productId, line.quantity);
     }
 
     // The customer's records move by exactly what the ledger reversed.
@@ -59,6 +66,17 @@ export const cancelSaleInTx = async (client: Q, storeId: string, transactionId: 
 
     // Goods went back on the shelf, so the points go back too.
     await voidPointsForSale({ storeId, saleId: transactionId }, client);
+
+    await client.query(
+        `INSERT INTO sale_cancellations (sale_id, store_id, cash_session_id, money, store_credit, owed, value, tax, lines, cancelled_by_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+            transactionId, storeId, by.cashSessionId ?? null, undone.money, undone.storeCredit, undone.ar,
+            Math.round((undone.money + undone.storeCredit + undone.ar) * 100) / 100, undone.tax,
+            JSON.stringify(undone.lines.filter((l: any) => l.quantity > 0).map((l: any) => ({ saleItemId: l.saleItemId, quantity: l.quantity }))),
+            by.userId ?? null,
+        ],
+    );
 
     const updated = await client.query(
         `UPDATE sales SET fulfillment_status = 'cancelled', cancelled_at = NOW() WHERE transaction_id = $1 AND store_id = $2 RETURNING *`,

@@ -5,6 +5,8 @@ import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { invalidateUserCache } from '../middleware/auth.middleware';
 import { revokeUserSessions } from '../services/session.service';
+import SocketService from '../services/socket.service';
+import { sendEmail } from '../services/email.service';
 import { limitsForStore, withinLimit, describeLimit } from '../services/plan-limits';
 import bcrypt from 'bcryptjs';
 
@@ -12,6 +14,46 @@ import bcrypt from 'bcryptjs';
 function isSuperAdmin(req: express.Request): boolean {
     return req.user?.role === 'superadmin';
 }
+
+/** The platform operator visiting a shop is not one of its team. */
+const TEAM_ONLY = `role <> 'superadmin'`;
+
+/**
+ * Whether this requester may change or remove this account.
+ *
+ * Changing somebody's email address is taking their account: the next password
+ * reset goes to the new address. Being an admin of the same shop used to be
+ * enough, so a hired admin could take over the owner, or the platform operator
+ * while they were visiting. Now an owner's account answers only to its owner,
+ * and other admins answer to the shop's owner.
+ */
+const accountProblem = async (req: express.Request, id: string): Promise<{ status: number; message: string } | null> => {
+    if (isSuperAdmin(req)) return null;
+    const { rows } = await db.query(
+        `SELECT id, role, EXISTS (SELECT 1 FROM stores s WHERE s.owner_id = users.id) AS owns_shop
+           FROM users WHERE id = $1 AND current_store_id = $2 AND ${TEAM_ONLY}`,
+        [id, req.user!.currentStoreId],
+    );
+    const target = rows[0];
+    if (!target) return { status: 404, message: 'User not found' };
+    if (id === req.user!.id) return null;
+    if (target.owns_shop) return { status: 403, message: 'This is a shop owner’s account. Only they can change it.' };
+    if (target.role === 'admin' && !req.user!.isStoreOwner) {
+        return { status: 403, message: 'Only the shop owner can change another admin.' };
+    }
+    return null;
+};
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+/** Tell the address that has just lost the account, so a takeover is not silent. */
+const warnOldAddress = (oldEmail: string, name: string, newEmail: string, by: string) => {
+    sendEmail(
+        oldEmail,
+        'Your SalePilot sign-in email was changed',
+        `<p>Hello ${escapeHtml(name)},</p><p>${escapeHtml(by)} changed the email you sign in to SalePilot with to <b>${escapeHtml(newEmail)}</b>.</p><p>If you did not expect this, contact your shop owner or SalePilot support straight away.</p>`,
+    ).catch(e => console.error('Could not send the changed-email notice:', e?.message));
+};
 
 export const getUsers = async (req: express.Request, res: express.Response) => {
     try {
@@ -31,7 +73,12 @@ export const getUsers = async (req: express.Request, res: express.Response) => {
         if (!storeId) {
             return res.status(400).json({ message: 'No store selected. Set current store to manage users.' });
         }
-        const result = await db.query('SELECT id, name, email, role FROM users WHERE current_store_id = $1 ORDER BY name', [storeId]);
+        const result = await db.query(
+            `SELECT u.id, u.name, u.email, u.role, (s.owner_id = u.id) IS TRUE AS is_store_owner
+               FROM users u LEFT JOIN stores s ON s.id = u.current_store_id
+              WHERE u.current_store_id = $1 AND u.${TEAM_ONLY} ORDER BY u.name`,
+            [storeId],
+        );
         return res.status(200).json(toCamelCase(result.rows));
     } catch (error) {
         console.error('Error fetching users:', error);
@@ -52,7 +99,7 @@ export const getUserById = async (req: express.Request, res: express.Response) =
         if (!storeId) {
             return res.status(400).json({ message: 'No store selected. Set current store to manage users.' });
         }
-        const result = await db.query('SELECT id, name, email, role, is_verified FROM users WHERE id = $1 AND current_store_id = $2', [req.params.id, storeId]);
+        const result = await db.query('SELECT id, name, email, role, is_verified FROM users WHERE id = $1 AND current_store_id = $2 AND ' + TEAM_ONLY, [req.params.id, storeId]);
         if ((result.rowCount ?? 0) === 0) {
             return res.status(404).json({ message: 'User not found' });
         }
@@ -118,7 +165,7 @@ export const createUser = async (req: express.Request, res: express.Response) =>
         // feature), so the ceiling comes from the plan rather than from an
         // add-on. Superadmin bypasses — platform level.
         if (!isSuperAdmin(req) && targetStoreId) {
-            const seatRes = await db.query('SELECT COUNT(*)::int AS c FROM users WHERE current_store_id = $1', [targetStoreId]);
+            const seatRes = await db.query(`SELECT COUNT(*)::int AS c FROM users WHERE current_store_id = $1 AND ${TEAM_ONLY}`, [targetStoreId]);
             const usedSeats = seatRes.rows[0]?.c ?? 0;
             const { seats } = await limitsForStore(targetStoreId);
             if (!withinLimit(usedSeats, seats)) {
@@ -140,7 +187,7 @@ export const createUser = async (req: express.Request, res: express.Response) =>
         const isVerified = true;
 
         const result = await db.query(
-            'INSERT INTO users (id, name, email, password_hash, role, current_store_id, verification_token, is_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+            'INSERT INTO users (id, name, email, password_hash, role, current_store_id, verification_token, is_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, name, email, role, current_store_id, is_verified',
             [id, String(name), String(email).toLowerCase(), password_hash, String(role), targetStoreId ?? null, verificationToken, isVerified]
         );
         const newUser = result.rows[0];
@@ -174,18 +221,21 @@ export const updateUser = async (req: express.Request, res: express.Response) =>
             if (!requester.currentStoreId) {
                 return res.status(400).json({ message: 'No store selected. Set current store to update users.' });
             }
-            const check = await db.query('SELECT id FROM users WHERE id = $1 AND current_store_id = $2', [id, requester.currentStoreId]);
-            if ((check.rowCount ?? 0) === 0) {
-                return res.status(404).json({ message: 'User not found' });
-            }
+            const problem = await accountProblem(req, id);
+            if (problem) return res.status(problem.status).json({ message: problem.message });
         }
 
-        // Read the role before the write so we can tell a real change from a
-        // no-op save; only the former should end the target's sessions.
-        let previousRole: string | null = null;
-        if (role !== undefined && role !== null) {
-            const before = await db.query('SELECT role FROM users WHERE id = $1', [id]);
-            previousRole = before.rows[0]?.role ?? null;
+        // Read before the write so we can tell a real change from a no-op
+        // save; only a real role change should end the target's sessions.
+        const before = (await db.query(
+            `SELECT role, email, EXISTS (SELECT 1 FROM stores s WHERE s.owner_id = users.id) AS owns_shop
+               FROM users WHERE id = $1`,
+            [id],
+        )).rows[0];
+        if (!before) return res.status(404).json({ message: 'User not found' });
+        const previousRole: string | null = role !== undefined && role !== null ? before.role : null;
+        if (previousRole !== null && role !== previousRole && before.owns_shop && !isSuperAdmin(req)) {
+            return res.status(403).json({ message: 'The shop owner is always an admin.' });
         }
 
         if (email) {
@@ -203,7 +253,9 @@ export const updateUser = async (req: express.Request, res: express.Response) =>
             `UPDATE users
                 SET name = COALESCE($1, name),
                     email = COALESCE($2, email),
-                    role = COALESCE($3, role)
+                    role = COALESCE($3, role),
+                    -- A reset link already sent to the old address dies with it.
+                    reset_password_token = CASE WHEN $2::text IS NOT NULL AND $2::text <> email THEN NULL ELSE reset_password_token END
               WHERE id = $4
               RETURNING id, name, email, role, is_verified`,
             [name ?? null, email ? String(email).toLowerCase() : null, role ?? null, id]
@@ -229,7 +281,10 @@ export const updateUser = async (req: express.Request, res: express.Response) =>
             invalidateUserCache(id);
         }
 
-        auditService.log(requester, 'User Updated', `User: "${updatedUser.name}" (${updatedUser.email})`);
+        const emailChanged = updatedUser.email !== before.email;
+        if (emailChanged) warnOldAddress(before.email, updatedUser.name, updatedUser.email, requester.name || 'Someone in your shop');
+
+        auditService.log(requester, 'User Updated', `User: "${updatedUser.name}" (${emailChanged ? `${before.email} → ` : ''}${updatedUser.email})`);
         res.status(200).json(toCamelCase(updatedUser));
     } catch (error) {
         console.error(`Error updating user ${id}:`, error);
@@ -254,6 +309,8 @@ export const deleteUser = async (req: express.Request, res: express.Response) =>
             if (!requester.currentStoreId) {
                 return res.status(400).json({ message: 'No store selected. Set current store to delete users.' });
             }
+            const problem = await accountProblem(req, id);
+            if (problem) return res.status(problem.status).json({ message: problem.message });
             userResult = await db.query('SELECT role, name, email, current_store_id FROM users WHERE id = $1 AND current_store_id = $2', [id, requester.currentStoreId]);
         }
 
@@ -286,6 +343,7 @@ export const deleteUser = async (req: express.Request, res: express.Response) =>
         // the TTL. There is no token_version left to bump, so eviction is the
         // whole fix: the next lookup finds no user and returns 401.
         invalidateUserCache(id);
+        SocketService.getInstance()?.dropUser(id);
         auditService.log(requester, 'User Deleted', `User: "${userToDelete.name}" (${userToDelete.email})`);
         res.status(200).json({ message: 'User deleted' });
 
@@ -316,6 +374,7 @@ export const setCurrentStore = async (req: express.Request, res: express.Respons
 
         // Invalidate cache so next request sees new store immediately
         invalidateUserCache(req.user!.id);
+        SocketService.getInstance()?.dropUser(req.user!.id);
 
         await auditService.log(req.user!, 'Set Current Store', `Selected store: ${storeId}`);
         return res.status(200).json({ currentStoreId: storeId });

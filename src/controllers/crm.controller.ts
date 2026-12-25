@@ -4,6 +4,7 @@ import { generateId, toCamelCase } from '../utils/helpers';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { auditService } from '../services/audit.service';
 import { sendEmail } from '../services/email.service';
+import { customerFigures } from '../services/customer-figures.service';
 
 /**
  * CRM store-facing endpoints: the loyalty program, its redemption ledger,
@@ -117,6 +118,18 @@ export const saveLoyaltyProgram = async (req: express.Request, res: express.Resp
     } catch (error) {
         console.error('[crm] Error saving loyalty program:', error);
         res.status(500).json({ message: 'Error saving loyalty program' });
+    }
+};
+
+/** What every customer has spent and when, over the shop's whole history. */
+export const getCustomerFigures = async (req: express.Request, res: express.Response) => {
+    const storeId = requireStore(req, res);
+    if (!storeId) return;
+    try {
+        res.status(200).json(await customerFigures(storeId));
+    } catch (error) {
+        console.error('[crm] Error fetching customer figures:', error);
+        res.status(500).json({ message: 'Error fetching customer figures' });
     }
 };
 

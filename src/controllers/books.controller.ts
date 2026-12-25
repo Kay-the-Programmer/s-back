@@ -16,7 +16,7 @@ import { accountingService } from '../services/accounting.service';
 import { causesFor, HealthCause } from '../services/booksHealthCauses';
 import { moneyFormatter } from '../utils/storeMoney';
 import { getDayStartHour } from '../utils/dayStart';
-import { dayEndIso, dayStartIso } from '../utils/businessTime';
+import { dayEndIso, dayStartIso, localDateOf } from '../utils/businessTime';
 import { COST_OF_SALES, afterInclusive, sqlEntryTime } from '../services/profit.service';
 
 const storeOf = (req: express.Request): string | undefined =>
@@ -474,7 +474,7 @@ export const setBooksLock = async (req: express.Request, res: express.Response) 
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
         const value = req.body?.lockedUntil ?? null;
         if (value !== null && !isDay(value)) return res.status(400).json({ message: 'Give a date as YYYY-MM-DD, or null to reopen.' });
-        if (value && value >= ymd(new Date())) {
+        if (value && value >= localDateOf(new Date())) {
             return res.status(400).json({ message: 'You can only close periods that have already ended — pick a date before today.' });
         }
         await db.query('UPDATE store_settings SET books_locked_until = $1 WHERE store_id = $2', [value, storeId]);

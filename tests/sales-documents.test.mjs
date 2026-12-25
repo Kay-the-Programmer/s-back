@@ -238,6 +238,7 @@ const run = async () => {
         cart: [{ productId: PRODUCT_ID, name: 'Docs Widget', sku: `DOC-${RUN}`, price: 150, quantity: 2 }],
         subtotal: 300, tax: 48, discount: 0, total: 348, amountPaid: 348,
         paymentStatus: 'paid', customerId: CUSTOMER_ID,
+        payments: [{ amount: 348, method: 'Cash' }],
     }, staff, );
     check('the sale itself goes through the normal sales endpoint', sale.status === 201, `status ${sale.status} ${JSON.stringify(sale.data).slice(0, 120)}`);
 

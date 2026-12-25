@@ -167,7 +167,8 @@ const run = async () => {
     const BH = { Authorization: `Bearer ${b.token}` };
 
     const RANGE = (() => {
-        const d = (t) => new Date(t).toISOString().slice(0, 10);
+        // The shop's own day: UTC is still on yesterday until 2am in Lusaka.
+        const d = (t) => new Date(t).toLocaleDateString('en-CA', { timeZone: process.env.BUSINESS_TZ || 'Africa/Lusaka' });
         return `startDate=${d(Date.now() - 86400000)}&endDate=${d(Date.now())}`;
     })();
 

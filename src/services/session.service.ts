@@ -1,5 +1,6 @@
 import db from '../db_client';
 import { invalidateUserCache } from '../middleware/auth.middleware';
+import SocketService from './socket.service';
 
 /**
  * Session revocation.
@@ -40,6 +41,7 @@ export const revokeUserSessions = async (userId: string, client?: { query: Funct
         [userId]
     );
     invalidateUserCache(userId);
+    SocketService.getInstance()?.dropUser(userId);
     return result.rows[0]?.token_version ?? 0;
 };
 

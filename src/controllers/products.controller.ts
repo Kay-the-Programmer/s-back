@@ -742,6 +742,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
                     client,
                     storeId,
                     firstValuation ? 'owner_equity' : 'stock_revaluation',
+                    updatedProduct.id,
                 );
             }
 

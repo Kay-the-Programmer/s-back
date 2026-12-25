@@ -1,5 +1,6 @@
 import { toCamelCase } from '../utils/helpers';
 import { accountingService } from './accounting.service';
+import { owedOnSale, returnedOnAccount } from './receivables';
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
 
@@ -23,13 +24,14 @@ export const creditVerifiedCollection = async (
     const r = await client.query('SELECT * FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE', [c.saleId, c.storeId]);
     if (!r.rowCount) throw new Error(`Sale ${c.saleId} not found`);
     const sale = r.rows[0];
-    const owed = Math.round((Number(sale.total) - Number(sale.amount_paid || 0)) * 100) / 100;
+    const returned = await returnedOnAccount(client, c.storeId, [c.saleId]);
+    const owed = owedOnSale(sale, returned);
     const credited = Math.max(0, Math.min(Math.round(Number(c.amount) * 100) / 100, owed));
     if (credited <= 0) {
         return { credited: 0, paymentStatus: sale.payment_status, amountPaid: Number(sale.amount_paid), total: Number(sale.total) };
     }
     const amountPaid = Math.round((Number(sale.amount_paid || 0) + credited) * 100) / 100;
-    const paymentStatus = amountPaid >= Number(sale.total) - 0.005 ? 'paid' : 'partially_paid';
+    const paymentStatus = owedOnSale({ ...sale, amount_paid: amountPaid }, returned) <= 0 ? 'paid' : 'partially_paid';
     await client.query(
         'UPDATE sales SET amount_paid = $1, payment_status = $2 WHERE transaction_id = $3 AND store_id = $4',
         [amountPaid, paymentStatus, c.saleId, c.storeId],

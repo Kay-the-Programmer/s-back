@@ -1,3 +1,5 @@
+import { requiresOverride } from '../services/override-rules';
+import { canSelfAuthorize, consumeOverride, loadThresholds, OverrideError } from '../services/override.service';
 import express from 'express';
 import db from '../db_client';
 import { Expense } from '../types';
@@ -280,6 +282,21 @@ export const createExpense = async (req: express.Request, res: express.Response)
         const { expenseAccount, paymentAccount } = checked;
         // Names come from the ledger, not the request — a client can't relabel
         // an account by posting a different name alongside the id.
+        // Money taken out of the business to pay for something is a pay-out,
+        // whichever screen it is typed on: the same limit applies. Owing a
+        // supplier takes nothing out, so that needs nobody.
+        if (paymentAccount.sub_type !== 'accounts_payable' && !canSelfAuthorize(req.user?.role)
+            && requiresOverride('pay_out', numericAmount, await loadThresholds(storeId))) {
+            try {
+                const { authorizedBy } = await consumeOverride({
+                    overrideId: req.body?.overrideId, storeId, action: 'pay_out', amount: numericAmount,
+                });
+                await auditService.log(req.user!, 'Pay Out Override Used', `Expense of ${numericAmount.toFixed(2)} (${String(description).slice(0, 120)}), approved by ${authorizedBy}`);
+            } catch (e) {
+                if (!(e instanceof OverrideError)) throw e;
+                return res.status(403).json({ message: e.message, requiresOverride: 'pay_out', amount: numericAmount });
+            }
+        }
         const chargedTo = expenseAccount.name ?? expenseAccountName;
         const paidFrom = paymentAccount.name ?? paymentAccountName;
 

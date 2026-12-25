@@ -36,6 +36,10 @@ jobs:
       # Throwaway values for a throwaway database - not secrets.
       SUPERADMIN_EMAIL: ci-superadmin@example.test
       SUPERADMIN_PASSWORD: ci-only-password
+      # Payments are checked with Lenco. Nothing listens here except while
+      # test:loopholes runs, which answers in its place.
+      LENCO_API_BASE_URL: http://127.0.0.1:5098
+      LENCO_SECRET_KEY: ci-only-lenco-key
 
     steps:
       - uses: actions/checkout@v4

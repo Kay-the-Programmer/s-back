@@ -31,6 +31,18 @@ export interface OverrideThresholds {
     noSale?: boolean | null;
 }
 
+/**
+ * Where a new shop starts. Without these every limit was unset, so until the
+ * owner found the setting any cashier could give any discount or refund. The
+ * owner can change them, or clear them, under Settings.
+ */
+export const DEFAULT_THRESHOLDS: OverrideThresholds = {
+    discountPercent: 10,
+    refundAmount: 200,
+    payOutAmount: 200,
+    noSale: false,
+};
+
 const num = (v: unknown): number | null => {
     if (v === null || v === undefined || v === '') return null;
     const n = typeof v === 'number' ? v : parseFloat(String(v));

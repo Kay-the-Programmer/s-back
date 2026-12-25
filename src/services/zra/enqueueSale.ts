@@ -1,5 +1,5 @@
 /**
- * Putting a completed sale, or a refund, into the ZRA queue.
+ * Putting a completed sale, a refund or a cancellation into the ZRA queue.
  *
  * Called AFTER the transaction has committed, never inside it. The sale is the
  * shop's record of trade and must not be rolled back because a tax queue
@@ -27,7 +27,7 @@
 import db from '../../db_client';
 import { getConfig } from './config';
 import { buildSale, type SaleLine, type TaxRates } from './payload';
-import { enqueue, originalOf, requeue, holdRejected, listRejected } from './bridge';
+import { enqueue, originalOf, requeue, holdRejected, listRejected, type FilingKind } from './bridge';
 import { buildFollowUps, nextSarNo } from './stock';
 import { paymentCodeFor } from './codes';
 
@@ -254,6 +254,7 @@ const buildForRefund = async (
            FROM return_items ri
            LEFT JOIN sale_items si ON si.sale_id = $3 AND si.product_id = ri.product_id
                                   AND si.store_id = $2
+                                  AND (ri.sale_item_id IS NULL OR ri.sale_item_id = si.id)
            LEFT JOIN products p ON p.id = ri.product_id AND p.store_id = $2
           WHERE ri.return_id = $1 AND ri.store_id = $2
           ORDER BY ri.id ASC`,
@@ -316,6 +317,107 @@ const buildForRefund = async (
     };
 };
 
+/* ────────────────────────── a cancellation ────────────────────────── */
+
+const CANCEL_SUFFIX = '-CXL';
+/** The credit note needs a number of its own; the sale's is taken by its invoice. */
+const cancelFilingId = (saleId: string) => `${saleId}${CANCEL_SUFFIX}`;
+
+/**
+ * A credit note for whatever a cancelled sale still stood at.
+ *
+ * A cancel hands back the goods, the money and the tax, but nothing told ZRA,
+ * so the shop went on owing VAT on a sale that never was. Same rules as a
+ * refund, built from what the cancel itself recorded reversing.
+ */
+const buildForCancel = async (
+    storeId: string,
+    filingId: string,
+    cfg: { tpin: string; bhfId: string; rates: TaxRates },
+): Promise<Built | null> => {
+    const saleId = filingId.slice(0, -CANCEL_SUFFIX.length);
+    const { rows } = await db.query(
+        `SELECT x.value, x.tax, x.lines, x.created_at, u.name AS cancelled_by_name,
+                s.tax_breakdown, s.attended_by, s.payment_status,
+                c.name AS customer_name, c.zra_tpin AS customer_tpin,
+                (SELECT p.method FROM payments p
+                  WHERE p.sale_id = s.transaction_id AND p.store_id = s.store_id
+                  ORDER BY p.date ASC LIMIT 1) AS tender
+           FROM sale_cancellations x
+           JOIN sales s ON s.transaction_id = x.sale_id AND s.store_id = x.store_id
+           LEFT JOIN users u ON u.id = x.cancelled_by_id
+           LEFT JOIN customers c ON c.id = s.customer_id AND c.store_id = s.store_id
+          WHERE x.sale_id = $1 AND x.store_id = $2`,
+        [saleId, storeId],
+    );
+    const cancel = rows[0];
+    if (!cancel) return null;
+
+    const original = await originalOf(storeId, saleId);
+    if (!original) {
+        return {
+            body: {},
+            productIds: [],
+            problem: 'Waiting for the original sale to reach ZRA. A credit note has to quote the ZRA number of the invoice it reverses.',
+        };
+    }
+
+    const left = new Map<number, number>((Array.isArray(cancel.lines) ? cancel.lines : [])
+        .map((l: any) => [Number(l.saleItemId), num(l.quantity)] as [number, number]));
+    const { rows: lines } = await db.query(
+        `SELECT si.id, si.product_id, si.price_at_sale, si.tax_class,
+                p.name, p.zra_item_class_code, p.zra_tax_type, p.barcode, p.tax_class AS product_tax_class
+           FROM sale_items si
+           LEFT JOIN products p ON p.id = si.product_id AND p.store_id = $2
+          WHERE si.sale_id = $1 AND si.store_id = $2 AND si.id = ANY($3::int[])
+          ORDER BY si.id ASC`,
+        [saleId, storeId, [...left.keys()]],
+    );
+    if (!lines.length) return null;
+
+    const { rows: settings } = await db.query(
+        `SELECT tax_rate, prices_include_tax FROM store_settings WHERE store_id = $1`,
+        [storeId],
+    );
+    const pricesIncludeTax = settings[0]?.prices_include_tax === true;
+    const mapped: SaleLine[] = lines.map((l: any) => ({
+        productId: l.product_id,
+        name: l.name ?? l.product_id,
+        itemClassCode: l.zra_item_class_code,
+        taxClass: l.tax_class ?? l.product_tax_class,
+        taxType: l.zra_tax_type,
+        quantity: left.get(Number(l.id)) ?? 0,
+        unitPrice: num(l.price_at_sale),
+        barcode: l.barcode,
+    }));
+    const grossValue = mapped.reduce((a, l) => a + round2(l.unitPrice * l.quantity), 0);
+    const value = num(cancel.value);
+    const built = buildSale(
+        {
+            invoiceNo: filingId,
+            at: cancel.created_at ? new Date(cancel.created_at) : new Date(),
+            lines: mapped,
+            pricesIncludeTax,
+            discount: Math.max(0, round2(grossValue - (pricesIncludeTax ? value : value - num(cancel.tax)))),
+            customerTpin: cancel.customer_tpin ?? null,
+            customerName: cancel.customer_name ?? null,
+            cashierName: cancel.cancelled_by_name || cancel.attended_by || 'Till',
+            paymentCode: paymentCodeFor(cancel.tender, cancel.payment_status),
+            isRefund: true,
+            originalRcptNo: original.rcptNo,
+            originalSdcId: original.sdcId,
+            refundReason: 'Sale cancelled',
+            chargedTotal: value,
+        },
+        { ...cfg, rates: ratesFor(cfg.rates, standardRateOf(cancel.tax_breakdown, settings[0]?.tax_rate)) },
+    );
+    return {
+        body: built.body,
+        productIds: mapped.map(l => l.productId),
+        problem: problemWith(built, mapped.length, value),
+    };
+};
+
 /* ─────────────────────────── the entry points ─────────────────────────── */
 
 const liveConfig = async (storeId: string) => {
@@ -358,6 +460,45 @@ export const queueRefundForZra = async (storeId: string, returnId: string): Prom
 };
 
 /**
+ * Queue a credit note for a cancelled sale. Only when its invoice was queued:
+ * a sale ZRA never heard of has nothing to take back.
+ */
+export const queueCancelForZra = async (storeId: string, saleId: string): Promise<void> => {
+    try {
+        const cfg = await liveConfig(storeId);
+        if (!cfg) return;
+        const invoice = await db.query('SELECT 1 FROM zra_filings WHERE store_id = $1 AND sale_id = $2', [storeId, saleId]);
+        if (!invoice.rowCount) return;
+        const id = cancelFilingId(saleId);
+        const built = await buildForCancel(storeId, id, cfg);
+        if (!built) return;
+        await enqueueBuilt(storeId, id, built, 'cancel');
+    } catch (error: any) {
+        console.warn('[zra] could not queue cancellation', saleId, error?.message);
+    }
+};
+
+/**
+ * An invoice just got its ZRA number, so the credit notes that had to quote it
+ * can go. They used to sit among the rejected filings until somebody pressed
+ * Retry.
+ */
+export const releaseCreditNotes = async (storeId: string, filingId: string): Promise<void> => {
+    try {
+        const cfg = await liveConfig(storeId);
+        if (!cfg) return;
+        const { rows } = await db.query(`SELECT sale_id FROM zra_filings WHERE id = $1 AND store_id = $2 AND kind = 'sale'`, [filingId, storeId]);
+        if (!rows[0]) return;
+        const returns = await db.query('SELECT id FROM returns WHERE original_sale_id = $1 AND store_id = $2', [rows[0].sale_id, storeId]);
+        await rebuildFilings(storeId, cfg, await listRejected(storeId, [
+            cancelFilingId(rows[0].sale_id), ...returns.rows.map((r: any) => r.id),
+        ]));
+    } catch (error: any) {
+        console.warn('[zra] could not release credit notes for', filingId, error?.message);
+    }
+};
+
+/**
  * Put a built filing in the queue, with the two stock calls that follow it.
  *
  * A filing we already know ZRA will refuse gets no follow-ups and no stock
@@ -368,7 +509,7 @@ const enqueueBuilt = async (
     storeId: string,
     sourceId: string,
     built: Built,
-    kind: 'sale' | 'refund',
+    kind: FilingKind,
 ): Promise<void> => {
     if (built.problem) {
         await enqueue(storeId, sourceId, built.body, {
@@ -379,7 +520,7 @@ const enqueueBuilt = async (
 
     const sarNo = await nextSarNo(storeId);
     const followUps = await buildFollowUps(storeId, built.body, {
-        sarNo, isRefund: kind === 'refund', productIds: built.productIds,
+        sarNo, isRefund: kind !== 'sale', productIds: built.productIds,
     });
     await enqueue(storeId, sourceId, built.body, { kind, followUps, sarNo });
 };
@@ -396,16 +537,21 @@ const enqueueBuilt = async (
 export const requeueRejected = async (storeId: string): Promise<{ requeued: number; held: number }> => {
     const cfg = await liveConfig(storeId);
     if (!cfg) return { requeued: 0, held: 0 };
+    return rebuildFilings(storeId, cfg, await listRejected(storeId));
+};
 
-    const rejected = await listRejected(storeId);
+const rebuildFilings = async (
+    storeId: string,
+    cfg: { tpin: string; bhfId: string; rates: TaxRates },
+    rejected: Awaited<ReturnType<typeof listRejected>>,
+): Promise<{ requeued: number; held: number }> => {
     let requeued = 0;
     let held = 0;
 
     for (const filing of rejected) {
         try {
-            const built = filing.kind === 'refund'
-                ? await buildForRefund(storeId, filing.saleId, cfg)
-                : await buildForSale(storeId, filing.saleId, cfg);
+            const build = { sale: buildForSale, refund: buildForRefund, cancel: buildForCancel }[filing.kind];
+            const built = await build(storeId, filing.saleId, cfg);
 
             if (!built) {
                 await holdRejected(storeId, filing.id, 'The sale behind this filing is no longer in the system.');
@@ -418,7 +564,7 @@ export const requeueRejected = async (storeId: string): Promise<{ requeued: numb
                 // so a retry does not advance the shop's stock record series.
                 const sarNo = filing.sarNo ?? await nextSarNo(storeId);
                 const followUps = await buildFollowUps(storeId, built.body, {
-                    sarNo, isRefund: filing.kind === 'refund', productIds: built.productIds,
+                    sarNo, isRefund: filing.kind !== 'sale', productIds: built.productIds,
                 });
                 await requeue(storeId, filing.id, built.body, followUps, sarNo);
                 requeued += 1;

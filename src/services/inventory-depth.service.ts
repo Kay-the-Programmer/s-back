@@ -91,6 +91,48 @@ export const consumeFefo = async (client: Q, storeId: string, productId: string,
     return taken;
 };
 
+/** Remember which batches a sale took, so goods that come back can go home. */
+export const recordBatchUse = async (
+    client: Q, storeId: string, saleId: string, productId: string, taken: { batchId: string; quantity: number }[],
+) => {
+    for (const t of taken) {
+        await client.query(
+            `INSERT INTO sale_batch_uses (store_id, sale_id, product_id, batch_id, quantity) VALUES ($1, $2, $3, $4, $5)`,
+            [storeId, saleId, productId, t.batchId, t.quantity],
+        );
+    }
+};
+
+/**
+ * Put returned or cancelled goods back into the batches the sale took them
+ * from, soonest expiry first. Nobody at the counter says which batch a bottle
+ * came from, and guessing the earliest means it is checked soonest.
+ *
+ * They used to come back to the stock count only, so the shop held units that
+ * no expiry date covered and nothing warned about.
+ */
+export const restoreBatches = async (client: Q, storeId: string, saleId: string, productId: string, quantity: number) => {
+    let left = r3(n(quantity));
+    if (!(left > 0)) return;
+    const { rows } = await client.query(
+        `SELECT u.id, u.batch_id, u.quantity - u.restored AS open
+           FROM sale_batch_uses u JOIN product_batches b ON b.id = u.batch_id AND b.store_id = u.store_id
+          WHERE u.store_id = $1 AND u.sale_id = $2 AND u.product_id = $3 AND u.quantity > u.restored
+          ORDER BY b.expiry_date ASC NULLS LAST, b.received_at ASC, u.id
+            FOR UPDATE`,
+        [storeId, saleId, productId],
+    );
+    if (!rows.length) return;
+    for (const row of rows) {
+        if (left <= 0) break;
+        const back = Math.min(left, n(row.open));
+        await client.query('UPDATE product_batches SET qty_remaining = qty_remaining + $1 WHERE id = $2', [back, row.batch_id]);
+        await client.query('UPDATE sale_batch_uses SET restored = restored + $1 WHERE id = $2', [back, row.id]);
+        left = r3(left - back);
+    }
+    await syncProductExpiry(client, storeId, productId);
+};
+
 /** Rule 3: never let batches hold more units than the shop has. */
 export const trimToStock = async (client: Q, storeId: string, productId: string) => {
     const { rows } = await client.query(

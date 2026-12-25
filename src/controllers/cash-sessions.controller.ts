@@ -59,6 +59,8 @@ const shape = (row: any) => ({
     expectedCash: row.expected_cash === null ? null : Number(row.expected_cash),
     variance: row.variance === null ? null : Number(row.variance),
     status: row.status,
+    /** Opened by the server: cash was taken with no till open. */
+    autoOpened: row.auto_opened === true,
     notes: row.notes,
 });
 
@@ -107,7 +109,7 @@ export const getCurrentSession = async (req: express.Request, res: express.Respo
 
         const { rows } = await db.query(
             `SELECT * FROM cash_sessions
-              WHERE store_id = $1 AND opened_by_id = $2 AND status = 'open' LIMIT 1`,
+              WHERE store_id = $1 AND opened_by_id = $2 AND status = 'open' AND NOT auto_opened LIMIT 1`,
             [storeId, req.user?.id ?? null],
         );
         if (!rows.length) return res.json(null);
@@ -159,6 +161,29 @@ export const openSession = async (req: express.Request, res: express.Response) =
             // SELECT — two taps on Open arrive together and both would pass a
             // check-then-insert.
             if (e?.code === '23505') {
+                // Cash was taken before this till was opened, and the server
+                // has been keeping it. It becomes this till, so that cash is
+                // asked for when the drawer is counted.
+                const taken = await db.query(
+                    `UPDATE cash_sessions SET auto_opened = FALSE, opening_float = $3
+                      WHERE store_id = $1 AND opened_by_id = $2 AND status = 'open' AND auto_opened
+                      RETURNING *`,
+                    [storeId, req.user?.id ?? null, openingFloat],
+                );
+                if (taken.rows[0]) {
+                    const session = shape(taken.rows[0]);
+                    const totals = await loadSessionTotals(session.id, storeId);
+                    await auditService.log(
+                        req.user!, 'Till Opened',
+                        `Session ${session.id} opened with a float of ${openingFloat.toFixed(2)}, after ${totals.cashSales.toFixed(2)} in cash had been taken with no till open`,
+                    );
+                    return res.status(201).json({
+                        ...session,
+                        movements: await movementsOf(session.id),
+                        ...(await loadSaleCounts(session.id, storeId)),
+                        cashTakenBefore: totals.cashSales,
+                    });
+                }
                 return res.status(409).json({
                     message: 'You already have a till open. Close it before opening another.',
                 });

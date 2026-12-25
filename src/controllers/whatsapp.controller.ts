@@ -1,11 +1,14 @@
 
 import express from 'express';
 import crypto from 'crypto';
-import whatsAppService, { explainWhatsAppError, normalizeWhatsAppNumber } from '../services/whatsapp.service';
+import whatsAppService, { explainWhatsAppError, normalizeWhatsAppNumber, phoneKey } from '../services/whatsapp.service';
+import { markCampaignSendFailed } from '../services/whatsapp-campaign.service';
+import { markReminderFailed } from '../services/debt-reminder.service';
 import whatsAppAIService from '../services/whatsapp-ai.service';
 import db from '../db_client';
 import { MODULES, isModuleEnabled } from '../services/entitlements.service';
 import { auditService } from '../services/audit.service';
+import { isStopMessage, optOutByPhone, replyWindowOpen } from '../services/marketing-consent';
 
 /**
  * Platform-level Meta app secret, used for the superadmin support desk (store
@@ -234,8 +237,13 @@ export const handleWebhook = async (req: express.Request, res: express.Response)
                                 console.error('Push failed for inbound WhatsApp:', pushErr);
                             }
 
+                            // "STOP" ends offers for this number, typed or tapped
+                            // on a template's button, and is never argued with.
+                            const stopped = isStopMessage(messageBody || message.button?.text);
+                            if (stopped) await optOutByPhone(storeId, from);
+
                             // 3. Trigger AI Auto-Reply (if enabled)
-                            if (storeConfig.auto_reply_enabled && messageType === 'text') {
+                            if (!stopped && storeConfig.auto_reply_enabled && messageType === 'text') {
                                 // Async processing - don't block 200 OK to WhatsApp
                                 whatsAppAIService.handleIncomingMessage(storeId, from, messageBody, conversationId)
                                     .catch(err => console.error('Background AI processing failed:', err));
@@ -258,6 +266,11 @@ export const handleWebhook = async (req: express.Request, res: express.Response)
                                     }
                                     : undefined,
                             );
+                            if (status.status === 'failed') {
+                                const why = explainWhatsAppError(err?.code, err?.title || err?.message);
+                                await markCampaignSendFailed(status.id, why);
+                                await markReminderFailed(status.id, why);
+                            }
                         }
                     }
                 }
@@ -488,12 +501,14 @@ export const getMessages = async (req: express.Request, res: express.Response) =
 export const sendManualMessage = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = req.user?.currentStoreId;
-        const { conversationId, content, message, to, customerId, system, template } = req.body as {
+        const { conversationId, content, message, to, customerId, system, template, marketing } = req.body as {
             conversationId?: string; content?: string; message?: string;
             to?: string; customerId?: string; system?: boolean;
             /** An approved Meta template: the only send WhatsApp delivers once
              *  the 24h service window has shut. */
             template?: { name?: string; language?: string; params?: unknown };
+            /** An offer rather than an answer: needs the customer's consent. */
+            marketing?: boolean;
         };
         const isSystemRequest = system === true && req.user?.role === 'superadmin';
 
@@ -534,6 +549,27 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             : (content ?? message ?? '').trim();
         if (!body) return res.status(400).json({ success: false, message: 'Message text is required.' });
         const msgType = tpl ? 'template' : 'text';
+
+        // Offers go only to customers who agreed to hear them, and only in a
+        // form WhatsApp will deliver. Meta accepts free text after the 24h
+        // window and fails it later, so it is refused here, where it can be said.
+        if (marketing === true) {
+            const found = await db.query(
+                'SELECT phone, marketing_opt_in FROM customers WHERE id = $1 AND store_id = $2',
+                [customerId || '', targetStoreId],
+            );
+            const target = found.rows[0];
+            if (!target) return res.status(404).json({ success: false, message: 'Customer not found' });
+            if (!target.marketing_opt_in) {
+                return res.status(403).json({ success: false, code: 'NO_MARKETING_CONSENT', message: 'This customer has not agreed to hear about offers.' });
+            }
+            if (phoneKey(target.phone) !== phoneKey(to || '')) {
+                return res.status(400).json({ success: false, message: 'That is not the number saved for this customer.' });
+            }
+            if (!tpl && !(await replyWindowOpen(targetStoreId, target.phone))) {
+                return res.status(409).json({ success: false, code: 'REPLY_WINDOW_CLOSED', message: explainWhatsAppError(131047) });
+            }
+        }
 
         // Resolve the conversation + recipient phone.
         let convId = conversationId;

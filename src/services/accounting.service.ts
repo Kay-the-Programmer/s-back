@@ -134,7 +134,7 @@ const pick = (row: any, camel: string, snake: string): any => row?.[camel] ?? ro
  * `accountsMap` is a per-call cache, so a basket of twenty items in one
  * category costs one extra query rather than twenty.
  */
-const accountForCategory = async (
+export const accountForCategory = async (
     product: any,
     categoryMap: Map<string, any>,
     accountsMap: Map<string, Account>,
@@ -519,7 +519,7 @@ export const saleRemainder = async (transactionId: string, storeId: string, clie
     if (!saleRes.rowCount) throw new Error(`Sale ${transactionId} not found`);
     const sale = saleRes.rows[0];
     const items = (await dbClient.query(
-        `SELECT si.product_id, si.quantity, si.returned_quantity, si.price_at_sale, si.cost_at_sale, p.category_id, p.track_stock, p.item_kind
+        `SELECT si.id, si.product_id, si.quantity, si.returned_quantity, si.price_at_sale, si.cost_at_sale, p.category_id, p.track_stock, p.item_kind
            FROM sale_items si LEFT JOIN products p ON p.id = si.product_id AND p.store_id = si.store_id
           WHERE si.sale_id = $1 AND si.store_id = $2`,
         [transactionId, storeId],
@@ -539,6 +539,7 @@ export const saleRemainder = async (transactionId: string, storeId: string, clie
     const lines = items.map((i: any) => {
         const left = Math.max(0, Number(i.quantity) - Number(i.returned_quantity || 0));
         return {
+            saleItemId: i.id,
             productId: i.product_id,
             categoryId: i.category_id,
             trackStock: i.track_stock,
@@ -639,7 +640,7 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
         lines: lines.filter(line => line.amount > 0.001),
     }, storeId, dbClient);
 
-    return { ar: rem.ar, storeCredit: rem.storeCredit, money: rem.money, lines: rem.lines };
+    return { ar: rem.ar, storeCredit: rem.storeCredit, money: rem.money, tax: rem.tax, lines: rem.lines };
 };
 
 
@@ -735,6 +736,8 @@ const recordConsolidatedStockAdjustment = async (
     client?: DBClient,
     storeId?: string,
     contraSubType: 'inventory_adjustment' | 'owner_equity' | 'stock_revaluation' | 'kitchen_cost' = 'inventory_adjustment',
+    /** The product, when the change is about one, so the entry can be traced to it. */
+    sourceId?: string,
 ) => {
     const dbClient = client || db;
     if (!storeId) {
@@ -752,7 +755,7 @@ const recordConsolidatedStockAdjustment = async (
         await addJournalEntry({
             date: new Date().toISOString(),
             description: description,
-            source: { type: 'manual' },
+            source: { type: 'manual', id: sourceId },
             lines: [
                 {
                     accountId: inventoryAccount.id,

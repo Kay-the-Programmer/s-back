@@ -32,6 +32,37 @@ export const invalidateUserCache = (userId: string) => {
     userCache.delete(userId);
 };
 
+/** Who a token says it is, if we signed it. Quick: does not ask whether it has since been revoked. */
+export const tokenSubject = (token: string): string | null => {
+    try {
+        return (jwt.verify(token, JWT_SECRET) as { id?: string }).id || null;
+    } catch {
+        return null;
+    }
+};
+
+/**
+ * The user a session token belongs to right now, or null if it is not valid,
+ * has been revoked, or the account is gone. For connections that do not pass
+ * through `protect` (the live-update socket). Never cached.
+ */
+export const userForToken = async (token: string): Promise<{
+    id: string; role: string; current_store_id: string | null; is_verified: boolean;
+} | null> => {
+    let decoded: { id: string; tv?: number };
+    try {
+        decoded = jwt.verify(token, JWT_SECRET) as { id: string; tv?: number };
+    } catch {
+        return null;
+    }
+    const { rows } = await db.query(
+        'SELECT id, role, current_store_id, is_verified, token_version FROM users WHERE id = $1',
+        [decoded.id],
+    );
+    const user = rows[0];
+    if (!user || (Number(decoded.tv) || 0) !== (Number(user.token_version) || 0)) return null;
+    return user;
+};
 
 export const protect = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     // Either credential is accepted: the Authorization header (native clients,
@@ -210,7 +241,7 @@ export const protect = async (req: express.Request, res: express.Response, next:
                         return res.status(402).json({
                             message: wasTrial
                                 ? 'Your free trial has ended. Choose a plan to carry on using SalePilot.'
-                                : 'Your subscription has expired. Renew to carry on using SalePilot.',
+                                : 'This shop has no active subscription. Choose a plan to carry on using SalePilot.',
                             code: 'SUBSCRIPTION_REQUIRED',
                             subscriptionStatus: store.subscription_status,
                             endedAt: store.subscription_ends_at,

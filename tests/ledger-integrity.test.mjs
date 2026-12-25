@@ -125,7 +125,7 @@ try {
 
     await step('G1', async () => {
         const ar0 = await gl('accounts_receivable'), sc0 = await gl('store_credit_payable'), c0 = await cust();
-        const r = await sell({ cart: [{ productId: P('pa'), quantity: 2, price: 10 }], customerId: CUST, storeCreditUsed: 5, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const r = await sell({ cart: [{ productId: P('pa'), quantity: 2, price: 10 }], customerId: CUST, storeCreditUsed: 5, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         check(1, 'unpaid sale using store credit is recorded', r.s === 201, `${r.s} ${r.d?.message || ''}`);
         const c1 = await cust();
         check(1, 'AR GL rises by the amount owed (18.20)', near(await gl('accounts_receivable') - ar0, 18.2), f2(await gl('accounts_receivable') - ar0));
@@ -218,7 +218,7 @@ try {
 
     await step('G6', async () => {
         const { creditVerifiedCollection } = await import(pathToFileURL(path.join(DIST, 'services', 'lenco-credit.js')).href);
-        const r = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: CUST, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const r = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: CUST, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         const id = r.d.transactionId;
         await db.query(`INSERT INTO payments (id,sale_id,date,amount,method,reference,store_id) VALUES ($1,$2,NOW(),0,'lenco_mobile_money',$3,$4)`, [`pay-l-${RUN}`, id, `ref-l-${RUN}`, S]);
         const ar0 = await gl('accounts_receivable'), mm0 = await gl('mobile_money'), c0 = await cust();
@@ -251,12 +251,12 @@ try {
         const rd = await req('POST', '/crm/loyalty/redemptions', { customerId: nc.d.id });
         check(7, 'loyalty redemption (200 pts → 10) posts the liability', rd.s === 201 && near(sc2 - await gl('store_credit_payable'), 10), `${rd.s} ${f2(sc2 - await gl('store_credit_payable'))}`);
         // pay an invoice with store credit
-        const inv = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: nc.d.id, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const inv = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: nc.d.id, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         const before = Number((await cust(nc.d.id)).store_credit);
         const pay = await req('POST', `/sales/${inv.d.transactionId}/payments`, { amount: 11.6, method: 'store_credit' });
         const after = Number((await cust(nc.d.id)).store_credit);
         check(7, 'paying an invoice with store credit spends the customer\'s credit', pay.s === 200 && near(before - after, 11.6), `${pay.s} ${before}→${after}`);
-        const inv2 = await sell({ cart: [{ productId: P('pb'), quantity: 10, price: 10 }], customerId: nc.d.id, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const inv2 = await sell({ cart: [{ productId: P('pb'), quantity: 10, price: 10 }], customerId: nc.d.id, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         const over = await req('POST', `/sales/${inv2.d.transactionId}/payments`, { amount: 100, method: 'store_credit' });
         check(7, 'store credit beyond what the customer has is refused', over.s === 400, String(over.s));
         const c = await cust(nc.d.id);
@@ -390,12 +390,12 @@ try {
 
     await step('G17', async () => {
         const ar0 = await gl('accounts_receivable');
-        const r = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 7 }], paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const r = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 7 }], paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         check(17, 'an unpaid sale with no customer is refused', r.s === 400 && near(await gl('accounts_receivable'), ar0), `${r.s} ${f2(await gl('accounts_receivable') - ar0)}`);
     });
 
     await step('G18', async () => {
-        const inv = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: CUST, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+        const inv = await sell({ cart: [{ productId: P('pb'), quantity: 1, price: 10 }], customerId: CUST, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
         const x = await ret(inv.d.transactionId, P('pb'), 1, { refundMethod: 'cash' });
         check(18, 'a cash refund on an unpaid invoice is refused', x.s === 400, String(x.s));
         const y = await ret(inv.d.transactionId, P('pb'), 1, { refundMethod: 'on_account' });

@@ -1,3 +1,4 @@
+import { soldByToken } from '../services/sold-by';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import db from '../db_client';
@@ -115,6 +116,7 @@ export const loginUser = async (req: express.Request, res: express.Response) => 
                 // Still in the body: the Flutter till, the mobile apps and the
                 // test suites all read it from here, and a browser client is
                 // free to ignore it now that the cookie carries the session.
+                sold_by_token: soldByToken(user.id, user.current_store_id),
                 token: loginToken,
             });
             // The browser gets the same token as an httpOnly cookie, out of
@@ -303,7 +305,10 @@ export const registerSupplier = async (req: express.Request, res: express.Respon
 };
 
 export const getCurrentUser = (req: express.Request, res: express.Response) => {
-    res.status(200).json(toCamelCase(req.user));
+    res.status(200).json({
+        ...toCamelCase(req.user),
+        soldByToken: soldByToken(req.user!.id, req.user!.currentStoreId),
+    });
 };
 
 export const verifyEmail = async (req: express.Request, res: express.Response) => {
@@ -659,6 +664,7 @@ export const googleLogin = async (req: express.Request, res: express.Response) =
             phone: user.phone,
             profile_picture: user.profile_picture,
             current_store_id: user.current_store_id,
+            sold_by_token: soldByToken(user.id, user.current_store_id),
             token: token,
             is_verified: user.is_verified,
             store_status: user.store_status,

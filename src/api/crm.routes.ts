@@ -1,10 +1,16 @@
 import express from 'express';
 import {
     getLoyaltyProgram, saveLoyaltyProgram,
-    getRedemptions, createRedemption, getPointsEarned,
+    getRedemptions, createRedemption, getPointsEarned, getCustomerFigures,
     getMessageTemplates, createMessageTemplate, updateMessageTemplate, deleteMessageTemplate,
     sendCustomerEmail, getCustomerOutreach,
 } from '../controllers/crm.controller';
+import {
+    getReminderSettings, putReminderSettings, previewReminderSettings, listReminders,
+    patchCustomerCrm, getCustomerProfile, listTeam,
+    listTasks, createTask, updateTask, deleteTask,
+    listComplaints, createComplaint, updateComplaint,
+} from '../controllers/crm-followups.controller';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 
 const router = express.Router();
@@ -44,6 +50,18 @@ router.route('/loyalty/program')
  *       200: { description: One row per customer who has earned points }
  */
 router.get('/loyalty/points', protect, requirePermission('customers:read'), getPointsEarned);
+
+/**
+ * @openapi
+ * /crm/customer-figures:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Lifetime spend, order count and first/last purchase per customer
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: Figures over the whole sales history }
+ */
+router.get('/customer-figures', protect, requirePermission('customers:read'), getCustomerFigures);
 
 /**
  * @openapi
@@ -155,5 +173,87 @@ router.post('/email', protect, requirePermission('messaging:send'), sendCustomer
  *       200: { description: Outreach entries, newest first }
  */
 router.get('/outreach', protect, requirePermission('messaging:read'), getCustomerOutreach);
+
+/**
+ * @openapi
+ * /crm/debt-reminders/settings:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Automatic debt reminder settings, and why they could not send (if so)
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Settings } }
+ *   put:
+ *     tags: [CRM]
+ *     summary: Save automatic debt reminder settings
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: Saved }
+ *       400: { description: The chosen channel cannot send yet }
+ * /crm/debt-reminders/preview:
+ *   post:
+ *     tags: [CRM]
+ *     summary: Who would be reminded today with these settings, and the wording. Sends nothing
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Preview } }
+ * /crm/debt-reminders:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Reminders already sent, newest first
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Reminders } }
+ * /crm/customers/{id}:
+ *   patch:
+ *     tags: [CRM]
+ *     summary: Set a customer's tags, or pause their debt reminders
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Updated customer } }
+ * /crm/customers/{id}/profile:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Bookings, quotes, orders, rewards, reminders, follow-ups and complaints for one customer
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Everything on file } }
+ * /crm/tasks:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Follow-ups (status=open or done)
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Follow-ups } }
+ *   post:
+ *     tags: [CRM]
+ *     summary: Add a follow-up for a customer
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 201: { description: Created } }
+ * /crm/complaints:
+ *   get:
+ *     tags: [CRM]
+ *     summary: Complaints (status=open or resolved)
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 200: { description: Complaints } }
+ *   post:
+ *     tags: [CRM]
+ *     summary: Log a complaint from a customer
+ *     security: [{ bearerAuth: [] }]
+ *     responses: { 201: { description: Created } }
+ */
+const canRead = requirePermission('customers:read');
+// Whoever serves customers may note what they need; settings stay with the owner.
+const canNote = requirePermission('customers:create');
+const canManage = requirePermission('customers:manage');
+
+router.get('/debt-reminders', protect, canRead, listReminders);
+router.route('/debt-reminders/settings')
+    .get(protect, canRead, getReminderSettings)
+    .put(protect, canManage, putReminderSettings);
+router.post('/debt-reminders/preview', protect, canManage, previewReminderSettings);
+
+router.patch('/customers/:id', protect, canNote, patchCustomerCrm);
+router.get('/customers/:id/profile', protect, canRead, getCustomerProfile);
+router.get('/team', protect, canRead, listTeam);
+
+router.route('/tasks').get(protect, canRead, listTasks).post(protect, canNote, createTask);
+router.route('/tasks/:id').patch(protect, canNote, updateTask).delete(protect, canNote, deleteTask);
+router.route('/complaints').get(protect, canRead, listComplaints).post(protect, canNote, createComplaint);
+router.patch('/complaints/:id', protect, canNote, updateComplaint);
 
 export default router;

@@ -101,6 +101,82 @@ const login = async (email) => {
     return { Authorization: `Bearer ${r.data.token}` };
 };
 
+// Id sequences are shared by every shop. MAX(id) cannot see rows another till
+// has inserted but not committed, so a restore that resets a sequence to
+// MAX(id) hands those ids out twice, and somebody else's sale fails.
+const sequences = async () => new Map((await db.query(
+    `SELECT sequencename AS name, COALESCE(last_value, 0)::bigint AS at FROM pg_sequences WHERE schemaname = 'public'`,
+)).rows.map(r => [r.name, Number(r.at)]));
+
+const restoreWhileOthersSell = async ({ payload, file, confirmH, HB }) => {
+    const restore = () => call('POST', '/backups/restore/upload', { headers: confirmH, raw: file });
+    let n = 0;
+    const sellOther = () => call('POST', '/sales', {
+        headers: HB,
+        body: {
+            transactionId: `live-${n++}-${RUN}`,
+            cart: [{ productId: `p0-${OTHER}`, name: 'Widget', price: 10, quantity: 1 }],
+            subtotal: 10, discount: 0, tax: 1.6, total: 11.6, paymentStatus: 'paid', amountPaid: 11.6,
+            storeCreditUsed: 0, payments: [{ amount: 11.6, method: 'Cash' }],
+        },
+    });
+    const bad = rs => rs.filter(x => x.status >= 300).map(x => `${x.status} ${JSON.stringify(x.data).slice(0, 120)}`);
+    await db.query('UPDATE products SET stock = 100000 WHERE store_id = $1', [OTHER]);
+
+    // One sale held open across the restore: the same collision every time.
+    const cols = (await db.query(
+        `SELECT string_agg(quote_ident(column_name), ', ') AS c FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'sale_items' AND column_name <> 'id' AND is_generated = 'NEVER'`)).rows[0].c;
+    const till = new pg.Client({ connectionString: DATABASE_URL });
+    await till.connect();
+    try {
+        await till.query('BEGIN');
+        const held = await till.query(
+            `INSERT INTO sale_items (${cols}) SELECT ${cols} FROM (SELECT * FROM sale_items WHERE store_id = $1 LIMIT 1) s, generate_series(1, 25) RETURNING id`, [OTHER]);
+        const before = await sequences();
+        const r = await restore();
+        const after = await sequences();
+        const back = [...before].filter(([name, at]) => (after.get(name) ?? 0) < at).map(([name, at]) => `${name} ${at} -> ${after.get(name)}`);
+        check('a restore never moves an id sequence backwards', r.status === 200 && held.rowCount === 25 && !back.length, `status=${r.status} ${back.join(', ')}`);
+        await till.query('COMMIT');
+    } finally {
+        await till.end();
+    }
+    const next = await sellOther();
+    check('another shop sells after a restore ran during its open sale', next.status < 300, bad([next]).join());
+
+    // Tills selling for real while a shop is restored over and over.
+    let restoring = true;
+    const sales = [];
+    // Capped: the API allows 1500 requests per 5 minutes, shared with other suites.
+    const tills = Array.from({ length: 5 }, async () => { while (restoring && n < 200) sales.push(await sellOther()); });
+    const restores = [];
+    for (let i = 0; i < 6; i++) restores.push(await restore());
+    restoring = false;
+    await Promise.all(tills);
+    check('every restore succeeds while another shop sells', !bad(restores).length, bad(restores)[0] || `${restores.length} restores`);
+    check('every sale made during the restores is taken', sales.length > 0 && !bad(sales).length, bad(sales).length ? `${bad(sales).length}/${sales.length} failed, e.g. ${bad(sales)[0]}` : `${sales.length} sales`);
+
+    // Restored onto a server whose sequence is behind the file's ids, the
+    // sequence must still move forward. Set before the import: db_client would
+    // otherwise take the address from .env, which may be a real database.
+    process.env.DATABASE_URL = DATABASE_URL;
+    const { restoreSnapshot } = await import('../dist/services/backup/snapshot.js');
+    const appDb = (await import('../dist/db_client.js')).default;
+    const seq = (await db.query(`SELECT pg_get_serial_sequence('public.sale_items', 'id') AS s`)).rows[0].s;
+    const at = async () => Number((await db.query(`SELECT last_value FROM ${seq}`)).rows[0].last_value);
+    const ahead = structuredClone(payload);
+    const top = await at() + 5000;
+    ahead.tables.sale_items[0].id = top;
+    try {
+        await restoreSnapshot(STORE, ahead);
+        const now = await at();
+        check('a sequence behind the restored ids is moved past them', now >= top, `ids up to ${top}, sequence at ${now}`);
+    } finally {
+        await (appDb.default ?? appDb)._pool.end();
+    }
+};
+
 const main = async () => {
     await db.connect();
     await cleanup();
@@ -202,6 +278,8 @@ const main = async () => {
 
     const st2 = await call('GET', '/backups', { headers: H });
     check('restores are listed in the history', (st2.data.runs || []).filter(x => x.kind === 'restore' && x.status === 'ok').length === 2);
+
+    await restoreWhileOthersSell({ payload, file: dl.buf, confirmH, HB });
 
     await cleanup();
     await db.end();

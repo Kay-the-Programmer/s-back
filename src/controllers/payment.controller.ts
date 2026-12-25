@@ -2,20 +2,9 @@ import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { creditVerifiedCollection } from '../services/lenco-credit';
 import LencoService from '../services/lenco.service';
+import { confirmSubscriptionPayment } from '../services/subscription.service';
+import { recordGatewayRequest, requireLencoKey, storeLencoKey } from '../services/gateway-payments';
 import db from '../db_client';
-
-/**
- * Helper to fetch store's Lenco secret key
- */
-const getStoreLencoKey = async (storeId: string): Promise<string | undefined> => {
-    try {
-        const result = await db.query('SELECT lenco_secret_key FROM store_settings WHERE store_id = $1', [storeId]);
-        return result.rows[0]?.lenco_secret_key || undefined;
-    } catch (error) {
-        console.error(`Error fetching Lenco key for store ${storeId}:`, error);
-        return undefined;
-    }
-};
 
 /**
  * Verify a Lenco payment transaction
@@ -36,7 +25,7 @@ export const verifyPayment = async (req: Request, res: Response, next: NextFunct
             return;
         }
 
-        const lencoSecretKey = await getStoreLencoKey(storeId);
+        const lencoSecretKey = await requireLencoKey(storeId);
 
         console.log(`Verifying Lenco payment: ${reference} for store ${storeId}`);
         const transaction = await LencoService.verifyTransaction(reference, lencoSecretKey);
@@ -97,7 +86,7 @@ export const verifyPayment = async (req: Request, res: Response, next: NextFunct
 export const getBanks = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const storeId = (req as any).tenant?.storeId || (req as any).user?.currentStoreId;
-        const lencoSecretKey = storeId ? await getStoreLencoKey(storeId) : undefined;
+        const lencoSecretKey = storeId ? await storeLencoKey(storeId) : undefined;
 
         const country = req.query.country as string || 'zm';
         const banks = await LencoService.getBanks(country, lencoSecretKey);
@@ -192,6 +181,20 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
             [reference],
         );
         if (found.rowCount === 0) {
+            // Not a sale. It may be a shop paying SalePilot for its plan, and
+            // that used to be ignored here: whoever closed the checkout after
+            // approving the prompt had paid for nothing.
+            try {
+                const plan = await confirmSubscriptionPayment(reference);
+                if (plan !== 'unknown') {
+                    res.status(plan === 'settled' ? 200 : 503).json({ status: plan === 'settled', message: `Subscription payment ${plan}` });
+                    return;
+                }
+            } catch (e: any) {
+                console.error(`Lenco webhook: could not confirm subscription ${reference}:`, e?.message || e);
+                res.status(503).json({ status: false, message: 'Could not verify with Lenco' });
+                return;
+            }
             console.warn(`Lenco webhook: no payment found for reference ${reference}`);
             res.status(200).json({ status: true, message: 'Processed (no matching sale)' });
             return;
@@ -206,7 +209,7 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
         let collected: number;
         let currency: string | undefined;
         try {
-            const storeKey = row.store_id ? await getStoreLencoKey(row.store_id) : undefined;
+            const storeKey = await requireLencoKey(row.store_id);
             const verified = await LencoService.verifyTransaction(reference, storeKey);
             const lencoStatus = verified?.data?.status;
 
@@ -284,8 +287,12 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
             await client.query('COMMIT');
 
             const after = credited.rows[0] || {};
+            // Nothing credited is the usual repeat of a payment the till already
+            // recorded. Part credited is money taken that nobody owed.
+            const extra = credit.credited > 0 ? Math.round((collected - credit.credited) * 100) / 100 : 0;
+            if (extra > 0) console.warn(`Lenco webhook: ${reference} collected ${extra} more than sale ${row.sale_id} owed; it is not on the sale`);
             console.log(
-                `Lenco webhook: credited ${collected} ${currency || 'ZMW'} to sale ${row.sale_id} `
+                `Lenco webhook: credited ${credit.credited} of ${collected} ${currency || 'ZMW'} to sale ${row.sale_id} `
                 + `(${after.amount_paid}/${after.total}, ${after.payment_status})`,
             );
 
@@ -295,7 +302,7 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
                 if (row.store_id) {
                     await pushService.sendToStore(row.store_id, {
                         title: 'Payment Received! 💰',
-                        body: `Success! Received ${collected} ${currency || 'ZMW'} for Sale ID ${row.sale_id}.`,
+                        body: `Success! Received ${collected} ${currency || 'ZMW'} for Sale ID ${row.sale_id}.${extra > 0 ? ` That is ${extra.toFixed(2)} more than was owed; give it back to the customer.` : ''}`,
                         url: `/sales/history`,
                     });
                 }
@@ -319,12 +326,12 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
 /**
  * Initiate a Lenco payment (Generate reference)
  * POST /api/payments/lenco/initiate
- * Body: { prefix: string }
  */
 export const initiatePayment = async (req: Request, res: Response) => {
     try {
-        const { prefix } = req.body;
-        const reference = LencoService.generateReference(prefix || 'SP');
+        // Our prefix, always: plan payments use their own, and a till must not
+        // be able to make a reference that looks like one.
+        const reference = LencoService.generateReference('SP');
 
         res.status(200).json({
             status: true,
@@ -361,8 +368,20 @@ export const chargeMobileMoney = async (req: Request, res: Response) => {
             return;
         }
 
-        const lencoSecretKey = await getStoreLencoKey(storeId);
-        const result = await LencoService.chargeMobileMoney(amount, reference, phone, operator, 'zm', lencoSecretKey);
+        const asked = Math.round(Number(amount) * 100) / 100;
+        if (!(asked > 0)) {
+            res.status(400).json({ status: false, message: 'The amount must be above zero.' });
+            return;
+        }
+
+        const lencoSecretKey = await requireLencoKey(storeId);
+        // Written down first, so whatever happens next there is a record that
+        // this customer was asked for this money.
+        if (!(await recordGatewayRequest({ storeId, reference: String(reference), amount: asked, phone, userId: req.user?.id }))) {
+            res.status(200).json({ status: false, message: 'That payment request was already sent. Start a new one.' });
+            return;
+        }
+        const result = await LencoService.chargeMobileMoney(asked, reference, phone, operator, 'zm', lencoSecretKey);
 
         res.status(200).json(result);
     } catch (error: any) {
@@ -398,13 +417,9 @@ export const cancelPayment = async (req: Request, res: Response) => {
 
         console.log(`Lenco payment reference cancelled by user: ${reference}`);
 
-        // Note: For regular sales, we don't store pending references in the DB yet,
-        // so we simply acknowledge the cancellation for the frontend to update its state.
-
-        const lencoSecretKey = await getStoreLencoKey(storeId);
-
-        // Best effort to notify Lenco
-        await LencoService.cancelTransaction(reference, lencoSecretKey);
+        // Best effort to notify Lenco. Without a key there was never a request.
+        const lencoSecretKey = await storeLencoKey(storeId);
+        if (lencoSecretKey) await LencoService.cancelTransaction(reference, lencoSecretKey);
 
         res.status(200).json({
             status: true,

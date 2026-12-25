@@ -36,7 +36,7 @@ try {
 
   // 1. Unpaid credit sale that also uses store credit
   const cart = [{ productId: P('pa'), quantity: 2, price: 10 }];
-  let r = await req('POST', '/sales', { cart, customerId: `c-${RUN}`, storeCreditUsed: 5, discount: 0, paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+  let r = await req('POST', '/sales', { cart, customerId: `c-${RUN}`, storeCreditUsed: 5, discount: 0, paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
   out('G1 unpaid sale + store credit -> status', `${r.s} ${r.d?.message || ''}`);
   r = await req('POST', '/sales', { cart, customerId: `c-${RUN}`, storeCreditUsed: 5, paymentStatus: 'paid', payments: [{ amount: 18.2, method: 'Cash' }] });
   out('   control: paid sale + store credit -> status', r.s);
@@ -86,7 +86,7 @@ try {
 
   // 12. unpaid sale without customer
   const ar0 = await gl('accounts_receivable');
-  r = await req('POST', '/sales', { cart: [{ productId: P('pb'), quantity: 1, price: 7 }], paymentStatus: 'unpaid', amountPaid: 0, payments: [] });
+  r = await req('POST', '/sales', { cart: [{ productId: P('pb'), quantity: 1, price: 7 }], paymentStatus: 'unpaid', dueDate: new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10), amountPaid: 0, payments: [] });
   out('G12 unpaid walk-in sale / AR GL change', `${r.s} / ${((await gl('accounts_receivable')) - ar0).toFixed(2)}`);
 
   // 5. expense then edit it onto a revenue account

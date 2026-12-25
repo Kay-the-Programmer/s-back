@@ -3,6 +3,7 @@ import { forgetDayStartHour } from '../utils/dayStart';
 import express from 'express';
 import db from '../db_client';
 import { auditService } from '../services/audit.service';
+import { roleHasPermission, type Role } from '../auth/rbac';
 import { StoreSettings } from '../types';
 import { toCamelCase } from '../utils/helpers';
 import { isModuleEnabled, MODULES } from '../services/entitlements.service';
@@ -19,6 +20,21 @@ import { resolveSenderIdRequest, sanitizeDisplayName } from '../services/sms-bra
 const withoutRoleReportCards = <T extends Record<string, any>>(row: T) => {
     const { role_report_cards: _withheld, ...rest } = row;
     return rest;
+};
+
+/**
+ * The shop's Lenco SECRET key moves the shop's money. Every cashier reads the
+ * settings, and it used to be in them. Only somebody who may change settings
+ * gets it (their form sends it back on save); a till is told whether automatic
+ * payments will work, which is all it needs.
+ */
+const settingsFor = (role: unknown, row: Record<string, any>) => {
+    const { lenco_secret_key: secret, ...rest } = withoutRoleReportCards(row);
+    return {
+        ...rest,
+        lenco_ready: !!(String(secret || '').trim() && String(row.lenco_public_key || '').trim()),
+        ...(roleHasPermission(role as Role, 'settings:manage') ? { lenco_secret_key: secret } : {}),
+    };
 };
 
 /**
@@ -130,7 +146,7 @@ export const getSettings = async (req: express.Request, res: express.Response) =
                 'SELECT business_types, subscription_plan, subscription_status FROM stores WHERE id = $1',
                 [storeId],
             );
-            return res.status(200).json(toCamelCase(withoutRoleReportCards({
+            return res.status(200).json(toCamelCase(settingsFor(req.user?.role, {
                 ...created,
                 business_types: firstStore.rows[0]?.business_types ?? [],
                 subscription_plan: firstStore.rows[0]?.subscription_plan ?? null,
@@ -138,7 +154,7 @@ export const getSettings = async (req: express.Request, res: express.Response) =
             })));
         }
 
-        res.status(200).json(toCamelCase(withoutRoleReportCards(result.rows[0])));
+        res.status(200).json(toCamelCase(settingsFor(req.user?.role, result.rows[0])));
     } catch (error) {
         console.error("Error fetching settings:", error);
         res.status(500).json({ message: "Error fetching settings" });

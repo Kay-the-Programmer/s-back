@@ -55,7 +55,10 @@ export const managerForPin = async (
     const { rows } = await db.query(
         `SELECT u.id, u.name, u.role, u.manager_pin_hash
            FROM users u
-          WHERE u.current_store_id = $1 AND u.manager_pin_hash IS NOT NULL`,
+          WHERE u.manager_pin_hash IS NOT NULL
+            AND (u.current_store_id = $1
+                 -- An owner looking at another of their shops still answers for this one.
+                 OR u.id = (SELECT owner_id FROM stores WHERE id = $1))`,
         [storeId],
     );
     for (const row of rows) {
@@ -67,6 +70,17 @@ export const managerForPin = async (
         }
     }
     return null;
+};
+
+/** Whether anybody could approve anything here. A new shop starts with limits but no PIN. */
+export const anyManagerPin = async (storeId: string): Promise<boolean> => {
+    const { rows } = await db.query(
+        `SELECT u.role FROM users u
+          WHERE u.manager_pin_hash IS NOT NULL
+            AND (u.current_store_id = $1 OR u.id = (SELECT owner_id FROM stores WHERE id = $1))`,
+        [storeId],
+    );
+    return rows.some((r: any) => roleHasPermission(r.role as Role, 'override:authorize'));
 };
 
 /** Record a manager's decision, good for one use and a few minutes. */

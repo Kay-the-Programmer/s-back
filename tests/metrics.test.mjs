@@ -301,8 +301,10 @@ const run = async () => {
     // Passes on a UTC server either way; run where TZ is ahead of UTC it caught
     // every day drawn under the name of the day before.
     const trend = (await req('GET', '/metrics?keys=revenue_trend&period=week', null, OH)).data?.metrics?.revenue_trend?.series || [];
-    check('the week chart runs Sunday to Saturday under the right names',
-        trend.map(t => t.label).join() === 'Sun,Mon,Tue,Wed,Thu,Fri,Sat'.split(',').slice(0, trend.length).join() && trend.length > 0, trend.map(t => `${t.label} ${t.value}`).join(', '));
+    const lastSeven = Array.from({ length: 7 }, (_, i) => new Date(Date.parse(`${day}T12:00:00Z`) - (6 - i) * 864e5)
+        .toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })).join();
+    check('the week chart is the last 7 days, today last, under the right names',
+        trend.map(t => t.label).join() === lastSeven && trend.length === 7, trend.map(t => `${t.label} ${t.value}`).join(', '));
 
     // Bad input is harmless.
     const unknown = await req('GET', '/metrics?keys=revenue,not_a_metric', null, OH);

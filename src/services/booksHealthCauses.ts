@@ -18,6 +18,8 @@ type Money = (v: number) => string;
  * ways the two drift apart, each one found in the data rather than guessed.
  */
 
+import { localDateOf } from '../utils/businessTime';
+
 export interface HealthCause {
     /** What the record is ("Maize meal 25kg", "Bill INV-104 from Zamsupply"). */
     title: string;
@@ -31,7 +33,8 @@ export interface HealthCause {
 
 const LIMIT = 20;
 const r2 = (n: unknown) => Math.round((Number(n) || 0) * 100) / 100;
-const day = (d: unknown) => (d instanceof Date ? d.toISOString() : String(d || '')).slice(0, 10);
+/** The shop's own day, which is what the journal filters by. */
+const day = (d: unknown) => (d instanceof Date ? localDateOf(d) : String(d || '')).slice(0, 10);
 
 export const productHref = (id: string) => `/inv/items?product=${encodeURIComponent(id)}`;
 export const customerHref = (id: string) => `/crm/customers?customer=${encodeURIComponent(id)}`;

@@ -10,6 +10,7 @@
  *    work, posts it to localhost, and reports back.
  */
 
+import { auditService } from '../services/audit.service';
 import type express from 'express';
 import {
     DEFAULT_RATES, ITEM_CLASS_RE, classifyProducts, getConfig, listProductsForZra,
@@ -20,9 +21,9 @@ import {
 } from '../services/zra/codes';
 import {
     claim, deviceSdcId, fail, noteFollowUpProblem, queueHealth, receiptFor,
-    rejectedFilings, settle,
+    rejectedFilings, settle, ReceiptNumberUsedError,
 } from '../services/zra/bridge';
-import { requeueRejected } from '../services/zra/enqueueSale';
+import { releaseCreditNotes, requeueRejected } from '../services/zra/enqueueSale';
 
 const storeOf = (req: express.Request): string | undefined => req.user?.currentStoreId;
 
@@ -321,10 +322,20 @@ export const reportWork = async (req: express.Request, res: express.Response) =>
         // leaves the shop holding a receipt that is not compliant while this
         // screen says it is — the one failure nobody would go looking for. So
         // it goes back in the queue instead.
-        const stored = data ? await settle(storeId, filingId, data) : false;
+        let stored = false;
+        try {
+            stored = data ? await settle(storeId, filingId, data) : false;
+        } catch (e) {
+            if (!(e instanceof ReceiptNumberUsedError)) throw e;
+            await fail(storeId, filingId, e.message, false);
+            auditService.log(req.user!, 'ZRA Receipt Number Repeated', e.message);
+            return res.json({ status: 'rejected', message: e.message });
+        }
         // Fills in the device ids for a shop that was initialised before they
         // were stored, so its NEXT filing can use the duplicate lookup.
         if (stored) await rememberDeviceIds(storeId, data?.sdcId, data?.mrcNo);
+        // A refund or cancellation that was waiting for this invoice can go now.
+        if (stored) void releaseCreditNotes(storeId, filingId);
         if (!stored) {
             await fail(storeId, filingId, 'ZRA accepted this but returned no receipt number, so the receipt cannot be printed. It will be sent again.', true);
             return res.json({ status: 'pending' });

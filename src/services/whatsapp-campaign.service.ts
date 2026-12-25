@@ -2,6 +2,8 @@ import db from '../db_client';
 import whatsAppService from './whatsapp.service';
 import { MODULES, isModuleEnabled } from './entitlements.service';
 import { generateId } from '../utils/helpers';
+import { OPEN_WINDOW_TAILS, phoneTailSql } from './marketing-consent';
+import { CUSTOMER_FIGURES_SQL } from './customer-figures.service';
 
 /** WhatsApp ships included rather than sold — see whatsapp.controller. */
 const WHATSAPP_FREE = process.env.WHATSAPP_FREE !== 'false';
@@ -22,6 +24,8 @@ interface CampaignRow {
     scheduled_at: string | null; recurrence: string | null;
     trigger_event: string | null; trigger_params: any;
     last_run_at: string | null; next_run_at: string | null; sent_count: number;
+    /** Set while this round still has people left to reach. */
+    round_started_at: string | null;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -39,7 +43,7 @@ const getStoreName = async (storeId: string): Promise<string> => {
 };
 
 /** Store can actually send right now: connected, enabled and entitled. */
-const isStoreSendable = async (storeId: string): Promise<boolean> => {
+export const isStoreSendable = async (storeId: string): Promise<boolean> => {
     const config = await whatsAppService.getStoreConfig(storeId);
     if (!config || !config.is_enabled || !config.access_token || !config.phone_number_id) return false;
     return WHATSAPP_FREE || isModuleEnabled(storeId, MODULES.WHATSAPP_MESSAGING);
@@ -56,116 +60,93 @@ const computeNextRun = (recurrence: string | null, from: Date): Date => {
 };
 
 const PHONE_FILTER = `c.phone IS NOT NULL AND c.phone <> ''`;
+const CONSENT_FILTER = 'c.marketing_opt_in';
+/** Free text only arrives if the customer wrote in the last 24 hours. */
+const WINDOW_FILTER = `${phoneTailSql('c.phone')} IN (${OPEN_WINDOW_TAILS})`;
+
+/** Attempts per customer before a welcome message gives up on them. */
+const MAX_WELCOME_ATTEMPTS = 3;
 
 // ── Audience resolution ───────────────────────────────────────────────────────
 
-/** Segment-based audience for one-off / recurring campaigns. */
-const resolveSegment = async (storeId: string, segment: string, params: any): Promise<AudienceRow[]> => {
-    const p = params || {};
-    if (segment === 'inactive') {
-        const days = num(p.days, 30);
-        const r = await db.query(
-            `SELECT q.id, q.name, q.phone FROM (
-                SELECT c.id, c.name, c.phone, MAX(s."timestamp") AS last_sale
-                FROM customers c LEFT JOIN sales s ON s.customer_id = c.id
-                WHERE c.store_id = $1 AND ${PHONE_FILTER}
-                GROUP BY c.id
-             ) q
-             WHERE q.last_sale IS NULL OR q.last_sale < NOW() - ($2::int * INTERVAL '1 day')`,
-            [storeId, days],
-        );
-        return r.rows;
+/** Who a campaign is FOR, before asking whether we may or can reach them. */
+const audienceConditions = (c: CampaignRow): { where: string[]; params: any[] } => {
+    const where: string[] = [];
+    const params: any[] = [c.store_id];
+    const bind = (v: any) => { params.push(v); return `$${params.length}`; };
+    const ago = (days: number) => `NOW() - (${bind(days)}::int * INTERVAL '1 day')`;
+    const sends = (extra: string) => `SELECT 1 FROM whatsapp_campaign_sends w WHERE w.campaign_id = ${bind(c.id)} AND w.customer_id = c.id AND ${extra}`;
+
+    if (c.type === 'trigger') {
+        const p = c.trigger_params || {};
+        if (c.trigger_event === 'welcome') {
+            where.push(`c.created_at >= ${ago(num(p.days, 7))}`);
+            where.push(`NOT EXISTS (${sends("w.status = 'sent'")})`);
+            // A number that cannot be reached is not retried every hour all week.
+            where.push(`(SELECT COUNT(*) FROM (${sends('TRUE')}) tries) < ${MAX_WELCOME_ATTEMPTS}`);
+        } else if (c.trigger_event === 'winback') {
+            const days = num(p.days, 30);
+            where.push(`f.last_purchase < ${ago(days)}`);
+            where.push(`NOT EXISTS (${sends(`w.sent_at > ${ago(days)}`)})`);
+        } else if (c.trigger_event === 'post_purchase') {
+            where.push(`f.last_purchase >= ${ago(num(p.days, 2))}`);
+            where.push(`NOT EXISTS (${sends('w.sent_at > f.last_purchase')})`);
+        } else {
+            where.push('FALSE');
+        }
+        return { where, params };
     }
-    if (segment === 'new') {
-        const days = num(p.days, 14);
-        const r = await db.query(
-            `SELECT c.id, c.name, c.phone FROM customers c
-             WHERE c.store_id = $1 AND ${PHONE_FILTER} AND c.created_at >= NOW() - ($2::int * INTERVAL '1 day')`,
-            [storeId, days],
-        );
-        return r.rows;
-    }
-    if (segment === 'vip') {
-        const minSpend = num(p.minSpend, 1000);
-        const r = await db.query(
-            `SELECT q.id, q.name, q.phone FROM (
-                SELECT c.id, c.name, c.phone, COALESCE(SUM(s.total), 0) AS spend
-                FROM customers c LEFT JOIN sales s ON s.customer_id = c.id
-                WHERE c.store_id = $1 AND ${PHONE_FILTER}
-                GROUP BY c.id
-             ) q WHERE q.spend >= $2`,
-            [storeId, minSpend],
-        );
-        return r.rows;
-    }
-    // 'all' / 'with_phone'
-    const r = await db.query(
-        `SELECT c.id, c.name, c.phone FROM customers c WHERE c.store_id = $1 AND ${PHONE_FILTER}`,
-        [storeId],
-    );
-    return r.rows;
+
+    const p = c.segment_params || {};
+    if (c.segment === 'inactive') where.push(`(f.last_purchase IS NULL OR f.last_purchase < ${ago(num(p.days, 30))})`);
+    else if (c.segment === 'new') where.push(`c.created_at >= ${ago(num(p.days, 14))}`);
+    else if (c.segment === 'vip') where.push(`COALESCE(f.total_spend, 0) >= ${bind(num(p.minSpend, 1000))}`);
+    // Each person once per round, so the next batch carries on where this one stopped.
+    where.push(`NOT EXISTS (${sends(`w.sent_at >= ${bind(c.round_started_at)}::timestamptz`)})`);
+    return { where, params };
 };
 
-/** Event-based audience for trigger campaigns, with per-customer de-duplication. */
-const resolveTrigger = async (c: CampaignRow): Promise<AudienceRow[]> => {
-    const p = c.trigger_params || {};
-    const storeId = c.store_id;
-    if (c.trigger_event === 'welcome') {
-        const days = num(p.days, 7);
-        const r = await db.query(
-            `SELECT c.id, c.name, c.phone FROM customers c
-             WHERE c.store_id = $1 AND ${PHONE_FILTER} AND c.created_at >= NOW() - ($2::int * INTERVAL '1 day')
-             AND NOT EXISTS (SELECT 1 FROM whatsapp_campaign_sends w WHERE w.campaign_id = $3 AND w.customer_id = c.id AND w.status = 'sent')`,
-            [storeId, days, c.id],
-        );
-        return r.rows;
-    }
-    if (c.trigger_event === 'winback') {
-        const days = num(p.days, 30);
-        const r = await db.query(
-            `SELECT q.id, q.name, q.phone FROM (
-                SELECT c.id, c.name, c.phone, MAX(s."timestamp") AS last_sale
-                FROM customers c JOIN sales s ON s.customer_id = c.id
-                WHERE c.store_id = $1 AND ${PHONE_FILTER}
-                GROUP BY c.id
-             ) q
-             WHERE q.last_sale < NOW() - ($2::int * INTERVAL '1 day')
-             AND NOT EXISTS (SELECT 1 FROM whatsapp_campaign_sends w WHERE w.campaign_id = $3 AND w.customer_id = q.id AND w.sent_at > NOW() - ($2::int * INTERVAL '1 day'))`,
-            [storeId, days, c.id],
-        );
-        return r.rows;
-    }
-    if (c.trigger_event === 'post_purchase') {
-        const days = num(p.days, 2);
-        const r = await db.query(
-            `SELECT q.id, q.name, q.phone FROM (
-                SELECT c.id, c.name, c.phone, MAX(s."timestamp") AS last_sale
-                FROM customers c JOIN sales s ON s.customer_id = c.id
-                WHERE c.store_id = $1 AND ${PHONE_FILTER}
-                GROUP BY c.id
-             ) q
-             WHERE q.last_sale >= NOW() - ($2::int * INTERVAL '1 day')
-             AND NOT EXISTS (SELECT 1 FROM whatsapp_campaign_sends w WHERE w.campaign_id = $3 AND w.customer_id = q.id AND w.sent_at > q.last_sale)`,
-            [storeId, days, c.id],
-        );
-        return r.rows;
-    }
-    return [];
+const audienceSql = (select: string, c: CampaignRow, filters: string[]) => {
+    const { where, params } = audienceConditions(c);
+    const sql = `SELECT ${select}
+           FROM customers c
+           LEFT JOIN (${CUSTOMER_FIGURES_SQL}) f ON f.customer_id = c.id
+          WHERE c.store_id = $1 AND ${[PHONE_FILTER, ...filters, ...where].join(' AND ')}`;
+    return { sql, params };
 };
 
-const resolveAudience = (c: CampaignRow): Promise<AudienceRow[]> =>
-    c.type === 'trigger' ? resolveTrigger(c) : resolveSegment(c.store_id, c.segment, c.segment_params);
+const usesTemplate = (c: CampaignRow) => c.message_mode === 'template' && !!c.template_name;
+
+/** The next batch: people who agreed to offers and whom WhatsApp will deliver to. */
+const resolveAudience = async (c: CampaignRow): Promise<{ batch: AudienceRow[]; more: boolean }> => {
+    const { sql, params } = audienceSql('c.id, c.name, c.phone', c, usesTemplate(c) ? [CONSENT_FILTER] : [CONSENT_FILTER, WINDOW_FILTER]);
+    const r = await db.query(`${sql} ORDER BY c.id LIMIT ${MAX_PER_RUN + 1}`, params);
+    return { batch: r.rows.slice(0, MAX_PER_RUN), more: r.rows.length > MAX_PER_RUN };
+};
+
+/** Who was left out and why, so "0 sent" is never a mystery. */
+const countSkipped = async (c: CampaignRow): Promise<{ noConsent: number; windowClosed: number }> => {
+    const count = async (filters: string[]) => {
+        const { sql, params } = audienceSql('COUNT(*)::int AS n', c, filters);
+        return Number((await db.query(sql, params)).rows[0].n);
+    };
+    return {
+        noConsent: await count([`NOT ${CONSENT_FILTER}`]),
+        windowClosed: usesTemplate(c) ? 0 : await count([CONSENT_FILTER, `NOT (${WINDOW_FILTER})`]),
+    };
+};
 
 // ── Sending ───────────────────────────────────────────────────────────────────
 
-const recordSend = (campaignId: string, storeId: string, customerId: string | null, phone: string, status: string, error: string | null) =>
+const recordSend = (campaignId: string, storeId: string, customerId: string | null, phone: string, status: string, error: string | null, wamid: string | null = null) =>
     db.query(
-        `INSERT INTO whatsapp_campaign_sends (id, campaign_id, store_id, customer_id, phone, status, error)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [generateId('wac'), campaignId, storeId, customerId, phone, status, error],
+        `INSERT INTO whatsapp_campaign_sends (id, campaign_id, store_id, customer_id, phone, status, error, whatsapp_message_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [generateId('wac'), campaignId, storeId, customerId, phone, status, error, wamid],
     ).catch(e => console.warn('[wa-campaign] failed to record send:', e.message));
 
 const sendToCustomer = async (c: CampaignRow, cust: AudienceRow, storeName: string): Promise<boolean> => {
+    let recorded = false;
     try {
         let apiResp: any; let content: string; let type: 'text' | 'template';
         if (c.message_mode === 'template' && c.template_name) {
@@ -179,25 +160,89 @@ const sendToCustomer = async (c: CampaignRow, cust: AudienceRow, storeName: stri
             type = 'text';
         }
         const wamid = apiResp?.messages?.[0]?.id;
+        // Recorded first: once Meta has it, a hitch in filing the thread below
+        // must not make the next batch send it again.
+        await recordSend(c.id, c.store_id, cust.id, cust.phone, 'sent', null, wamid || null);
+        recorded = true;
         const convId = await whatsAppService.getOrCreateConversation(c.store_id, cust.phone, cust.name);
         await whatsAppService.logMessage(convId, c.store_id, 'outbound', type, content, wamid, 'sent', false);
-        await recordSend(c.id, c.store_id, cust.id, cust.phone, 'sent', null);
         return true;
     } catch (e: any) {
+        if (recorded) { console.warn('[wa-campaign] sent, but not filed in the chat:', e?.message); return true; }
         await recordSend(c.id, c.store_id, cust.id, cust.phone, 'failed', (e?.message || 'error').slice(0, 300));
         return false;
     }
 };
 
-/** Send a campaign to its current audience now. Returns counts. */
-const runCampaign = async (c: CampaignRow): Promise<{ sent: number; failed: number }> => {
-    const storeName = await getStoreName(c.store_id);
-    const audience = (await resolveAudience(c)).slice(0, MAX_PER_RUN);
-    let sent = 0, failed = 0;
-    for (const cust of audience) {
-        if (await sendToCustomer(c, cust, storeName)) sent++; else failed++;
+/** Campaigns sending in this process, so a slow batch is not started twice. */
+const running = new Set<string>();
+
+/** `sent_count` is always the count of sends still standing, never a running tally. */
+const SENT_COUNT = `(SELECT COUNT(*) FROM whatsapp_campaign_sends w WHERE w.campaign_id = whatsapp_campaigns.id AND w.status = 'sent')`;
+
+export interface CampaignRunResult { sent: number; failed: number; more: boolean; noConsent: number; windowClosed: number }
+
+/**
+ * Send the next batch, and close the round once everyone has been reached. A
+ * round that is not finished keeps `round_started_at`, and the scheduler picks
+ * it up again on its next tick. Null when a batch is already going out.
+ */
+const runCampaign = async (campaign: CampaignRow): Promise<CampaignRunResult | null> => {
+    if (running.has(campaign.id)) return null;
+    running.add(campaign.id);
+    try {
+        const c = { ...campaign };
+        if (c.type !== 'trigger') {
+            const r = await db.query(
+                `UPDATE whatsapp_campaigns SET round_started_at = COALESCE(round_started_at, NOW()) WHERE id = $1 RETURNING round_started_at::text AS at`,
+                [c.id],
+            );
+            if (r.rowCount === 0) return { sent: 0, failed: 0, more: false, noConsent: 0, windowClosed: 0 };
+            // As text: a JS Date drops the microseconds and would sit just before the round.
+            c.round_started_at = r.rows[0].at;
+        }
+
+        const storeName = await getStoreName(c.store_id);
+        const skipped = await countSkipped(c);
+        const { batch, more } = await resolveAudience(c);
+        let sent = 0, failed = 0;
+        for (const cust of batch) {
+            if (await sendToCustomer(c, cust, storeName)) sent++; else failed++;
+        }
+
+        const done = !more;
+        await db.query(
+            `UPDATE whatsapp_campaigns
+                SET last_run_at = NOW(), updated_at = NOW(), sent_count = ${SENT_COUNT},
+                    round_started_at = CASE WHEN $2 THEN NULL ELSE round_started_at END,
+                    status = CASE WHEN $2 AND type = 'one_off' THEN 'completed' ELSE status END,
+                    next_run_at = CASE WHEN $2 AND type = 'recurring' AND (next_run_at IS NULL OR next_run_at <= NOW())
+                                       THEN $3::timestamptz ELSE next_run_at END
+              WHERE id = $1`,
+            [c.id, done, computeNextRun(c.recurrence, new Date())],
+        );
+        return { sent, failed, more, ...skipped };
+    } finally {
+        running.delete(campaign.id);
     }
-    return { sent, failed };
+};
+
+/**
+ * Meta took the message and later reported it undelivered. Correct the send,
+ * and the campaign's count with it. Never throws: the webhook must answer 200.
+ */
+export const markCampaignSendFailed = async (wamid: string, reason: string): Promise<void> => {
+    if (!wamid) return;
+    try {
+        const r = await db.query(
+            `UPDATE whatsapp_campaign_sends SET status = 'failed', error = $2
+              WHERE whatsapp_message_id = $1 AND status = 'sent' RETURNING campaign_id`,
+            [wamid, reason.slice(0, 300)],
+        );
+        if (r.rowCount) await db.query(`UPDATE whatsapp_campaigns SET sent_count = ${SENT_COUNT} WHERE id = $1`, [r.rows[0].campaign_id]);
+    } catch (e: any) {
+        console.warn('[wa-campaign] could not record a failed delivery:', e.message);
+    }
 };
 
 // ── Scheduler entry point (called from index.ts on an interval) ───────────────
@@ -218,24 +263,16 @@ export const runDueCampaigns = async (): Promise<number> => {
         try {
             let due = false;
             if (c.type === 'one_off' && c.status === 'scheduled') {
-                due = !!c.scheduled_at && new Date(c.scheduled_at).getTime() <= now;
+                due = !!c.round_started_at || (!!c.scheduled_at && new Date(c.scheduled_at).getTime() <= now);
             } else if (c.type === 'recurring' && c.status === 'active') {
-                due = !c.next_run_at || new Date(c.next_run_at).getTime() <= now;
+                due = !!c.round_started_at || !c.next_run_at || new Date(c.next_run_at).getTime() <= now;
             } else if (c.type === 'trigger' && c.status === 'active') {
                 due = !c.last_run_at || (now - new Date(c.last_run_at).getTime()) > TRIGGER_MIN_GAP_MS;
             }
             if (!due) continue;
             if (!(await isStoreSendable(c.store_id))) continue; // not connected/entitled — leave for later
 
-            const { sent } = await runCampaign(c);
-
-            if (c.type === 'one_off') {
-                await db.query(`UPDATE whatsapp_campaigns SET status='completed', last_run_at=NOW(), sent_count=sent_count+$2, updated_at=NOW() WHERE id=$1`, [c.id, sent]);
-            } else if (c.type === 'recurring') {
-                await db.query(`UPDATE whatsapp_campaigns SET last_run_at=NOW(), next_run_at=$2, sent_count=sent_count+$3, updated_at=NOW() WHERE id=$1`, [c.id, computeNextRun(c.recurrence, new Date()), sent]);
-            } else {
-                await db.query(`UPDATE whatsapp_campaigns SET last_run_at=NOW(), sent_count=sent_count+$2, updated_at=NOW() WHERE id=$1`, [c.id, sent]);
-            }
+            if (!(await runCampaign(c))) continue; // still sending from an earlier tick
             processed++;
         } catch (err: any) {
             console.error(`[wa-campaign] run error for ${c.id}:`, err.message);
@@ -299,13 +336,12 @@ export const deleteCampaign = async (storeId: string, id: string): Promise<boole
 };
 
 /** Send a campaign immediately (the "Run now" / "Send now" action). */
-export const runCampaignNow = async (storeId: string, id: string): Promise<{ sent: number; failed: number }> => {
+export const runCampaignNow = async (storeId: string, id: string): Promise<CampaignRunResult> => {
     const r = await db.query('SELECT * FROM whatsapp_campaigns WHERE id=$1 AND store_id=$2', [id, storeId]);
     const c: CampaignRow = r.rows[0];
     if (!c) throw new Error('Campaign not found.');
     if (!(await isStoreSendable(storeId))) throw new Error('WhatsApp isn\'t connected/enabled for this store.');
     const result = await runCampaign(c);
-    const completeOneOff = c.type === 'one_off' ? `, status='completed'` : '';
-    await db.query(`UPDATE whatsapp_campaigns SET last_run_at=NOW(), sent_count=sent_count+$2, updated_at=NOW()${completeOneOff} WHERE id=$1`, [id, result.sent]);
+    if (!result) throw new Error('This campaign is already sending.');
     return result;
 };

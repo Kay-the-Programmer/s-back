@@ -2207,7 +2207,7 @@ async function initializeDatabase() {
                 business_account_id TEXT,
                 webhook_verify_token TEXT NOT NULL,
                 is_enabled BOOLEAN DEFAULT FALSE,
-                auto_reply_enabled BOOLEAN DEFAULT TRUE,
+                auto_reply_enabled BOOLEAN DEFAULT FALSE,
                 business_hours JSONB,
                 away_message TEXT,
                 greeting_message TEXT,

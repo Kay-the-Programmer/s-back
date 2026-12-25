@@ -1,6 +1,8 @@
 import db from '../db_client';
 import { SessionTotals, num } from './cash-math';
 import { isCashMethod, isMoneyMethod } from './payment-methods';
+import { roleHasPermission, Role } from '../auth/rbac';
+import { generateId } from '../utils/helpers';
 
 // The arithmetic lives in ./cash-math, which imports no database. Re-exported
 // here so callers have one place to reach for the till.
@@ -31,6 +33,11 @@ export type { SessionTotals } from './cash-math';
  * that went back to store credit, and not what was settled in replacement
  * goods on an exchange (`exchange_credit_applied`). An "original method"
  * refund pays back each tender in proportion, so only the cash share counts.
+ * Cancelling a paid sale gives its money back the same way, and counts the same.
+ *
+ * Money belongs to the till that handled it: a payment to the one that took
+ * it, a refund or cancellation to the one that paid it out. Never to the till
+ * the sale was first rung up on, which may have closed weeks before.
  */
 export const loadSessionTotals = async (
     sessionId: string,
@@ -44,9 +51,8 @@ export const loadSessionTotals = async (
         db.query(
             `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
                FROM payments p
-               JOIN sales s ON s.transaction_id = p.sale_id
-              WHERE s.cash_session_id = $1
-                AND s.store_id = $2
+              WHERE p.cash_session_id = $1
+                AND p.store_id = $2
               GROUP BY p.method`,
             [sessionId, storeId],
         ),
@@ -57,7 +63,15 @@ export const loadSessionTotals = async (
                        FROM payments p WHERE p.sale_id = r.original_sale_id AND p.store_id = r.store_id) AS pays
                FROM returns r
               WHERE r.cash_session_id = $1
-                AND r.store_id = $2`,
+                AND r.store_id = $2
+             UNION ALL
+             SELECT 'original_method', c.money,
+                    (SELECT json_agg(json_build_object('method', p.method, 'amount', p.amount))
+                       FROM payments p WHERE p.sale_id = c.sale_id AND p.store_id = c.store_id)
+               FROM sale_cancellations c
+              WHERE c.cash_session_id = $1
+                AND c.store_id = $2
+                AND c.money > 0`,
             [sessionId, storeId],
         ),
         db.query(
@@ -114,8 +128,7 @@ export const loadTenderBreakdown = async (
                 COALESCE(SUM(p.amount), 0) AS amount,
                 COUNT(*)                   AS count
            FROM payments p
-           JOIN sales s ON s.transaction_id = p.sale_id
-          WHERE s.cash_session_id = $1 AND s.store_id = $2
+          WHERE p.cash_session_id = $1 AND p.store_id = $2
           GROUP BY p.method
           ORDER BY amount DESC`,
         [sessionId, storeId],
@@ -182,4 +195,43 @@ export const findOpenSessionId = async (
         // fails the sale must still go through, unattributed.
         return null;
     }
+};
+
+/** A shop that opened a till this recently is one that counts its drawers. */
+const USES_TILLS = "INTERVAL '60 days'";
+
+/**
+ * The till a transaction belongs to, opening one if a cashier took cash
+ * without doing so.
+ *
+ * Cash taken with no till open used to belong to nobody: it was in the sales
+ * and in the drawer, and no count at the end of the day ever asked for it.
+ * Refusing the sale is not the answer, as a till that was offline has already
+ * given the goods away, so the server opens the till itself with no float.
+ * The cashier still sees it as not open; when they open it, that is the till
+ * they get, with the cash already taken in it.
+ *
+ * Only in shops that use tills, and never for a manager, who is not counted.
+ */
+export const tillFor = async (
+    storeId: string,
+    user: { id?: string; name?: string; role?: string } | null | undefined,
+    tookCash: boolean,
+): Promise<string | null> => {
+    const open = await findOpenSessionId(storeId, user?.id);
+    if (open || !tookCash || !user?.id || roleHasPermission(user.role as Role, 'cash:manage')) return open;
+    try {
+        await db.query(
+            `INSERT INTO cash_sessions (id, store_id, opened_by, opened_by_id, opened_at, opening_float, status, auto_opened)
+             SELECT $1, $2, $3, $4, NOW(), 0, 'open', TRUE
+              WHERE EXISTS (SELECT 1 FROM cash_sessions
+                             WHERE store_id = $2 AND NOT auto_opened AND opened_at > NOW() - ${USES_TILLS})
+             ON CONFLICT DO NOTHING`,
+            [generateId('TILL'), storeId, user.name || 'Unknown', user.id],
+        );
+    } catch (e: any) {
+        // Bookkeeping never stops a sale.
+        console.error('Could not open a till for a cash sale:', e?.message);
+    }
+    return findOpenSessionId(storeId, user.id);
 };

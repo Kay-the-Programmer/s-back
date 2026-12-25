@@ -76,19 +76,16 @@ const allowedOrigins: (string | RegExp)[] = [
 
 const normalizeOrigin = (o: string) => o.replace(/\/+$/, '').toLowerCase().trim();
 
+const isAllowedOrigin = (origin: string): boolean => allowedOrigins.some((o) => (
+  typeof o === 'string' ? normalizeOrigin(origin) === normalizeOrigin(o) : o.test(origin)
+));
+
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
 
     const normalizedOrigin = normalizeOrigin(origin);
-    const isAllowed = allowedOrigins.some((o) => {
-      if (typeof o === 'string') {
-        return normalizedOrigin === normalizeOrigin(o);
-      }
-      return (o as RegExp).test(origin);
-    });
-
-    if (isAllowed) {
+    if (isAllowedOrigin(origin)) {
       return callback(null, true);
     } else {
       console.error(`❌ CORS Blocked Origin: "${origin}" (Normalized: "${normalizedOrigin}")`);
@@ -105,6 +102,11 @@ const corsOptions: cors.CorsOptions = {
   // every member request from the web menu is blocked by the browser.
   allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-appcheck', 'x-idempotency-key', 'x-member-token', 'x-order-token', 'x-confirm-store', CSRF_HEADER],
   credentials: true,
+  // How long a browser may remember the answer to "may this site call the API?"
+  // Without it the question is asked again seconds later: one extra round trip in
+  // front of nearly every request. Two hours is the most Chrome accepts. It only
+  // saves the asking; origins and credentials are still checked on every request.
+  maxAge: 7200,
 };
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions)); // Handle preflight
@@ -183,18 +185,19 @@ app.use(errorMiddleware);
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
   cors: {
-    origin: '*', // Allow all for now, or use corsOptions if needed
-    methods: ['GET', 'POST']
+    origin: (origin, cb) => cb(null, !origin || isAllowedOrigin(origin)),
+    methods: ['GET', 'POST'],
+    credentials: true,
   }
 });
 // Initialize socket service
-new SocketService(io);
+new SocketService(io, isAllowedOrigin);
 
 import { runRecurringExpenses } from './controllers/recurring-expenses.controller';
 import { notificationSchedulerService } from './services/notification-scheduler.service';
 import { runSubscriptionLifecycle } from './services/subscription-lifecycle.service';
 import { runStaleOrderCleanup } from './services/stale-order.service';
-import { runPlanRenewals } from './services/subscription.service';
+import { runPlanRenewals, confirmPendingSubscriptionPayments } from './services/subscription.service';
 import { ensureCatalogSeeded } from './services/catalog.service';
 import { ensureEmailTemplatesSeeded } from './services/email-template.service';
 
@@ -248,6 +251,12 @@ const startServer = async () => {
     runRenewals();
     setInterval(runRenewals, 12 * 60 * 60 * 1000);
 
+    // A plan paid for after the checkout was closed starts within minutes, not
+    // at the next renewal sweep.
+    setInterval(() => {
+      confirmPendingSubscriptionPayments(6).catch(err => console.error('[subscription] confirm error:', err));
+    }, 10 * 60 * 1000);
+
     // Auto-cancel stale unpaid online orders (pay-on-delivery no-shows) so
     // they release the stock they reserved at checkout. Every 6 hours.
     runStaleOrderCleanup().catch(err => console.error('[stale-orders] Error on startup run:', err));
@@ -281,6 +290,17 @@ const startServer = async () => {
     setInterval(() => {
       runDueCampaigns().catch(err => console.error('[wa-campaign] interval error:', err));
     }, 5 * 60 * 1000);
+
+    // Ask customers for overdue money, for shops that turned it on. Each
+    // customer is claimed once a day, so running often only means running soon.
+    const { runDebtReminders } = await import('./services/debt-reminder.service');
+    const { runFollowUpNotices, runCollectionNotices } = await import('./services/followup-notice.service');
+    setInterval(() => {
+      runDebtReminders().then(n => { if (n) console.log(`[debt-reminders] Sent ${n}`); })
+        .catch(err => console.error('[debt-reminders] interval error:', err));
+      runFollowUpNotices().catch(err => console.error('[follow-ups] interval error:', err));
+      runCollectionNotices().catch(err => console.error('[collections] interval error:', err));
+    }, 15 * 60 * 1000);
 
     // End-of-day owner summary: hourly check, sends once per store per local
     // day after the summary hour (deduped by notification reference_id).

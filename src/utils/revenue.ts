@@ -57,16 +57,21 @@ export const SALE_NET_OF_REFUNDS = (refundedExpr: string) =>
     `${SALE_REVENUE} * ${SURVIVING_FRACTION(refundedExpr)}`;
 
 /**
- * The sale's discount as a factor to apply to its lines: 1 when undiscounted,
- * 0.9 for a 10%-off basket. NULLIF guards a zero subtotal; COALESCE keeps a
- * malformed row contributing its face value rather than NULL (which would
- * silently drop it from a SUM).
+ * What one unit of cart value was worth as revenue: the sale's ex-tax,
+ * after-discount amount over what its lines add up to as entered.
+ *
+ * It is NOT just the discount. In a shop whose prices include tax,
+ * `price_at_sale` is the shelf price (K116) while `subtotal` is ex-tax (K100),
+ * so taking only the discount off reported the VAT as income. The ledger
+ * shares revenue out the same way (accounting.service, discountRatio).
  */
-export const DISCOUNT_FACTOR = `COALESCE(1 - COALESCE(s.discount, 0) / NULLIF(s.subtotal, 0), 1)`;
+export const LINE_SHARE = `COALESCE((s.subtotal - COALESCE(s.discount, 0)) / NULLIF((
+    SELECT SUM(cart.price_at_sale * cart.quantity) FROM sale_items cart
+     WHERE cart.store_id = s.store_id AND cart.sale_id = s.transaction_id), 0), 1)`;
 
 /**
  * Line-level revenue — the per-product and per-category figure. Carries the
- * sale's share of the order discount, so the lines of one sale add back up to
+ * sale's share of the order discount and leaves out included tax, so the lines of one sale add back up to
  * {@link SALE_REVENUE}.
  *
  * GROSS OF RETURNS, on purpose. A refund belongs to the period it happens in,
@@ -76,7 +81,7 @@ export const DISCOUNT_FACTOR = `COALESCE(1 - COALESCE(s.discount, 0) / NULLIF(s.
  * return silently reduced April's figures and a closed month could never be
  * relied on. Returns are reported separately, dated by the return.
  */
-export const LINE_REVENUE = `si.price_at_sale * si.quantity * ${DISCOUNT_FACTOR}`;
+export const LINE_REVENUE = `si.price_at_sale * si.quantity * ${LINE_SHARE}`;
 
 /** Line-level cost of what was sold — matches the COGS convention above. */
 export const LINE_COST = `si.cost_at_sale * si.quantity`;

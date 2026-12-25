@@ -4,7 +4,7 @@ import db from '../db_client';
 import { auditService } from '../services/audit.service';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { isOverrideAction, isValidPin, MIN_PIN_LENGTH } from '../services/override-rules';
-import { grantOverride, loadThresholds, managerForPin } from '../services/override.service';
+import { grantOverride, loadThresholds, managerForPin, anyManagerPin } from '../services/override.service';
 
 /**
  * A manager standing at the till, allowing one thing.
@@ -56,6 +56,12 @@ export const authorizeOverride = async (req: express.Request, res: express.Respo
                 'Override Refused',
                 `${action} — PIN not recognised${maxAmount === null ? '' : ` (amount ${maxAmount})`}`,
             ).catch(() => {});
+            if (!(await anyManagerPin(storeId))) {
+                return res.status(403).json({
+                    message: 'No manager has set an approval PIN yet. The owner can set one under Settings.',
+                    code: 'NO_MANAGER_PIN',
+                });
+            }
             return res.status(403).json({ message: 'That PIN was not recognised.' });
         }
 

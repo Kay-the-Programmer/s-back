@@ -1,14 +1,17 @@
 import { getDayStartHour } from '../utils/dayStart';
-import { consumeFefo } from '../services/inventory-depth.service';
+import { consumeFefo, recordBatchUse } from '../services/inventory-depth.service';
+import crypto from 'crypto';
 import express from 'express';
-import { queueSaleForZra } from '../services/zra/enqueueSale';
+import { queueCancelForZra, queueSaleForZra } from '../services/zra/enqueueSale';
 import type { PoolClient } from 'pg';
 import db from '../db_client';
 import { Sale, Payment } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { kindOf, KIND_ERRORS, sendKindError, KindError } from '../services/itemKind';
 import { auditService } from '../services/audit.service';
-import { findOpenSessionId } from '../services/cash-session.service';
+import { findOpenSessionId, tillFor } from '../services/cash-session.service';
+import { sellerFrom } from '../services/sold-by';
+import { isCashMethod } from '../services/payment-methods';
 import { computeTax, toTaxClass } from '../services/tax';
 import { priceLine } from '../services/wholesale-pricing';
 import { discountPercentOf, requiresOverride } from '../services/override-rules';
@@ -20,12 +23,15 @@ import {
 } from '../services/override.service';
 import { accountingService, sendIfBooksLocked, PostingInputError } from '../services/accounting.service';
 import { notifyStoreOwner, sendTemplatedEmail } from '../services/email-template.service';
-import LencoService from '../services/lenco.service';
-
+import { claimGatewayPayments, sendGatewayError, verifyGatewayPayments } from '../services/gateway-payments';
+import { applyExchangeCredit, ExchangeCreditError } from '../services/exchange-credit';
 import { awardPointsForSale, voidPointsForSale } from '../services/loyalty.service';
 import SocketService from '../services/socket.service';
-import { periodBounds } from '../utils/revenue';
+import { notCancelledFor, periodBounds } from '../utils/revenue';
 import { cancelSaleInTx, CancelRefusedError } from '../services/sale-cancel.service';
+import { addDays, dueDateFrom, owedOnSale, returnedOnAccount } from '../services/receivables';
+import { getSettings as getReminderSettings } from '../services/debt-reminder.service';
+import { localDateOf } from '../utils/businessTime';
 
 export const getSales = async (req: express.Request, res: express.Response) => {
     const { startDate, endDate, customerId, paymentStatus } = req.query as { [key: string]: string };
@@ -41,7 +47,9 @@ export const getSales = async (req: express.Request, res: express.Response) => {
     let baseQuery = `
         FROM sales s
                  LEFT JOIN (
-                     SELECT original_sale_id, SUM(refund_amount) as total_refunded 
+                     SELECT original_sale_id, SUM(refund_amount) as total_refunded,
+                            -- Taken off what they owe rather than paid back (as in saleRemainder).
+                            SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method IN ('on_account', 'accounts_receivable')) as on_account
                      FROM returns 
                      WHERE store_id = $1 
                      GROUP BY original_sale_id
@@ -128,12 +136,13 @@ export const getSales = async (req: express.Request, res: express.Response) => {
                COALESCE(s.customer_details->>'name', cust.name) as "customerName",
                s.total as "originalTotal",
                COALESCE(ret.total_refunded, 0) as "totalRefunded",
+               COALESCE(ret.on_account, 0) as "returnedOnAccount",
                (s.total - COALESCE(ret.total_refunded, 0)) as total,
                (s.amount_paid - COALESCE(ret.total_refunded, 0)) as amount_paid,
                COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'stock', p.stock, 'costPrice', si.cost_at_sale, 'returnedQuantity', si.returned_quantity, 'taxClass', si.tax_class, 'soldAs', si.sold_as)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart,
                COALESCE(json_agg(DISTINCT pay.*) FILTER (WHERE pay.id IS NOT NULL), '[]') as payments
         ${baseQuery}
-        GROUP BY s.transaction_id, ret.total_refunded, cust.name
+        GROUP BY s.transaction_id, ret.total_refunded, ret.on_account, cust.name
         ORDER BY s.timestamp DESC
     `;
 
@@ -179,9 +188,12 @@ export const getSales = async (req: express.Request, res: express.Response) => {
  * controller), so it never depends on client product creation.
  */
 export const createQuickSale = async (req: express.Request, res: express.Response) => {
+    const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
+    // Asked before a connection is held, as for any other sale. It was never
+    // asked at all here, so quick cash sales were missing from the drawer.
+    const cashSessionId = storeId ? await tillFor(storeId, req.user, isCashMethod(req.body?.paymentMethod || 'Cash')) : null;
     const client = await db._pool.connect();
     try {
-        const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
         if (!storeId) return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
 
         const { items, paymentMethod } = req.body as {
@@ -209,17 +221,38 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
             );
             return id;
         };
+        // Something the shop stocks is sold from the till, where its price and
+        // its stock are known. Typed here instead, it left the shelf uncounted
+        // at whatever price was typed. Asked whatever it is called, a sale or a
+        // service: the word was the cashier's own.
+        const typed = items.map(it => String(it?.name || '').trim().replace(/\s+/g, ' ').toLowerCase()).filter(Boolean);
+        const known = await client.query(
+            `SELECT name FROM products
+              WHERE store_id = $1 AND status <> 'archived' AND sku NOT IN ('HUSTLE-QUICK', 'HUSTLE-SVC')
+                AND (LOWER(REGEXP_REPLACE(TRIM(name), '\\s+', ' ', 'g')) = ANY($2::text[])
+                     OR LOWER(sku) = ANY($2::text[]) OR LOWER(COALESCE(barcode, '')) = ANY($2::text[]))
+              LIMIT 1`,
+            [storeId, typed],
+        );
+        if (known.rows[0]) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                message: `${known.rows[0].name} is in your product list. Sell it from the till, so its price and stock are right.`,
+                code: 'IN_CATALOGUE',
+            });
+        }
+
         const saleProductId = await ensureProduct('HUSTLE-QUICK', 'Quick Sale');
         const serviceProductId = await ensureProduct('HUSTLE-SVC', 'Quick Service');
 
         const total = items.reduce((a, it) => a + (Number(it.amount) || 0) * (it.quantity || 1), 0);
-        const transactionId = generateId('SALE');
+        const transactionId = mintedSaleId(req, 'SALE');
         const timestamp = new Date().toISOString();
 
         await client.query(
-            `INSERT INTO sales(transaction_id, "timestamp", customer_id, total, subtotal, tax, discount, store_credit_used, payment_status, amount_paid, due_date, refund_status, store_id, attended_by, attended_by_id)
-             VALUES ($1, $2, NULL, $3, $3, 0, 0, 0, 'paid', $3, NULL, 'none', $4, $5, $6)`,
-            [transactionId, timestamp, total, storeId, req.user?.name || null, req.user?.id || null]
+            `INSERT INTO sales(transaction_id, "timestamp", customer_id, total, subtotal, tax, discount, store_credit_used, payment_status, amount_paid, due_date, refund_status, store_id, attended_by, attended_by_id, cash_session_id)
+             VALUES ($1, $2, NULL, $3, $3, 0, 0, 0, 'paid', $3, NULL, 'none', $4, $5, $6, $7)`,
+            [transactionId, timestamp, total, storeId, req.user?.name || null, req.user?.id || null, cashSessionId]
         );
 
         const cart: any[] = [];
@@ -236,8 +269,8 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
 
         const payId = generateId('pay');
         await client.query(
-            'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, NULL, $6)',
-            [payId, transactionId, timestamp, total, paymentMethod || 'Cash', storeId]
+            'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id, cash_session_id) VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)',
+            [payId, transactionId, timestamp, total, paymentMethod || 'Cash', storeId, cashSessionId]
         );
 
         // Posted in the same transaction, and a failure fails the sale. This
@@ -248,9 +281,11 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
             client, storeId
         );
 
-        try { await auditService.log(req.user!, 'Quick Sale', `Transaction ID: ${transactionId}, Total: ${Number(total).toFixed(2)}`, client); } catch { /* non-fatal */ }
+        try { await auditService.log(req.user!, 'Quick Sale', `Transaction ID: ${transactionId}, Total: ${Number(total).toFixed(2)} (${items.map(it => `${it.quantity || 1} x ${String(it.name || 'item').slice(0, 60)} at ${Number(it.amount).toFixed(2)}`).join(', ').slice(0, 500)})`, client); } catch { /* non-fatal */ }
 
         await client.query('COMMIT');
+        // A quick sale owes ZRA an invoice like any other.
+        void queueSaleForZra(storeId, transactionId);
 
         res.status(201).json({
             transactionId, timestamp, total, subtotal: total, tax: 0, discount: 0,
@@ -259,6 +294,9 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
         });
     } catch (error: any) {
         try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+        if (alreadyRecorded(error)) {
+            return res.status(409).json({ message: 'This sale has already been recorded — it was not rung up twice.', code: 'ALREADY_RECORDED' });
+        }
         if (sendIfBooksLocked(res, error)) return;
         console.error('Quick sale error:', error);
         res.status(500).json({ message: 'Failed to record quick sale' });
@@ -268,6 +306,31 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * An id for a sale whose till did not send one.
+ *
+ * Made from the request's retry key when it has one, so the same request sent
+ * twice makes the same id and the database itself refuses the second sale,
+ * even if the first reply was never saved.
+ */
+const mintedSaleId = (req: express.Request, prefix: 'SALE' | 'INV'): string => {
+    const key = (req as any).idempotencyKey as string | undefined;
+    return key
+        ? `${prefix}-${crypto.createHash('sha256').update(`${req.user?.currentStoreId} ${key}`).digest('hex').slice(0, 20)}`
+        : generateId(prefix);
+};
+const alreadyRecorded = (e: any): boolean => e?.code === '23505' && String(e?.constraint || '').startsWith('sales_');
+
+/** Store credit the till counted on has been spent somewhere else meanwhile. */
+class CreditSpentError extends Error {}
+const CREDIT_SPENT = 'The customer no longer has that much store credit. Check their balance, then take the rest another way.';
+
+/** Newer than this, the customer is still at the counter. */
+const LIVE_SALE_MS = 5 * 60 * 1000;
+
+/** How long a cashier's sale may wait for a connection before a manager has to send it. */
+const CASHIER_BACKDATE_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
  * The tax class of every product in a cart, read from the catalogue.
@@ -304,7 +367,7 @@ const markdownBelowCatalogue = async (cart: any[], storeId: string, customerId?:
     if (!ids.length) return 0;
     const [{ rows }, terms] = await Promise.all([
         db.query(
-            'SELECT id, price, variants, wholesale_price, price_tiers, sell_packs FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
+            'SELECT id, price, wholesale_price, price_tiers, sell_packs FROM products WHERE store_id = $1 AND id = ANY($2::text[])',
             [storeId, ids],
         ),
         db.query(
@@ -325,9 +388,10 @@ const markdownBelowCatalogue = async (cart: any[], storeId: string, customerId?:
                 wholesalePrice: r.wholesale_price, priceTiers: r.price_tiers, sellPacks: r.sell_packs,
             }, units.get(String(r.id)), buyer).unitPrice);
         }
-        let variants: any = r.variants;
-        if (typeof variants === 'string') { try { variants = JSON.parse(variants); } catch { variants = null; } }
-        if (Array.isArray(variants)) for (const v of variants) { const vp = Number(v?.price); if (Number.isFinite(vp) && vp > 0) candidates.push(vp); }
+        // Prices inside the old `variants` list are not offers: no till sells
+        // from it, and nothing on the line says which size was picked, so a
+        // large could be rung up at the small one's price. Sizes sold today
+        // are products of their own, each with its own price.
         const valid = candidates.filter(n => Number.isFinite(n) && n >= 0);
         if (valid.length) floor.set(String(r.id), Math.min(...valid));
     }
@@ -392,7 +456,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
     const clientTxId = typeof saleData.transactionId === 'string' ? saleData.transactionId.trim() : '';
     const transactionId = /^(?!temp_)[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/.test(clientTxId)
         ? clientTxId
-        : generateId(saleData.paymentStatus === 'unpaid' ? 'INV' : 'SALE');
+        : mintedSaleId(req, saleData.paymentStatus === 'unpaid' ? 'INV' : 'SALE');
     // Offline sales sync hours or days after the fact, and a store moving off
     // paper books enters months of history by hand; reports must attribute both
     // to when the sale happened, not when it was typed. Client timestamps are
@@ -413,6 +477,25 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
+    // Already here? Say so before anything else is checked. Its store credit
+    // and its payment have been spent, by this very sale, and refusing a retry
+    // for that would leave a recorded sale looking lost on the till.
+    if ((await db.query('SELECT 1 FROM sales WHERE transaction_id = $1', [transactionId])).rowCount) {
+        return res.status(409).json({ message: 'This sale has already been recorded — it was not rung up twice.', transactionId, code: 'ALREADY_RECORDED' });
+    }
+
+    // Typing up old paper books is an owner's job. A cashier's sales arrive
+    // late only because the till was offline, so theirs may be days old and
+    // not years: a sale dated far back drops out of today's figures, which is
+    // a way to hide one.
+    const ageMs = nowMs - Date.parse(timestamp);
+    if (ageMs > CASHIER_BACKDATE_MS && !canSelfAuthorize(req.user?.role)) {
+        return res.status(403).json({
+            message: 'Only a manager can record a sale from more than 14 days ago. Ask them to sign in and send it.',
+            code: 'BACKDATE_NEEDS_MANAGER',
+        });
+    }
+
     if (!Array.isArray(saleData.cart) || saleData.cart.length === 0) {
         return res.status(400).json({ message: 'Cart is empty.' });
     }
@@ -431,6 +514,18 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             return res.status(400).json({ message: 'A price cannot be negative.' });
         }
     }
+
+    // What was handed over, as real amounts. Zero lines say nothing (a sale
+    // covered by store credit sends one) and are dropped.
+    const sent = (Array.isArray(payments) ? payments : []).map(p => ({ ...p, amount: round2(Number(p?.amount)) }));
+    if (sent.some(p => !Number.isFinite(p.amount) || p.amount < 0)) {
+        return res.status(400).json({ message: 'A payment cannot be a negative amount.' });
+    }
+    if (sent.some(p => String(p.method || '').toLowerCase() === 'store_credit')) {
+        return res.status(400).json({ message: 'Take store credit off the total rather than adding it as a payment.' });
+    }
+    const tenders = sent.filter(p => p.amount > 0);
+    const received = round2(tenders.reduce((a, p) => a + p.amount, 0));
 
     // What each line IS decides whether it may be sold here at all.
     try {
@@ -459,6 +554,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // these are independent lookups, and a till waits on the slowest of
         // them rather than on all of them one after another.
         let storeCreditUsed = round2(Math.max(Number(saleData.storeCreditUsed) || 0, 0));
+        const creditAsked = storeCreditUsed;
         if (storeCreditUsed > 0 && !saleData.customerId) storeCreditUsed = 0;
         const [custRes, markdown, settingsRes, classes] = await Promise.all([
             storeCreditUsed > 0
@@ -471,6 +567,13 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         if (custRes) {
             const available = custRes.rowCount ? Math.max(0, Number(custRes.rows[0].store_credit) || 0) : 0;
             storeCreditUsed = round2(Math.min(storeCreditUsed, available));
+        }
+        // The customer is still standing there: say so. A sale arriving late
+        // from an offline till has already happened, so what the credit no
+        // longer covers is owed instead (see `paymentStatus` below).
+        const creditShort = round2(creditAsked - storeCreditUsed) > 0.005;
+        if (creditShort && ageMs < LIVE_SALE_MS) {
+            return res.status(400).json({ message: CREDIT_SPENT, code: 'STORE_CREDIT_CHANGED' });
         }
 
         // A discount past the store's limit is a manager's decision, not the
@@ -570,10 +673,29 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
         const total = round2(netSubtotal - netDiscount + tax - storeCreditUsed);
 
-        const paymentStatus: Sale['paymentStatus'] = saleData.paymentStatus || 'paid';
-        const amountPaid = paymentStatus === 'paid'
-            ? total
-            : round2(Math.min(Math.max(Number(saleData.amountPaid) || 0, 0), total));
+        // "Paid" has to be backed by payments that add up to it. The word alone
+        // used to be enough, so a sale could be marked paid with no money and
+        // no record of how. Where the server corrected the till's tax, the
+        // customer paid what they were quoted; that may fall short by the tax
+        // and no further.
+        let paymentStatus: Sale['paymentStatus'] = saleData.paymentStatus || 'paid';
+        const quoted = trustClient ? total : round2(Math.min(total, cartSubtotal - discount - storeCreditUsed));
+        let amountPaid: number;
+        if (paymentStatus === 'paid' && creditShort && received < total - 0.05) {
+            amountPaid = received;
+            paymentStatus = received > 0 ? 'partially_paid' : 'unpaid';
+        } else {
+            amountPaid = paymentStatus === 'paid'
+                ? total
+                : round2(Math.min(Math.max(Number(saleData.amountPaid) || 0, 0), total));
+            if (received < (paymentStatus === 'paid' ? quoted : amountPaid) - 0.05) {
+                return res.status(400).json({
+                    message: `This sale says ${amountPaid.toFixed(2)} was paid, but the payments on it come to ${received.toFixed(2)}. Choose how it was paid and try again.`,
+                    code: 'PAYMENT_MISSING',
+                });
+            }
+        }
+        saleData.paymentStatus = paymentStatus;
 
         // Money left owing must be owed BY someone. A walk-in sale on credit
         // put the balance in Accounts Receivable with no customer behind it,
@@ -584,6 +706,21 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         if (amountPaid < total - 0.005 && !saleData.customerId && !hasPhone) {
             return res.status(400).json({ message: 'Choose the customer this sale is owed by, or take full payment.', code: 'CUSTOMER_REQUIRED' });
         }
+
+        // And owed BY A DAY: without one nobody knows when to ask. The person
+        // at the counter is told to choose. A sale arriving late from an
+        // offline till has already happened, so it gets the shop's usual terms
+        // rather than being lost.
+        let dueDate: string | null = null;
+        if (amountPaid < total - 0.005) {
+            const soldOn = localDateOf(timestamp);
+            dueDate = dueDateFrom(saleData.dueDate, soldOn);
+            if (!dueDate && ageMs < LIVE_SALE_MS) {
+                return res.status(400).json({ message: 'Choose the date the customer will pay by. It cannot be before the sale.', code: 'DUE_DATE_REQUIRED' });
+            }
+            dueDate ??= addDays(soldOn, (await getReminderSettings(storeId)).termsDays);
+        }
+        saleData.dueDate = dueDate ?? undefined;
 
         // Overwrite the client-sent figures with the authoritative ones so every
         // downstream consumer (accounting, customer balance, response) agrees.
@@ -602,16 +739,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // transaction, every row this sale had locked (the products, the
         // customer) stayed locked for as long as Lenco took to answer, and
         // every other till selling those products queued behind it.
-        for (const payment of payments || []) {
-            if (String(payment.method || '').toLowerCase().includes('lenco') && payment.reference?.startsWith('ref-')) {
-                const verification = await LencoService.verifyTransaction(payment.reference).catch((err: any) => {
-                    throw new Error(`Payment verification failed: ${err.message}`);
-                });
-                if (!verification.status || verification.data.status !== 'successful') {
-                    throw new Error(`Payment verification failed: Lenco verification failed for ${payment.reference}`);
-                }
-            }
-        }
+        const gatewayUses = await verifyGatewayPayments(storeId, tenders, transactionId);
 
         // Which till this went through, resolved here rather than sent by the
         // client. An offline web till and the desktop app both post sales that
@@ -619,7 +747,10 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // land in the cashier's open session without either having to change.
         // Asked before the transaction: inside it, the question needed a second
         // connection while holding the first.
-        const cashSessionId = await findOpenSessionId(storeId, req.user?.id);
+        // A sale that waited offline belongs to the cashier who made it, not
+        // to whoever was signed in when it went out.
+        const seller = await sellerFrom((req.body as any).soldBy, storeId) ?? req.user!;
+        const cashSessionId = await tillFor(storeId, seller, tenders.some(t => t.amount > 0 && isCashMethod(t.method)));
 
         client = await db._pool.connect();
         await client.query('BEGIN');
@@ -672,8 +803,8 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
         // Cashier attribution ("Attended by" on receipts) — stamped from the
         // authenticated user, never trusted from the client payload.
-        const attendedBy = req.user?.name || null;
-        const attendedById = req.user?.id || null;
+        const attendedBy = seller?.name || null;
+        const attendedById = seller?.id || null;
 
         const saleQuery = `
             INSERT INTO sales(transaction_id, "timestamp", customer_id, total, subtotal, tax, discount, store_credit_used, payment_status, amount_paid, due_date, refund_status, store_id, attended_by, attended_by_id, cash_session_id, tax_breakdown, tab_label)
@@ -691,7 +822,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             // a tax-inclusive shop could not record a discounted sale at all.
             // Every other field here is already the authoritative one; this
             // was the one that was not.
-            netDiscount, storeCreditUsed, paymentStatus, amountPaid, saleData.dueDate, 'none', storeId,
+            netDiscount, storeCreditUsed, paymentStatus, amountPaid, dueDate, 'none', storeId,
             attendedBy, attendedById, cashSessionId,
             taxBreakdown === null ? null : JSON.stringify(taxBreakdown),
             // Which bill this came off ("Table 4"), frozen onto the sale so the
@@ -801,21 +932,22 @@ export const createSale = async (req: express.Request, res: express.Response) =>
                 [storeId, stockIds],
             );
             for (const id of batched.rows.map((r: any) => String(r.product_id)).sort()) {
-                await consumeFefo(client, storeId, id, qtyByProduct.get(id)!);
+                const taken = await consumeFefo(client, storeId, id, qtyByProduct.get(id)!);
+                await recordBatchUse(client, storeId, transactionId, id, taken);
             }
         }
 
         const finalPayments = [] as any[];
-        if (payments) {
-            for (const payment of payments) {
-                // (Lenco references were verified before the transaction opened.)
-                const paymentId = generateId('pay');
-                const pResult = await client.query(
-                    'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
-                    [paymentId, transactionId, timestamp, payment.amount, payment.method, payment.reference, storeId]
-                );
-                finalPayments.push(pResult.rows[0]);
-            }
+        // Checked with Lenco before the transaction opened; spent here.
+        await claimGatewayPayments(client, storeId, transactionId, gatewayUses);
+        for (const payment of tenders) {
+            await applyExchangeCredit(client, storeId, payment);
+            const paymentId = generateId('pay');
+            const pResult = await client.query(
+                'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id, cash_session_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+                [paymentId, transactionId, timestamp, payment.amount, payment.method, payment.reference, storeId, cashSessionId]
+            );
+            finalPayments.push(pResult.rows[0]);
         }
 
         if (saleData.customerId) {
@@ -823,8 +955,14 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             const updates: string[] = [];
             const params: any[] = [];
             if (saleData.storeCreditUsed && saleData.storeCreditUsed > 0) {
-                params.push(saleData.storeCreditUsed);
-                updates.push(`store_credit = store_credit - $${params.length}`);
+                // Taken only if it is still there. Two tills could each read
+                // the same balance and both spend it, leaving it below zero.
+                const spent = await client.query(
+                    `UPDATE customers SET store_credit = store_credit - $1
+                      WHERE id = $2 AND store_id = $3 AND store_credit >= $1 - 0.005 RETURNING id`,
+                    [saleData.storeCreditUsed, saleData.customerId, storeId],
+                );
+                if (!spent.rowCount) throw new CreditSpentError(CREDIT_SPENT);
             }
             if (saleData.paymentStatus !== 'paid') {
                 const amountPaid = Number(saleData.amountPaid || 0);
@@ -842,7 +980,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             }
         }
 
-        await auditService.log(req.user!, 'Sale Created', `Transaction ID: ${transactionId}, Total: ${Number(saleData.total).toFixed(2)}`, client);
+        await auditService.log(req.user!, 'Sale Created', `Transaction ID: ${transactionId}, Total: ${Number(saleData.total).toFixed(2)}${ageMs > 24 * 60 * 60 * 1000 ? `, dated ${timestamp.slice(0, 10)}` : ''}${seller.id !== req.user?.id ? `, rung up by ${seller.name}` : ''}`, client);
         await accountingService.recordSale(toCamelCase({ ...newSale, cart: saleData.cart }), client, storeId);
 
         // Loyalty points are earned here, at the rate in force right now, so a
@@ -879,7 +1017,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
 
         // Broadcast to store room for real-time updates (in-process, instant).
         try {
-            SocketService.getInstance().emitToStore(storeId, 'new_sale', saleResponse);
+            SocketService.getInstance()?.emitToStore(storeId, 'new_sale', saleResponse);
         } catch (socketError) {
             console.error('Failed to broadcast new sale via socket:', socketError);
         }
@@ -952,8 +1090,17 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // A client-supplied transactionId that already exists means this sale
         // was already recorded (e.g. a retry whose idempotency cache expired) —
         // signal "already there" rather than a retryable server failure.
-        if (error?.code === '23505' && String(error?.constraint || '').startsWith('sales_')) {
+        if (alreadyRecorded(error)) {
             return res.status(409).json({ message: 'This sale has already been recorded — it was not rung up twice.', transactionId, code: 'ALREADY_RECORDED' });
+        }
+        if (sendGatewayError(res, error)) return;
+        // Both are worth another try from an offline queue: the balance is read
+        // again, and the return an exchange belongs to may be right behind it.
+        if (error instanceof CreditSpentError) {
+            return res.status(ageMs < LIVE_SALE_MS ? 400 : 503).json({ message: error.message, code: 'STORE_CREDIT_CHANGED' });
+        }
+        if (error instanceof ExchangeCreditError) {
+            return res.status(503).json({ message: error.message, code: 'EXCHANGE_CREDIT_UNMATCHED' });
         }
         if (sendIfBooksLocked(res, error)) return;
         console.error('Error creating sale:', error);
@@ -976,7 +1123,7 @@ export const applyInvoicePayment = async (
     client: any,
     storeId: string,
     sale: any,
-    payment: { amount: number; date: string; method?: string; reference?: string },
+    payment: { amount: number; date: string; method?: string; reference?: string; cashSessionId?: string | null },
     user: any,
 ) => {
     // Paying with store credit spends the customer's store credit — the
@@ -996,13 +1143,16 @@ export const applyInvoicePayment = async (
         payment = { ...payment, method: 'store_credit' };
     }
 
-    const totalCents = Math.round(Number(sale.total) * 100);
     const newAmountPaid = Math.round((Number(sale.amount_paid) + Number(payment.amount)) * 100) / 100;
-    const newPaymentStatus = Math.round(newAmountPaid * 100) >= totalCents ? 'paid' : 'partially_paid';
+    // Settled once nothing is owed, counting goods returned on account. By the
+    // original total, an invoice with a return on it could never be finished.
+    const returned = await returnedOnAccount(client, storeId, [sale.transaction_id]);
+    const newPaymentStatus = owedOnSale({ ...sale, amount_paid: newAmountPaid }, returned) <= 0 ? 'paid' : 'partially_paid';
 
     await client.query(
-        'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [generateId('pay'), sale.transaction_id, payment.date, payment.amount, payment.method, payment.reference, storeId]
+        // The till that TOOK the money, which is rarely the one that made the sale.
+        'INSERT INTO payments(id, sale_id, date, amount, method, reference, store_id, cash_session_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [generateId('pay'), sale.transaction_id, payment.date, payment.amount, payment.method, payment.reference, storeId, payment.cashSessionId ?? null]
     );
     const updated = await client.query(
         'UPDATE sales SET amount_paid = $1, payment_status = $2 WHERE transaction_id = $3 AND store_id = $4 RETURNING *',
@@ -1020,12 +1170,34 @@ export const applyInvoicePayment = async (
 };
 
 /**
+ * What a payment on an invoice needs before its transaction opens: the till
+ * taking it, and Lenco's word if it was an automatic payment. Null once it has
+ * answered the request itself.
+ */
+const checkInvoicePayment = async (
+    req: express.Request, res: express.Response, storeId: string, amount: number, reference: unknown, method: unknown,
+) => {
+    try {
+        const gatewayUses = await verifyGatewayPayments(storeId, [{ amount, reference: reference as string }]);
+        return { gatewayUses, cashSessionId: await tillFor(storeId, req.user, isCashMethod(method as string)) };
+    } catch (e) {
+        if (sendGatewayError(res, e)) return null;
+        console.error('Could not check a payment:', e);
+        res.status(500).json({ message: 'Failed to record payment' });
+        return null;
+    }
+};
+
+/**
  * A customer pays an amount toward everything they owe; it settles their
  * oldest invoices first (earliest due date, then earliest sale).
  *
  * Before this, a customer with five open invoices paying one lump sum meant
  * five separate "Record payment" rounds with the money split by hand.
  * All-or-nothing: one transaction, every invoice locked while it is applied.
+ *
+ * `saleIds` limits it to those invoices: what the cashier was shown is what the
+ * money settles, even if another sale was added meanwhile.
  */
 export const receiveCustomerPayment = async (req: express.Request, res: express.Response) => {
     const { id: customerId } = req.params;
@@ -1033,10 +1205,15 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
     const date = req.body?.date || new Date().toISOString();
     const method = req.body?.method;
     const reference = req.body?.reference;
+    const saleIds = Array.isArray(req.body?.saleIds) && req.body.saleIds.length ? req.body.saleIds.map(String) : null;
     if (!(amount > 0)) return res.status(400).json({ message: 'A payment amount greater than zero is required.' });
 
     const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
     if (!storeId) return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
+
+    const checked = await checkInvoicePayment(req, res, storeId, amount, reference, method);
+    if (!checked) return;
+    const { cashSessionId, gatewayUses } = checked;
 
     const client = await db._pool.connect();
     try {
@@ -1050,11 +1227,14 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
             `SELECT * FROM sales
               WHERE customer_id = $1 AND store_id = $2 AND payment_status <> 'paid'
                 AND total - amount_paid > 0.004
+                AND ${notCancelledFor('')}
+                AND ($3::text[] IS NULL OR transaction_id = ANY($3))
               ORDER BY due_date NULLS LAST, "timestamp"
               FOR UPDATE`,
-            [customerId, storeId],
+            [customerId, storeId, saleIds],
         );
-        const owed = Math.round(open.rows.reduce((a: number, s: any) => a + (Number(s.total) - Number(s.amount_paid)), 0) * 100) / 100;
+        const returned = await returnedOnAccount(client, storeId, open.rows.map((s: any) => s.transaction_id));
+        const owed = Math.round(open.rows.reduce((a: number, s: any) => a + owedOnSale(s, returned), 0) * 100) / 100;
         if (owed <= 0) {
             await client.query('ROLLBACK');
             return res.status(400).json({ message: `${cust.rows[0].name} has no unpaid invoices.` });
@@ -1068,18 +1248,21 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
         const applied: { saleId: string; amount: number; fullyPaid: boolean }[] = [];
         for (const sale of open.rows) {
             if (left <= 0.004) break;
-            const due = Math.round((Number(sale.total) - Number(sale.amount_paid)) * 100) / 100;
+            const due = owedOnSale(sale, returned);
             const take = Math.min(due, Math.round(left * 100) / 100);
             if (take <= 0) continue;
-            const updated = await applyInvoicePayment(client, storeId, sale, { amount: take, date, method, reference }, req.user!);
+            const updated = await applyInvoicePayment(client, storeId, sale, { amount: take, date, method, reference, cashSessionId }, req.user!);
             applied.push({ saleId: sale.transaction_id, amount: take, fullyPaid: updated.payment_status === 'paid' });
             left = Math.round((left - take) * 100) / 100;
         }
 
+        // One payment, however many invoices it settles.
+        await claimGatewayPayments(client, storeId, applied[0].saleId, gatewayUses);
         await client.query('COMMIT');
         res.status(200).json({ applied, remainingOwed: Math.round((owed - amount) * 100) / 100 });
     } catch (error: any) {
         await client.query('ROLLBACK');
+        if (sendGatewayError(res, error)) return;
         console.error('Error receiving customer payment:', error);
         if (sendIfBooksLocked(res, error)) return;
         if (error instanceof PostingInputError) return res.status(400).json({ message: error.message });
@@ -1110,6 +1293,9 @@ export const recordPayment = async (req: express.Request, res: express.Response)
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
+    const checked = await checkInvoicePayment(req, res, storeId, Number(paymentData.amount), paymentData.reference, paymentData.method);
+    if (!checked) return;
+
     const client = await db._pool.connect();
     try {
         await client.query('BEGIN');
@@ -1122,10 +1308,12 @@ export const recordPayment = async (req: express.Request, res: express.Response)
             return res.status(404).json({ message: 'Sale not found' });
         }
         const sale = saleResult.rows[0];
+        if (sale.fulfillment_status === 'cancelled') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ message: 'This sale was cancelled, so nothing is owed on it.' });
+        }
 
-        const totalCents = Math.round(sale.total * 100);
-        const alreadyPaidCents = Math.round(sale.amount_paid * 100);
-        const remainingCents = Math.max(0, totalCents - alreadyPaidCents);
+        const remainingCents = Math.round(owedOnSale(sale, await returnedOnAccount(client, storeId, [id])) * 100);
         const paymentCents = Math.round(paymentData.amount * 100);
 
         // Block payments when invoice is already fully paid
@@ -1144,13 +1332,16 @@ export const recordPayment = async (req: express.Request, res: express.Response)
             date: paymentData.date,
             method: paymentData.method,
             reference: paymentData.reference,
+            cashSessionId: checked.cashSessionId,
         }, req.user!);
+        await claimGatewayPayments(client, storeId, id, checked.gatewayUses);
 
         await client.query('COMMIT');
         res.status(200).json(toCamelCase(updatedSale));
 
     } catch (error: any) {
         await client.query('ROLLBACK');
+        if (sendGatewayError(res, error)) return;
         console.error('Error recording payment:', error);
         if (sendIfBooksLocked(res, error)) return;
         if (error instanceof PostingInputError) return res.status(400).json({ message: error.message });
@@ -1252,7 +1443,10 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
         );
 
         await client.query(
-            'UPDATE sales SET "timestamp" = $1 WHERE transaction_id = $2 AND store_id = $3',
+            // A due date can never be before the sale it belongs to.
+            `UPDATE sales SET "timestamp" = $1,
+                    due_date = CASE WHEN due_date < DATE($1::timestamptz) THEN DATE($1::timestamptz) ELSE due_date END
+              WHERE transaction_id = $2 AND store_id = $3`,
             [nextTimestamp, id, storeId],
         );
 
@@ -1280,6 +1474,52 @@ export const updateSaleDate = async (req: express.Request, res: express.Response
     }
 };
 
+class CancelApprovalError extends Error {
+    constructor(message: string, public amount: number) { super(message); }
+}
+
+/**
+ * Cancelling a sale that was paid for hands the money back, so it answers to
+ * the same limit as a refund. It used to be the way round it: a refund the
+ * till refused went through at once as a cancel.
+ *
+ * What counts is what the cancel gives up: money and store credit returned,
+ * and a debt written off on goods that already left. An online order nobody has
+ * paid for or collected gives up nothing, so staff can still clear those.
+ */
+const approveCancelRefund = async (client: PoolClient, req: express.Request, storeId: string, id: string) => {
+    if (canSelfAuthorize(req.user?.role)) return;
+    const sale = (await client.query(
+        'SELECT fulfillment_status, refund_status FROM sales WHERE transaction_id = $1 AND store_id = $2 FOR UPDATE',
+        [id, storeId],
+    )).rows[0];
+    // Missing, cancelled or fully returned: cancelSaleInTx explains each.
+    if (!sale || sale.fulfillment_status === 'cancelled' || sale.refund_status === 'returned') return;
+
+    const left = await accountingService.saleRemainder(id, storeId, client);
+    const goodsLeft = !['pending', 'accepted'].includes(sale.fulfillment_status);
+    const amount = round2(left.money + left.storeCredit + (goodsLeft ? left.ar : 0));
+    // With what returns on this sale already gave back unapproved, so the last
+    // part of a split refund cannot go out as a cancel.
+    const before = (await client.query(
+        'SELECT COALESCE(SUM(refund_amount), 0) AS n FROM returns WHERE original_sale_id = $1 AND store_id = $2 AND approved_by IS NULL',
+        [id, storeId],
+    )).rows[0];
+    if (amount <= 0 || !requiresOverride('refund', round2(amount + Number(before.n)), await loadThresholds(storeId))) return;
+    try {
+        const { authorizedBy } = await consumeOverride({
+            overrideId: req.body?.overrideId, storeId, action: 'refund', amount,
+        });
+        await auditService.log(
+            req.user!, 'Refund Override Used',
+            `Cancelled ${id}, giving back ${amount.toFixed(2)}, approved by ${authorizedBy}`, client,
+        );
+    } catch (e) {
+        if (e instanceof OverrideError) throw new CancelApprovalError(e.message, amount);
+        throw e;
+    }
+};
+
 export const updateFulfillmentStatus = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
     const { status } = req.body; // pending, fulfilled, shipped, cancelled
@@ -1301,9 +1541,12 @@ export const updateFulfillmentStatus = async (req: express.Request, res: express
         let previous: string;
         let row: any;
         if (status === 'cancelled') {
+            await approveCancelRefund(client, req, storeId, id);
             // One cancel for every caller: locks the sale, refuses one that is
             // fully returned, and reverses only what its returns left.
-            const done = await cancelSaleInTx(client, storeId, id);
+            const done = await cancelSaleInTx(client, storeId, id, {
+                userId: req.user?.id, cashSessionId: await findOpenSessionId(storeId, req.user?.id),
+            });
             previous = done.before.fulfillmentStatus;
             row = done.after;
         } else {
@@ -1331,9 +1574,13 @@ export const updateFulfillmentStatus = async (req: express.Request, res: express
         );
 
         await client.query('COMMIT');
+        if (status === 'cancelled') void queueCancelForZra(storeId, id);
         res.json(toCamelCase(row));
     } catch (error: any) {
         await client.query('ROLLBACK').catch(() => {});
+        if (error instanceof CancelApprovalError) {
+            return res.status(403).json({ message: error.message, requiresOverride: 'refund', amount: error.amount });
+        }
         if (error instanceof CancelRefusedError) return res.status(error.status).json({ message: error.message, code: error.code });
         if (sendIfBooksLocked(res, error)) return;
         console.error('Error updating fulfillment status:', error);

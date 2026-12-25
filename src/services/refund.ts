@@ -27,6 +27,54 @@ export interface SoldLine {
     taxClass: TaxClass | string | null;
 }
 
+export interface ReturnedLine {
+    productId: string;
+    quantity: number;
+    /** Which of a product's lines came back, when it was sold at more than one price. */
+    price?: number;
+}
+
+/** So much of one returned item, taken from one line of the sale. */
+export interface Allocation {
+    item: number;   // index into the returned items
+    line: number;   // index into the sold lines
+    quantity: number;
+}
+
+/**
+ * Match what came back to the lines it was sold on.
+ *
+ * A product can be on a sale twice, and a return can name it twice. Both used
+ * to be looked up by product alone: one item returned three times in a single
+ * request was refunded three times, and a product on two lines had both lines
+ * marked returned. Every unit is now taken from a line that still has it.
+ *
+ * With no price given, the cheapest line is used first, so a shop never pays
+ * back more than was charged for the unit.
+ */
+export const allocateReturn = (lines: SoldLine[], returned: ReturnedLine[]): { taken: Allocation[]; short: Map<string, number> } => {
+    const left = lines.map(l => Math.max(0, num(l.quantity) - num(l.returned)));
+    const taken: Allocation[] = [];
+    const short = new Map<string, number>();
+    returned.forEach((r, item) => {
+        let want = num(r.quantity);
+        const asked = r.price === undefined || r.price === null ? null : num(r.price);
+        const candidates = lines
+            .map((l, line) => ({ line, price: num(l.price), match: asked !== null && Math.abs(num(l.price) - asked) < 0.005 }))
+            .filter(c => lines[c.line].productId === r.productId)
+            .sort((a, b) => Number(b.match) - Number(a.match) || a.price - b.price || a.line - b.line);
+        for (const c of candidates) {
+            const quantity = Math.min(want, left[c.line]);
+            if (quantity <= 0.00001) continue;
+            taken.push({ item, line: c.line, quantity: Math.round(quantity * 1000) / 1000 });
+            left[c.line] -= quantity;
+            want -= quantity;
+        }
+        if (want > 0.0001) short.set(r.productId, (short.get(r.productId) || 0) + want);
+    });
+    return { taken, short };
+};
+
 export interface SaleFigures {
     subtotal: number;     // ex-tax goods value before discount, as stored
     total: number;        // what was charged
@@ -65,7 +113,7 @@ export const pricesIncludedTax = (lines: SoldLine[], sale: SaleFigures, ratePct:
 
 export const computeRefund = (
     lines: SoldLine[],
-    returned: { productId: string; quantity: number }[],
+    returned: ReturnedLine[],
     sale: SaleFigures,
     storeRatePct: number,
 ): RefundResult => {
@@ -73,11 +121,11 @@ export const computeRefund = (
     const cfg = { standardRatePct: ratePct, pricesIncludeTax: pricesIncludedTax(lines, sale, ratePct) };
 
     // Charged-per-unit, tax included, before any discount — for each line.
-    const unit = new Map<string, { gross: number; tax: number }>();
+    const unit: { gross: number; tax: number }[] = [];
     let saleGross = 0;
     for (const l of lines) {
         const one = computeTax([{ price: num(l.price), quantity: 1, taxClass: toTaxClass(l.taxClass) }], 0, cfg);
-        unit.set(l.productId, { gross: one.total, tax: one.tax });
+        unit.push({ gross: one.total, tax: one.tax });
         saleGross += one.total * num(l.quantity);
     }
 
@@ -87,21 +135,19 @@ export const computeRefund = (
 
     let amount = 0;
     let tax = 0;
-    for (const r of returned) {
-        const u = unit.get(r.productId);
-        const q = num(r.quantity);
-        if (!u || !(q > 0)) continue;
-        amount += u.gross * q * k;
-        tax += u.tax * q * k;
+    const { taken } = allocateReturn(lines, returned);
+    for (const t of taken) {
+        amount += unit[t.line].gross * t.quantity * k;
+        tax += unit[t.line].tax * t.quantity * k;
     }
     amount = round2(amount);
     tax = round2(tax);
 
     // Taking everything still on the sale: give back exactly what is left.
     const refundable = Math.max(0, round2(num(sale.total) - num(sale.deliveryFee) - num(sale.alreadyRefunded)));
-    const takesAll = lines.every(l => {
+    const takesAll = lines.every((l, i) => {
         const left = num(l.quantity) - num(l.returned);
-        const now = returned.filter(r => r.productId === l.productId).reduce((a, r) => a + num(r.quantity), 0);
+        const now = taken.filter(t => t.line === i).reduce((a, t) => a + t.quantity, 0);
         return now >= left - 0.0001;
     });
     if (takesAll || amount > refundable) {

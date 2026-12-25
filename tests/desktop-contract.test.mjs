@@ -99,6 +99,7 @@ const main = async () => {
             cart: [{ productId: PRODUCT_ID, quantity: 1, price: 100 }],
             subtotal: 100, discount: 0, tax: 0, total: 100,
             paymentStatus: 'paid', amountPaid: 100,
+            payments: [{ amount: 100, method: 'Cash' }],
         }, auth);
         check('temp_ id replaced with server id', tempSale.status === 201 && !String(tempSale.data?.transactionId || '').startsWith('temp_'), `id=${tempSale.data?.transactionId}`);
 

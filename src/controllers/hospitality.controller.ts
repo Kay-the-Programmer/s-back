@@ -29,6 +29,8 @@ import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
+import { requiresOverride } from '../services/override-rules';
+import { canSelfAuthorize, consumeOverride, loadThresholds, OverrideError } from '../services/override.service';
 import { markOrdersCancelledForTab, markOrdersFulfilledForTab } from '../services/qr-ordering.service';
 
 const storeOf = (req: express.Request): string | undefined =>
@@ -328,38 +330,84 @@ export const updateTabItem = async (req: express.Request, res: express.Response)
         return res.status(400).json({ message: 'Send a quantity of zero or more.' });
     }
 
+    const client = await (db as any)._pool.connect();
+    const refuse = async (status: number, body: Record<string, unknown>) => {
+        await client.query('ROLLBACK');
+        return res.status(status).json(body);
+    };
     try {
-        const guard = await db.query('SELECT status FROM open_tabs WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
-        if (guard.rowCount === 0) return res.status(404).json({ message: 'That bill no longer exists.' });
-        if (guard.rows[0].status !== 'open') {
-            return res.status(409).json({ message: 'That bill is no longer open.', code: 'TAB_NOT_OPEN' });
+        await client.query('BEGIN');
+        const guard = await client.query('SELECT status, label, removed_unapproved FROM open_tabs WHERE id = $1 AND store_id = $2 FOR UPDATE', [req.params.id, storeId]);
+        if (guard.rowCount === 0) return await refuse(404, { message: 'That bill no longer exists.' });
+        const bill = guard.rows[0];
+        if (bill.status !== 'open') {
+            return await refuse(409, { message: 'That bill is no longer open.', code: 'TAB_NOT_OPEN' });
+        }
+
+        const line = (await client.query(
+            `SELECT name, price, quantity, added_by, created_at > NOW() - INTERVAL '2 minutes' AS just_added
+               FROM open_tab_items WHERE id = $1 AND tab_id = $2 AND store_id = $3`,
+            [req.params.itemId, req.params.id, storeId],
+        )).rows[0];
+        const fewer = line ? Number(line.quantity) - quantity : 0;
+        if (fewer > 0) {
+            // Taking a served item off a bill is a refund nobody was told about:
+            // the food went out, and the money for it can be kept. So it is
+            // always written down, and past the shop's refund limit, added up
+            // over the bill, it takes a manager. A slip corrected straight away
+            // by the person who made it is only written down.
+            const value = Math.round(fewer * Number(line.price) * 100) / 100;
+            const slip = line.just_added && line.added_by === req.user?.id;
+            let approvedBy: string | null = null;
+            if (!canSelfAuthorize(req.user?.role) && !slip) {
+                const total = Math.round((Number(bill.removed_unapproved) + value) * 100) / 100;
+                if (value > 0 && requiresOverride('refund', total, await loadThresholds(storeId))) {
+                    try {
+                        approvedBy = (await consumeOverride({ overrideId: req.body?.overrideId, storeId, action: 'refund', amount: value })).authorizedBy;
+                    } catch (e) {
+                        if (!(e instanceof OverrideError)) throw e;
+                        return await refuse(403, { message: e.message, requiresOverride: 'refund', amount: value });
+                    }
+                } else {
+                    await client.query('UPDATE open_tabs SET removed_unapproved = $1 WHERE id = $2 AND store_id = $3', [total, req.params.id, storeId]);
+                }
+            }
+            await auditService.log(
+                req.user!, 'Bill Item Removed',
+                `Bill "${bill.label}": ${fewer} x ${line.name} taken off, worth ${value.toFixed(2)}${approvedBy ? `, approved by ${approvedBy}` : ''}`,
+                client,
+            );
         }
 
         // Zero removes the line, which is what tapping "−" down to nothing
         // means to the person holding the tablet.
         if (quantity === 0) {
-            await db.query('DELETE FROM open_tab_items WHERE id = $1 AND tab_id = $2 AND store_id = $3',
+            await client.query('DELETE FROM open_tab_items WHERE id = $1 AND tab_id = $2 AND store_id = $3',
                 [req.params.itemId, req.params.id, storeId]);
         } else {
-            const r = await db.query(
+            const r = await client.query(
                 'UPDATE open_tab_items SET quantity = $1 WHERE id = $2 AND tab_id = $3 AND store_id = $4',
                 [quantity, req.params.itemId, req.params.id, storeId],
             );
-            if ((r.rowCount ?? 0) === 0) return res.status(404).json({ message: 'That line is no longer on the bill.' });
+            if ((r.rowCount ?? 0) === 0) return await refuse(404, { message: 'That line is no longer on the bill.' });
         }
-        await db.query('UPDATE open_tabs SET updated_at = NOW() WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
+        await client.query('UPDATE open_tabs SET updated_at = NOW() WHERE id = $1 AND store_id = $2', [req.params.id, storeId]);
+        await client.query('COMMIT');
 
         const tab = await loadTab(db, storeId, req.params.id);
         res.status(200).json(presentTab(tab));
     } catch (error) {
+        await client.query('ROLLBACK').catch(() => { });
         console.error('Error updating bill line:', error);
         res.status(500).json({ message: 'Error updating bill' });
+    } finally {
+        client.release();
     }
 };
 
 /** DELETE /hospitality/tabs/:id/items/:itemId */
 export const removeTabItem = async (req: express.Request, res: express.Response) => {
-    (req.body as any) = { quantity: 0 };
+    (req.body as any) = { quantity: 0, overrideId: req.body?.overrideId };
     return updateTabItem(req, res);
 };
 
@@ -451,6 +499,23 @@ export const closeTab = async (req: express.Request, res: express.Response) => {
         if (sale.rowCount === 0) {
             return res.status(400).json({ message: 'That sale does not exist in this shop.', code: 'SALE_NOT_FOUND' });
         }
+        // One sale pays one bill. Naming the same sale for a second table
+        // cleared it with nothing paid.
+        const other = await db.query('SELECT label FROM open_tabs WHERE sale_id = $1 AND store_id = $2 AND id <> $3 LIMIT 1', [saleId, storeId, req.params.id]);
+        if (other.rows[0]) {
+            return res.status(409).json({ message: `That sale already paid the bill "${other.rows[0].label}".`, code: 'SALE_ALREADY_USED' });
+        }
+        // What was on the bill and is not on the sale. The money has been taken
+        // by now, so it is reported, not refused.
+        const missing = (await db.query(
+            `SELECT b.name, b.qty - COALESCE(s.qty, 0) AS short, (b.qty - COALESCE(s.qty, 0)) * b.price AS value
+               FROM (SELECT product_id, MAX(name) AS name, SUM(quantity) AS qty, MAX(price) AS price
+                       FROM open_tab_items WHERE tab_id = $1 AND store_id = $2 GROUP BY product_id) b
+               LEFT JOIN (SELECT product_id, SUM(quantity) AS qty FROM sale_items
+                           WHERE sale_id = $3 AND store_id = $2 GROUP BY product_id) s ON s.product_id = b.product_id
+              WHERE b.qty > COALESCE(s.qty, 0)`,
+            [req.params.id, storeId, saleId],
+        )).rows;
 
         // The bill is put away and every table order that fed it is marked
         // sold in ONE transaction. Two statements would let a crash between
@@ -498,6 +563,13 @@ export const closeTab = async (req: express.Request, res: express.Response) => {
         }
 
         auditService.log(req.user!, 'Bill Settled', `Bill "${r.rows[0].label}" settled by sale ${saleId}`);
+        if (missing.length) {
+            const worth = missing.reduce((n: number, m: any) => n + Number(m.value), 0);
+            auditService.log(
+                req.user!, 'Bill Settled Short',
+                `Bill "${r.rows[0].label}": ${missing.map((m: any) => `${Number(m.short)} x ${m.name}`).join(', ').slice(0, 400)}, worth ${worth.toFixed(2)}, not on sale ${saleId}`,
+            );
+        }
         const tab = await loadTab(db, storeId, req.params.id);
         res.status(200).json(presentTab(tab));
     } catch (error) {

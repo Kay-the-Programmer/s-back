@@ -2,6 +2,7 @@ import express from 'express';
 import { getCustomers, createCustomer, updateCustomer, deleteCustomer, getCustomerById } from '../controllers/customers.controller';
 import { protect, requirePermission, canPerformSales } from '../middleware/auth.middleware';
 import { receiveCustomerPayment } from '../controllers/sales.controller';
+import { listOwing } from '../controllers/collections.controller';
 
 const router = express.Router();
 
@@ -34,6 +35,9 @@ const router = express.Router();
 router.route('/')
     .get(protect, requirePermission('customers:read'), getCustomers)
     .post(protect, requirePermission('customers:create'), createCustomer);
+
+// Before /:id, which would read "owing" as a customer.
+router.get('/owing', protect, canPerformSales, listOwing);
 
 /**
  * @openapi

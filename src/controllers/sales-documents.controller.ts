@@ -4,6 +4,9 @@ import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { computeTax, toTaxClass } from '../services/tax';
+import { addDays, dueDateFrom } from '../services/receivables';
+import { getSettings as getReminderSettings } from '../services/debt-reminder.service';
+import { localDateOf } from '../utils/businessTime';
 
 /**
  * Customer quotations and invoices.
@@ -562,6 +565,11 @@ export const convertToInvoice = async (req: express.Request, res: express.Respon
             return res.status(409).json({ message: `A ${source.status} quotation cannot be converted.` });
         }
 
+        // An invoice always says when it must be paid: the shop's usual terms
+        // unless told otherwise, and it can be changed before it is issued.
+        const issuedOn = localDateOf(new Date());
+        const payBy = dueDateFrom(dueDate, issuedOn) ?? addDays(issuedOn, (await getReminderSettings(storeId)).termsDays);
+
         for (let attempt = 0; attempt < 5; attempt++) {
             const invoiceId = generateId('sdoc');
             try {
@@ -577,7 +585,7 @@ export const convertToInvoice = async (req: express.Request, res: express.Respon
                     [
                         invoiceId, storeId, number, source.customerId, source.customerName,
                         source.customerPhone, source.customerEmail, source.customerAddress,
-                        new Date().toISOString().slice(0, 10), dueDate || null,
+                        issuedOn, payBy,
                         source.subtotal, source.discount, source.tax, source.taxRate, source.total,
                         source.notes, source.terms, source.id,
                         req.user?.id || 'unknown', req.user?.name || null,

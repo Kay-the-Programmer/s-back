@@ -2,6 +2,7 @@
 import db from '../db_client';
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import whatsAppService from './whatsapp.service';
+import { phoneTailSql } from './marketing-consent';
 
 const genAI = new GoogleGenerativeAI(process.env.API_KEY || '');
 
@@ -9,13 +10,15 @@ export class WhatsAppAIService {
 
     private async gatherCustomerContext(storeId: string, customerPhone: string, customerId?: string) {
         // Recent Orders
-        let recentOrders = [];
+        let recentOrders: any[] = [];
         if (customerId) {
             const orders = await db.query(
-                `SELECT transaction_id, total, status, created_at, payment_status, item_count 
-                 FROM sales 
-                 WHERE store_id = $1 AND customer_id = $2 
-                 ORDER BY timestamp DESC LIMIT 3`,
+                `SELECT s.transaction_id, s.total, s."timestamp" AS placed_at, s.payment_status, s.fulfillment_status,
+                        (SELECT COALESCE(SUM(si.quantity), 0) FROM sale_items si
+                          WHERE si.sale_id = s.transaction_id AND si.store_id = s.store_id) AS item_count
+                   FROM sales s
+                  WHERE s.store_id = $1 AND s.customer_id = $2
+                  ORDER BY s."timestamp" DESC LIMIT 3`,
                 [storeId, customerId]
             );
             recentOrders = orders.rows;
@@ -38,8 +41,22 @@ export class WhatsAppAIService {
         };
     }
 
-    async generateResponse(storeId: string, conversationId: string, messageContent: string, customerPhone: string, customerId?: string): Promise<string> {
-        if (!process.env.API_KEY) return "AI service unavailable.";
+    /** Who this chat is with, from the thread or, failing that, the number. */
+    async findCustomerId(storeId: string, conversationId: string, phone: string): Promise<string | undefined> {
+        const linked = await db.query(
+            'SELECT customer_id FROM whatsapp_conversations WHERE id = $1 AND store_id = $2', [conversationId, storeId]);
+        if (linked.rows[0]?.customer_id) return linked.rows[0].customer_id;
+        const digits = String(phone ?? '').replace(/\D/g, '');
+        if (digits.length < 7) return undefined;
+        const match = await db.query(
+            `SELECT c.id FROM customers c WHERE c.store_id = $1 AND ${phoneTailSql('c.phone')} = RIGHT($2, 9)
+              ORDER BY c.created_at LIMIT 1`, [storeId, digits]);
+        return match.rows[0]?.id;
+    }
+
+    /** The reply, or null when there is none worth sending: the message then waits for a person. */
+    async generateResponse(storeId: string, conversationId: string, messageContent: string, customerPhone: string, customerId?: string): Promise<string | null> {
+        if (!process.env.API_KEY) return null;
 
         try {
             const context = await this.gatherCustomerContext(storeId, customerPhone, customerId);
@@ -99,21 +116,25 @@ INSTRUCTIONS:
             }
 
             const result = await model.generateContent(systemPrompt);
-            return result.response.text();
+            return result.response.text().trim() || null;
 
         } catch (error) {
             console.error('WhatsApp AI Generation Error:', error);
-            return "I'm having a little trouble connecting right now. Please try again in a moment, or contact us directly if urgent.";
+            return null;
         }
     }
 
     async handleIncomingMessage(storeId: string, from: string, messageBody: string, conversationId: string, customerId?: string) {
         // 1. Generate AI response
-        const aiResponse = await this.generateResponse(storeId, conversationId, messageBody, from, customerId);
+        const knownCustomer = customerId ?? await this.findCustomerId(storeId, conversationId, from);
+        const aiResponse = await this.generateResponse(storeId, conversationId, messageBody, from, knownCustomer);
+        // Our own trouble is not the customer's to read. Staff already have the
+        // message in the inbox and a notification for it.
+        if (!aiResponse) return;
 
         // 2. Send response via WhatsApp Service
         try {
-            await whatsAppService.sendTextMessage(storeId, from, aiResponse);
+            const sent = await whatsAppService.sendTextMessage(storeId, from, aiResponse);
 
             // 3. Log the outbound AI message
             await whatsAppService.logMessage(
@@ -122,7 +143,7 @@ INSTRUCTIONS:
                 'outbound',
                 'text',
                 aiResponse,
-                undefined, // we don't have the message ID yet until sent response (SDK differs) - handled by sender usually
+                sent?.messages?.[0]?.id,
                 'sent',
                 true
             );

@@ -39,6 +39,8 @@ const MAX_INFLATED = 512 * 1024 * 1024;
 export const NEVER_BACKUP = new Set([
     // billing / metering / platform
     'ai_usage_logs', 'module_purchases', 'subscription_payments', 'upsell_events',
+    // An old copy put back would let a payment that was already spent be spent again.
+    'gateway_payments',
     'app_usage_daily', 'agent_runs', 'feedback', 'notifications', 'override_authorizations',
     // shared with other stores
     'marketplace_matches', 'marketplace_offers', 'product_reviews',
@@ -49,7 +51,7 @@ export const NEVER_BACKUP = new Set([
 ]);
 
 /** In the backup for the owner's records, never overwritten by a restore. */
-export const BACKUP_ONLY = new Set(['audit_logs', 'sms_messages']);
+export const BACKUP_ONLY = new Set(['audit_logs', 'sms_messages', 'debt_reminders']);
 
 /** Secret columns left out of the file; a restore keeps the current value. */
 export const STRIPPED_COLUMNS: Record<string, string[]> = {
@@ -206,6 +208,32 @@ const toDb = (col: ColumnInfo, v: any) => {
     return v;
 };
 
+/**
+ * Move a serial column's sequence past the ids just restored, never back.
+ *
+ * Every shop draws from the same sequence and keeps selling during a restore.
+ * setval() is not safe here: MAX(id) misses rows other sessions have not
+ * committed yet, and even a value read from the sequence itself is stale by the
+ * time setval() writes it. Either way ids already handed out are issued again
+ * and another shop's sale fails. nextval() can only go forward, whoever else is
+ * calling it, so the gap is closed by drawing the missing ids.
+ *
+ * Normally there is no gap, since the ids came from this sequence. There is one
+ * when a backup is restored onto a rebuilt database.
+ */
+const advanceSequence = async (client: any, table: string, column: string, storeId: string) => {
+    const { rows: [{ seq }] } = await client.query(
+        'SELECT pg_get_serial_sequence($1, $2) AS seq', [`public."${table}"`, column]);
+    if (!seq) return;
+    // seq comes back from Postgres already schema-qualified and quoted.
+    await client.query(
+        `SELECT COUNT(nextval($1::regclass))
+           FROM generate_series(1,
+                (SELECT COALESCE(MAX("${column}"), 0)::bigint FROM "${table}" WHERE store_id = $2)
+                - (SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END FROM ${seq}))`,
+        [seq, storeId]);
+};
+
 export interface RestoreResult {
     restored: { table: string; rows: number }[];
     totalRows: number;
@@ -314,12 +342,8 @@ export const restoreSnapshot = async (storeId: string, p: SnapshotPayload): Prom
                 }
             }
 
-            // Serial ids: move the sequence past what was just inserted.
             for (const c of info.filter(c => c.serial && names.includes(c.name))) {
-                await client.query(
-                    `SELECT setval(pg_get_serial_sequence($1, $2), GREATEST((SELECT COALESCE(MAX("${c.name}"), 0) FROM "${table}"), 1))`,
-                    [`public."${table}"`, c.name],
-                );
+                await advanceSequence(client, table, c.name, storeId);
             }
             restored.push({ table, rows: rows.length });
             totalRows += rows.length;
