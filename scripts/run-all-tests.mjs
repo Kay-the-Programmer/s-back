@@ -21,6 +21,7 @@
  *   node scripts/run-all-tests.mjs
  *   node scripts/run-all-tests.mjs --only=test:books,test:tax
  *   node scripts/run-all-tests.mjs --skip=test:store-deletion
+ *   node scripts/run-all-tests.mjs --part=1/2
  */
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -32,6 +33,8 @@ const arg = (name) => {
 
 const only = arg('only');
 const skip = arg('skip');
+// The first half, or the second: see the CI workflow for why.
+const [part, parts] = (arg('part')[0] ?? '1/1').split('/').map(Number);
 
 const scripts = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts;
 
@@ -44,7 +47,8 @@ const suites = Object.keys(scripts)
     .filter((k) => k.startsWith('test:'))
     .filter((k) => !scripts[k].includes(SELF))
     .filter((k) => (only.length ? only.includes(k) : true))
-    .filter((k) => !skip.includes(k));
+    .filter((k) => !skip.includes(k))
+    .filter((_, i, all) => Math.floor((i * parts) / all.length) === part - 1);
 
 if (!suites.length) {
     console.error('No suites matched.');
