@@ -48,12 +48,17 @@ import lodgeRoutes from './lodge.routes';
 import qrOrderingRoutes from './qr-ordering.routes';
 import qrMenuRoutes from './qr-menu.routes';
 import syncRoutes from './sync.routes';
+import connectRoutes from './connect.routes';
+import v1Routes from './v1.routes';
 
 const router = express.Router();
 
 // --- API Route Definitions ---
 router.use('/auth', authRoutes);
 router.use('/sync', syncRoutes);
+// Other apps acting for a user: the "allow this app?" page, and what they may call.
+router.use('/connect', connectRoutes);
+router.use('/v1', v1Routes);
 router.use('/products', productRoutes);
 router.use('/sales', salesRoutes);
 router.use('/ai', aiRoutes);

@@ -172,8 +172,11 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
  * cookie — otherwise a leftover cookie would block the very act of signing in
  * again, or signing out. None of them performs a privileged action on an
  * existing session, so there is nothing here for another site to forge.
+ *
+ * /api/v1/oauth is a connected app's own sign-in. It never reads the session
+ * cookie (which the browser may send along anyway), and checks the Origin.
  */
-const CSRF_EXEMPT = /^\/api\/auth\/(login|logout|register|register-customer|register-supplier|google|forgot-password|reset-password|verify-email|verify-registration|resend-verification)(\/|\?|$)/;
+const CSRF_EXEMPT = /^\/api\/v1\/oauth\/(token|revoke)(\/|\?|$)|^\/api\/auth\/(login|logout|register|register-customer|register-supplier|google|forgot-password|reset-password|verify-email|verify-registration|resend-verification)(\/|\?|$)/;
 
 /**
  * Reject cookie-authenticated writes that do not echo the CSRF cookie.

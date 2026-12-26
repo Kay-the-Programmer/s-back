@@ -80,6 +80,7 @@
     "test:sale-speed": "node tests/sale-speed.test.mjs",
     "test:list-versions": "npm run build && node tests/list-versions.test.mjs",
     "test:loopholes": "node tests/loopholes.test.mjs",
+    "test:connected-apps": "node tests/connected-apps.test.mjs",
     "test:store-backup": "node tests/store-backup.test.mjs",
     "test:referrals": "npm run build && node tests/referral-pipeline.test.mjs",
     "test:broadcast": "npm run build && node tests/broadcast-delivery.test.mjs",

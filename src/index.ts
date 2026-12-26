@@ -16,6 +16,7 @@ import apiRoutes from './api';
 import { errorMiddleware } from './middleware/error.middleware';
 import { idempotency } from './middleware/idempotency.middleware';
 import { csrfGuard, CSRF_HEADER } from './auth/session-cookie';
+import { isIntegrationOrigin } from './services/integrations/clients';
 import './types/request';
 import initializeDatabase from './init_db';
 import seedDatabase from './seed';
@@ -108,8 +109,19 @@ const corsOptions: cors.CorsOptions = {
   // saves the asking; origins and credentials are still checked on every request.
   maxAge: 7200,
 };
-app.use(cors(corsOptions));
-app.options('*', cors(corsOptions)); // Handle preflight
+// Connected apps (the Stock Importer) may call /api/v1 and nothing else. They
+// are not added to the list above: that one lets a page read answers made with
+// the user's own session cookie.
+const connectedAppCors = cors({
+  origin: (origin, callback) => callback(null, !origin || isIntegrationOrigin(origin)),
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  exposedHeaders: ['Retry-After'],
+  credentials: true, // the refresh cookie, on /api/v1/oauth only
+  maxAge: 7200,
+});
+const appCors = cors(corsOptions);
+app.use((req, res, next) => (req.path.startsWith('/api/v1/') ? connectedAppCors : appCors)(req, res, next)); // answers preflights too
 // Capture the raw request body so webhook handlers can verify signatures
 // (e.g. WhatsApp's X-Hub-Signature-256 must be computed over the exact bytes).
 // 5mb is ample for JSON payloads — image uploads go through multer (multipart),
