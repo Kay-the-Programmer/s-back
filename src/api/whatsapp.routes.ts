@@ -1,6 +1,6 @@
 
 import express from 'express';
-import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, testConnection, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact, getPublicSupportContact } from '../controllers/whatsapp.controller';
+import { verifyWebhook, handleWebhook, getConfiguration, updateConfiguration, getStatus, testConnection, getTemplates, postTemplate, getConversations, getMessages, getMessageHistory, sendManualMessage, getSupportContact, updateSupportContact, getPublicSupportContact } from '../controllers/whatsapp.controller';
 import { getCampaigns, postCampaign, patchCampaignStatus, removeCampaign, runCampaign } from '../controllers/whatsapp-campaign.controller';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 
@@ -111,6 +111,23 @@ router.get('/status', requirePermission('messaging:read'), getStatus);
  *         description: "{ ok, message, number, name, quality }"
  */
 router.get('/test', requirePermission('messaging:read'), testConnection);
+
+/**
+ * @openapi
+ * /whatsapp/templates:
+ *   get:
+ *     tags: [WhatsApp]
+ *     summary: Message templates held by Meta for this store, with their approval state
+ *     security:
+ *       - bearerAuth: []
+ *   post:
+ *     tags: [WhatsApp]
+ *     summary: Submit a new message template to Meta for approval
+ *     security:
+ *       - bearerAuth: []
+ */
+router.get('/templates', requirePermission('messaging:read'), getTemplates);
+router.post('/templates', requirePermission('messaging:manage'), postTemplate);
 
 /**
  * @openapi

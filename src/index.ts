@@ -302,6 +302,13 @@ const startServer = async () => {
       runCollectionNotices().catch(err => console.error('[collections] interval error:', err));
     }, 15 * 60 * 1000);
 
+    // Keep the change counters (what lets devices skip lists they already
+    // have) to a row per shop and table. Every 10 minutes.
+    const { compactShopChanges } = await import('./services/list-versions.service');
+    setInterval(() => {
+      compactShopChanges().catch(err => console.error('[list-versions] compact error:', err));
+    }, 10 * 60 * 1000);
+
     // End-of-day owner summary: hourly check, sends once per store per local
     // day after the summary hour (deduped by notification reference_id).
     const { runDaySummaries } = await import('./services/automation.service');

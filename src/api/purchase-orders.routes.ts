@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getPurchaseOrders, createPurchaseOrder, updatePurchaseOrder, deletePurchaseOrder, receiveItems, getReorderSuggestions } from '../controllers/purchase-orders.controller';
 import { protect, canManageInventory } from '../middleware/auth.middleware';
 import { requireModule } from '../middleware/entitlements.middleware';
@@ -62,7 +63,7 @@ router.get('/reorder-suggestions', requireModule(MODULES.AUTO_REORDER), getReord
  *                     costPrice: { type: number }
  */
 router.route('/')
-    .get(getPurchaseOrders)
+    .get(revalidate('purchaseOrders'), getPurchaseOrders)
     .post(createPurchaseOrder);
 
 /**

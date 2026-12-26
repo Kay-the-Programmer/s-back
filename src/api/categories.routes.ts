@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getCategories, createCategory, updateCategory, deleteCategory, reorderCategories } from '../controllers/categories.controller';
 import { protect, canManageInventory, requirePermission } from '../middleware/auth.middleware';
 
@@ -34,7 +35,7 @@ const router = express.Router();
  *         description: Category created
  */
 router.route('/')
-    .get(protect, requirePermission('inventory:read'), getCategories)
+    .get(protect, requirePermission('inventory:read'), revalidate('categories'), getCategories)
     .post(protect, canManageInventory, createCategory);
 
 /**

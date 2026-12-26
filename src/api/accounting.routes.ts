@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import {
     getAccounts, createAccount, updateAccount, deleteAccount, adjustAccountBalance,
     getJournalEntries, createManualJournalEntry,
@@ -83,7 +84,7 @@ router.get('/summary', getFinancialOverview);
  *               type: { type: string, enum: [asset, liability, equity, revenue, expense] }
  */
 router.route('/accounts')
-    .get(getAccounts)
+    .get(revalidate('accounts'), getAccounts)
     .post(books, createAccount);
 
 /**
@@ -142,7 +143,7 @@ router.post('/accounts/:id/adjust', books, adjustAccountBalance);
  *       - bearerAuth: []
  */
 router.route('/journal-entries')
-    .get(getJournalEntries)
+    .get(revalidate('journalEntries'), getJournalEntries)
     .post(books, createManualJournalEntry);
 
 /**
@@ -160,7 +161,7 @@ router.route('/journal-entries')
  *       - bearerAuth: []
  */
 router.route('/supplier-invoices')
-    .get(getSupplierInvoices)
+    .get(revalidate('supplierInvoices'), getSupplierInvoices)
     .post(books, createSupplierInvoice);
 
 /**

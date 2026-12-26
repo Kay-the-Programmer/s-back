@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 import { requireModule } from '../middleware/entitlements.middleware';
 import { MODULES } from '../services/entitlements.service';
@@ -50,7 +51,7 @@ const books = requireModule(MODULES.BOOKS);
  *               expenseAccountId: { type: string }
  *               paymentAccountId: { type: string }
  */
-router.get('/', recurringExpensesController.getRecurringExpenses);
+router.get('/', revalidate('recurringExpenses'), recurringExpensesController.getRecurringExpenses);
 router.post('/', books, recurringExpensesController.createRecurringExpense);
 
 /**

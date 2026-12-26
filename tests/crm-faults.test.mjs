@@ -99,6 +99,8 @@ const run = async () => {
     let r = await send({ to: '0970000002', customerId: no, template, marketing: true });
     check('an offer to someone who has not agreed is refused', r.status === 403 && outbox.length === 0, r);
     r = await send({ to: '0970000002', customerId: no, message: 'Your order is ready' });
+    check('free text to someone who has not written is refused, offer or not', r.status === 409 && outbox.length === 0, r);
+    r = await send({ to: '0970000002', customerId: no, template });
     check('an ordinary message to them still goes', r.status === 200 && outbox.length === 1, r);
     r = await send({ to: '0970000001', customerId: yes, message: 'Sale on!', marketing: true });
     check('free text outside 24 hours is refused, not reported as sent', r.status === 409 && outbox.length === 1, r);

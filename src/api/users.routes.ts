@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getUsers, createUser, updateUser, deleteUser, getUserById, setCurrentStore } from '../controllers/users.controller';
 import { protect, adminOnly } from '../middleware/auth.middleware';
 
@@ -39,7 +40,7 @@ router.use(protect, adminOnly);
  *         description: User created
  */
 router.route('/')
-    .get(getUsers)
+    .get(revalidate('users'), getUsers)
     .post(createUser);
 
 /**

@@ -79,6 +79,10 @@ const run = async () => {
     check('replies are then accepted', (await deliver('right-secret')) === 200);
     check('with nothing to report', (await problem()) === null);
 
+    // Refused before Meta is asked, so nothing is sent by this check.
+    const cold = await req('POST', '/whatsapp/send', { to: '0970000001', message: 'Hello' });
+    check('free text to someone who has not written is refused, not failed later', cold.status === 409 && cold.data.code === 'REPLY_WINDOW_CLOSED', String(cold.status));
+
     // Later on, past the once-a-minute limit on noting deliveries.
     await db.query(`UPDATE whatsapp_config SET inbound_ok_at = inbound_ok_at - INTERVAL '5 minutes' WHERE store_id = $1`, [RUN]);
     await deliver('changed-in-meta');

@@ -294,23 +294,27 @@ export class WhatsAppService {
 
             if (apiErr) {
                 const code = apiErr.code;
+                // The code travels with the error so the thread can keep it.
+                const refused = (text: string) => Object.assign(new Error(text), { metaCode: Number(code) || null });
                 const detail = `${apiErr.message || 'Unknown error'}${code != null ? ` (code ${code}${apiErr.error_subcode ? `/${apiErr.error_subcode}` : ''})` : ''}`;
                 // Token/permission failures: give an actionable hint instead of a bare relay.
-                if (apiErr.type === 'OAuthException' || code === 190 || code === 200 || code === 10 || code === 0) {
-                    throw new Error(
+                // Decided on the code alone: Meta labels nearly every refusal
+                // `OAuthException`, a mistyped template name included.
+                if (code === 190 || code === 10 || code === 0 || (code >= 200 && code < 300)) {
+                    throw refused(
                         `WhatsApp authentication failed: ${detail}. The access token is invalid, expired, or lacks the ` +
                         `whatsapp_business_messaging permission. Reconnect with a permanent System User token in WhatsApp → Connect.`,
                     );
                 }
                 // Test/development mode: only verified test recipients can be messaged.
                 if (code === 131030) {
-                    throw new Error(
+                    throw refused(
                         `Recipient not allowed: ${detail}. Your WhatsApp app is in test mode, which only sends to numbers ` +
                         `added as test recipients in Meta. Add this number to the allowed list, or take the app Live with a ` +
                         `registered business number to message any customer.`,
                     );
                 }
-                throw new Error(`Failed to send WhatsApp message: ${detail}`);
+                throw refused(explainWhatsAppError(code, `Failed to send WhatsApp message: ${detail}`));
             }
             throw new Error('Failed to send WhatsApp message: ' + (error.message || 'network error'));
         }
@@ -473,6 +477,17 @@ export const explainWhatsAppError = (code?: number | null, fallback?: string | n
             return 'This customer is in a WhatsApp experiment group and cannot receive business messages right now.';
         case 131030:
             return 'Your Meta app is still in test mode, so it only messages numbers on its test-recipient list.';
+        case 131042:
+            return 'WhatsApp could not charge your Meta account. Add or fix the payment method in WhatsApp Manager.';
+        case 131049:
+            return 'WhatsApp held this back because the customer has had enough offers for now. Try again in a day or more.';
+        case 132000:
+            return 'The number of values does not match this template.';
+        case 132001:
+            return 'Your WhatsApp account has no approved template with that name and language. Pick one from the list in WhatsApp → Templates.';
+        case 132015:
+        case 132016:
+            return 'WhatsApp has paused this template because of customer feedback. Use another one.';
         case 190:
             return 'The access token has expired. Reconnect with a permanent token in WhatsApp → Connect.';
         default:

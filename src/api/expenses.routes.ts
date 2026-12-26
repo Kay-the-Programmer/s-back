@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import {
     getExpenses,
     getExpenseById,
@@ -71,7 +72,7 @@ router.get('/accounts', canRecord, getExpenseAccountOptions);
  *               paymentAccountId: { type: string }
  */
 router.route('/')
-    .get(canRecord, getExpenses)
+    .get(canRecord, revalidate('expenses'), getExpenses)
     .post(canRecord, createExpense);
 
 /**

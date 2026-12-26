@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getActiveStockTake, startStockTake, updateStockTakeItem, cancelStockTake, finalizeStockTake } from '../controllers/stock-takes.controller';
 import { protect, canManageInventory } from '../middleware/auth.middleware';
 
@@ -39,7 +40,7 @@ router.route('/')
  *       - bearerAuth: []
  */
 router.route('/active')
-    .get(getActiveStockTake)
+    .get(revalidate('stockTake'), getActiveStockTake)
     .delete(cancelStockTake);
 
 /**

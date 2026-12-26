@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import {
     getSuppliers, createSupplier, updateSupplier, deleteSupplier, getSupplierById
 } from '../controllers/suppliers.controller';
@@ -40,7 +41,7 @@ router.use(protect, canManageInventory);
  *         description: Supplier created
  */
 router.route('/')
-    .get(getSuppliers)
+    .get(revalidate('suppliers'), getSuppliers)
     .post(createSupplier);
 
 /**

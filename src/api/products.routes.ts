@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import {
     getProducts,
     getProductById,
@@ -56,7 +57,7 @@ const router = express.Router();
  *                   format: binary
  */
 router.route('/')
-    .get(protect, requirePermission('inventory:read'), getProducts)
+    .get(protect, requirePermission('inventory:read'), revalidate('products'), getProducts)
     .post(protect, canManageInventory, upload.array('images', 5), createProduct);
 
 /**

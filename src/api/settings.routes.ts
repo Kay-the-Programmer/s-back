@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getSettings, updateSettings, uploadStoreLogo } from '../controllers/settings.controller';
 import { getRoleReports, updateRoleReports } from '../controllers/role-reports.controller';
 import { protect, adminOnly, requirePermission } from '../middleware/auth.middleware';
@@ -46,7 +47,7 @@ router.post('/logo', protect, adminOnly, upload.single('logo'), uploadStoreLogo)
  *         description: Updated settings
  */
 router.route('/')
-    .get(protect, requirePermission('settings:read'), getSettings)
+    .get(protect, requirePermission('settings:read'), revalidate('settings'), getSettings)
     .put(protect, adminOnly, updateSettings);
 
 /**

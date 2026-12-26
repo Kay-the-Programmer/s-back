@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getReturns, createReturn, setExchangeCreditApplied } from '../controllers/returns.controller';
 import { protect, canPerformSales } from '../middleware/auth.middleware';
 
@@ -42,7 +43,7 @@ router.use(protect, canPerformSales);
  *               refundMethod: { type: string }
  */
 router.route('/')
-    .get(getReturns)
+    .get(revalidate('returns'), getReturns)
     .post(createReturn);
 
 /**

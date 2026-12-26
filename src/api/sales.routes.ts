@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getSales, createSale, createQuickSale, recordPayment, updateFulfillmentStatus, updateSaleDate } from '../controllers/sales.controller';
 import { getSalesActivity } from '../controllers/sales-activity.controller';
 import { protect, canPerformSales, requirePermission, adminOnly } from '../middleware/auth.middleware';
@@ -48,7 +49,7 @@ router.get('/activity', protect, requirePermission('sales:read'), getSalesActivi
  *               paymentMethod: { type: string }
  */
 router.route('/')
-    .get(protect, requirePermission('sales:read'), getSales)
+    .get(protect, requirePermission('sales:read'), revalidate('sales'), getSales)
     .post(protect, canPerformSales, createSale);
 
 router.route('/:id/payments')

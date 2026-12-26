@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getCustomers, createCustomer, updateCustomer, deleteCustomer, getCustomerById } from '../controllers/customers.controller';
 import { protect, requirePermission, canPerformSales } from '../middleware/auth.middleware';
 import { receiveCustomerPayment } from '../controllers/sales.controller';
@@ -33,7 +34,7 @@ const router = express.Router();
  *         description: Customer created
  */
 router.route('/')
-    .get(protect, requirePermission('customers:read'), getCustomers)
+    .get(protect, requirePermission('customers:read'), revalidate('customers'), getCustomers)
     .post(protect, requirePermission('customers:create'), createCustomer);
 
 // Before /:id, which would read "owing" as a customer.

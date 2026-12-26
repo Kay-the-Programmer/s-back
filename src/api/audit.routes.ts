@@ -1,4 +1,5 @@
 import express from 'express';
+import { revalidate } from '../services/list-versions.service';
 import { getAuditLogs } from '../controllers/audit.controller';
 import { protect, adminOnly } from '../middleware/auth.middleware';
 
@@ -29,6 +30,6 @@ const router = express.Router();
  *                   action: { type: string }
  *                   details: { type: string }
  */
-router.get('/', protect, adminOnly, getAuditLogs);
+router.get('/', protect, adminOnly, revalidate('auditLogs'), getAuditLogs);
 
 export default router;

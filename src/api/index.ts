@@ -47,11 +47,13 @@ import hospitalityRoutes from './hospitality.routes';
 import lodgeRoutes from './lodge.routes';
 import qrOrderingRoutes from './qr-ordering.routes';
 import qrMenuRoutes from './qr-menu.routes';
+import syncRoutes from './sync.routes';
 
 const router = express.Router();
 
 // --- API Route Definitions ---
 router.use('/auth', authRoutes);
+router.use('/sync', syncRoutes);
 router.use('/products', productRoutes);
 router.use('/sales', salesRoutes);
 router.use('/ai', aiRoutes);

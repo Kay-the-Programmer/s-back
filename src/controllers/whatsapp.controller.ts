@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import whatsAppService, { explainWhatsAppError, normalizeWhatsAppNumber, phoneKey } from '../services/whatsapp.service';
 import { markCampaignSendFailed } from '../services/whatsapp-campaign.service';
 import { markReminderFailed } from '../services/debt-reminder.service';
+import { listTemplates, submitTemplate, rememberAccountId } from '../services/whatsapp-templates.service';
 import whatsAppAIService from '../services/whatsapp-ai.service';
 import db from '../db_client';
 import { MODULES, isModuleEnabled } from '../services/entitlements.service';
@@ -172,6 +173,7 @@ export const handleWebhook = async (req: express.Request, res: express.Response)
 
             // Iterate over entries (usually 1)
             for (const entry of body.entry) {
+                void rememberAccountId(claimedPhoneNumberId({ entry: [entry] }), entry.id);
                 // Determine store ID from phone number ID or business account ID
                 // The payload contains `changes[0].value.metadata.phone_number_id`
 
@@ -420,6 +422,32 @@ export const testConnection = async (req: express.Request, res: express.Response
     }
 };
 
+// --- Approved templates ---
+
+/** GET /api/whatsapp/templates — what Meta has approved (or not) for this shop. */
+export const getTemplates = async (req: express.Request, res: express.Response) => {
+    try {
+        const storeId = req.user?.currentStoreId;
+        if (!storeId) return res.status(400).json({ message: 'Store ID required' });
+        res.json(await listTemplates(storeId));
+    } catch (error: any) {
+        res.status(error.status || 500).json({ message: error.status ? error.message : 'Could not load your templates.', code: error.code });
+    }
+};
+
+/** POST /api/whatsapp/templates — send a new template to Meta for approval. */
+export const postTemplate = async (req: express.Request, res: express.Response) => {
+    try {
+        const storeId = req.user?.currentStoreId;
+        if (!storeId) return res.status(400).json({ message: 'Store ID required' });
+        const created = await submitTemplate(storeId, req.body);
+        if (req.user) auditService.log(req.user, 'WhatsApp Template Submitted', created.name).catch(() => { /* best-effort */ });
+        res.status(201).json(created);
+    } catch (error: any) {
+        res.status(error.status || 500).json({ message: error.status ? error.message : 'Could not submit the template.', code: error.code });
+    }
+};
+
 // --- Conversation Endpoints ---
 
 export const getConversations = async (req: express.Request, res: express.Response) => {
@@ -602,6 +630,18 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             }
         }
 
+        // Meta accepts free text to someone who has not written in 24 hours and
+        // fails it minutes later, so it is refused here, where it can be said.
+        // Not when replies are being turned away: then a customer may well have
+        // written and we would not know.
+        if (!tpl && !isSystemRequest && !(await replyWindowOpen(targetStoreId, recipient))
+            && !whatsAppService.inboundProblem(await whatsAppService.getStoreConfig(targetStoreId))) {
+            return res.status(409).json({
+                success: false, code: 'REPLY_WINDOW_CLOSED',
+                message: 'WhatsApp only delivers your own words to customers who wrote to you in the last 24 hours. Send an approved template instead.',
+            });
+        }
+
         let apiResp: any;
         try {
             apiResp = tpl
@@ -614,6 +654,7 @@ export const sendManualMessage = async (req: express.Request, res: express.Respo
             if (convId) {
                 await whatsAppService
                     .logMessage(convId, targetStoreId, 'outbound', msgType, body, undefined, 'failed', false, {
+                        code: sendErr?.metaCode ?? null,
                         message: sendErr?.message || 'WhatsApp rejected this message.',
                     })
                     .catch(() => { /* the error below is what matters */ });
