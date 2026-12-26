@@ -19,11 +19,13 @@
  * the assistant's expiry rule, the product list and the Windows and Android
  * apps all show the date with no change of their own.
  */
+import db from '../db_client';
 import { generateId } from '../utils/helpers';
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
 
 const n = (v: any) => Number(v) || 0;
+const r2 = (v: number) => Math.round(v * 100) / 100;
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
 /** Refresh products.expiry_date from the open batches. */
@@ -145,4 +147,25 @@ export const trimToStock = async (client: Q, storeId: string, productId: string)
     if (!rows.length) return;
     const excess = r3(n(rows[0].batched) - Math.max(0, n(rows[0].stock)));
     if (excess > 0) await consumeFefo(client, storeId, productId, excess);
+};
+
+/** Batches still on the shelf that expire within `days`, or already have. */
+export const expiringBatches = async (storeId: string, days: number) => {
+    // Catch the batches up with counts and edits before reporting them.
+    const owners = await db.query(
+        `SELECT DISTINCT product_id FROM product_batches WHERE store_id = $1 AND qty_remaining > 0 AND expiry_date <= CURRENT_DATE + $2::int`, [storeId, days]);
+    for (const r of owners.rows) await trimToStock(db, storeId, r.product_id);
+    const { rows } = await db.query(
+        `SELECT b.id, b.product_id, p.name, p.sku, b.batch_no, b.expiry_date, b.qty_remaining,
+                COALESCE(b.unit_cost, p.cost_price, 0) AS unit_cost, p.price,
+                (b.expiry_date - CURRENT_DATE) AS days_left
+           FROM product_batches b JOIN products p ON p.id = b.product_id AND p.store_id = b.store_id
+          WHERE b.store_id = $1 AND b.qty_remaining > 0 AND b.expiry_date IS NOT NULL
+            AND b.expiry_date <= CURRENT_DATE + $2::int
+          ORDER BY b.expiry_date, p.name`, [storeId, days]);
+    return rows.map((r: any) => ({
+        batchId: r.id, productId: r.product_id, name: r.name, sku: r.sku, batchNo: r.batch_no,
+        expiryDate: new Date(r.expiry_date).toISOString().slice(0, 10), daysLeft: n(r.days_left), quantity: n(r.qty_remaining),
+        valueAtCost: r2(n(r.qty_remaining) * n(r.unit_cost)), valueAtPrice: r2(n(r.qty_remaining) * n(r.price)),
+    }));
 };

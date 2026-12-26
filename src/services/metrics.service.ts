@@ -28,11 +28,12 @@ import { isModuleEnabled } from './entitlements.service';
 import { MODULES } from './plans';
 import { NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
 import { lowStockSql } from './reorder';
+import { expiringBatches } from './inventory-depth.service';
 import { getDayStartHour } from '../utils/dayStart';
 import { ResolvedPeriod, resolvePeriod, tradingToday } from './metricsPeriod';
 import { computeBooksHealth, computeVatReport } from '../controllers/books.controller';
 import { BUSINESS_TZ } from '../utils/businessTime';
-import { loadProfitTrend } from './profit.service';
+import { loadProfitTrend, sqlEntryTime } from './profit.service';
 import { isRealGap, loadSalesBridge, SalesBridge } from './sales-bridge.service';
 
 export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books';
@@ -111,6 +112,8 @@ const periodic = (ctx: MetricContext, cur: number, prev: number) => ctx.period.c
 export const LAPSING_DAYS = 60;
 /** How long in stock without a sale before stock counts as dead. */
 export const DEAD_STOCK_DAYS = 60;
+/** How far ahead the expiry warning looks. */
+export const EXPIRING_DAYS = 30;
 
 /**
  * Sales, cost of sales and profit come from the ledger (services/profit), the
@@ -187,18 +190,19 @@ const stockCounts = (ctx: MetricContext) => ctx.memo('stock', async () => {
 });
 
 /** Trend buckets that match the window: hours for a day, days, weeks, months. */
-const trendSeries = async (ctx: MetricContext) => {
+const trendSeries = async (ctx: MetricContext, figure: 'revenue' | 'profit') => {
     const { start, end } = ctx.period;
     const spanDays = (Date.parse(end) - Date.parse(start)) / 86400_000;
     const unit = spanDays <= 1.5 ? 'hour' : spanDays <= 35 ? 'day' : spanDays <= 190 ? 'week' : 'month';
     const tz = process.env.BUSINESS_TZ || process.env.AUTOMATION_TZ || 'Africa/Lusaka';
     // Bucket in the shop's local time, shifted by the trading-day start. Read
     // from the ledger, so the bars add up to the Sales figure beside them.
-    const buckets = await loadProfitTrend(ctx.storeId, start, end, ctx.dayStartHour, at =>
-        `date_trunc('${unit}', (${at} AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AT TIME ZONE 'UTC'`);
+    const buckets = await ctx.memo('trend', () => loadProfitTrend(ctx.storeId, start, end, ctx.dayStartHour, at =>
+        `date_trunc('${unit}', (${at} AT TIME ZONE '${tz.replace(/'/g, '')}') - INTERVAL '${ctx.dayStartHour} hours') AT TIME ZONE 'UTC'`));
+    const worth = (b: (typeof buckets)[number]) => figure === 'profit' ? b.revenue - b.cogs - b.operating : b.revenue;
     const key = (d: Date) => d.toISOString().slice(0, unit === 'hour' ? 13 : 10);
     const byBucket = new Map<string, number>();
-    for (const b of buckets) byBucket.set(key(new Date(b.bucket)), (byBucket.get(key(new Date(b.bucket))) || 0) + b.revenue);
+    for (const b of buckets) byBucket.set(key(new Date(b.bucket)), (byBucket.get(key(new Date(b.bucket))) || 0) + worth(b));
 
     // Walk the buckets so empty ones show as zero rather than vanishing.
     const out: { label: string; value: number }[] = [];
@@ -407,7 +411,15 @@ export const METRICS: MetricDef[] = [
     {
         key: 'revenue_trend', label: 'Sales over time', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
-            const series = await trendSeries(ctx);
+            const series = await trendSeries(ctx, 'revenue');
+            return { value: round2(series.reduce((a, b) => a + b.value, 0)), series };
+        },
+    },
+    {
+        // Adds up to Net profit, as the one above adds up to Net sales.
+        key: 'profit_trend', label: 'Profit over time', format: 'money', scopes: ['home'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const series = await trendSeries(ctx, 'profit');
             return { value: round2(series.reduce((a, b) => a + b.value, 0)), series };
         },
     },
@@ -494,6 +506,52 @@ export const METRICS: MetricDef[] = [
             };
         },
     },
+    /* Asked for by name when the dashboard's extra insights are opened, so the
+       home screen does not pay for them on every refresh. */
+    {
+        key: 'missing_cost', label: 'No cost price', format: 'count', scopes: [], requires: MONEY_READERS,
+        async compute(ctx) {
+            const { missingCost } = await stockCounts(ctx);
+            return {
+                value: missingCost, tone: missingCost > 0 ? 'warn' : 'neutral',
+                note: missingCost > 0 ? 'profit looks higher than it is' : 'every product has a cost',
+                href: missingCost > 0 ? '/inv/items?fix=no-cost' : '/inv/items',
+            };
+        },
+    },
+    {
+        key: 'expiring_stock', label: 'Expiring', format: 'count', scopes: [], requires: ['inventory:read'],
+        async compute(ctx) {
+            const batches = await expiringBatches(ctx.storeId, EXPIRING_DAYS);
+            const count = new Set(batches.map(b => b.productId)).size;
+            const gone = new Set(batches.filter(b => b.daysLeft < 0).map(b => b.productId)).size;
+            return {
+                value: count, tone: gone > 0 ? 'danger' : count > 0 ? 'warn' : 'neutral', href: '/inv/expiry',
+                note: gone > 0 ? `${gone} already expired` : `within ${EXPIRING_DAYS} days`,
+            };
+        },
+    },
+    {
+        // What counts, damage and corrections did to the value of the stock.
+        key: 'stock_adjustments', label: 'Stock differences', format: 'money', scopes: [], requires: MONEY_READERS,
+        async compute(ctx) {
+            const at = sqlEntryTime('je.date', ctx.dayStartHour);
+            const r = await q1(
+                `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS lost
+                   FROM journal_entry_lines l
+                   JOIN journal_entries je ON je.id = l.journal_entry_id AND je.store_id = l.store_id
+                   JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
+                  WHERE l.store_id = $1 AND a.sub_type = 'inventory_adjustment'
+                    AND ${at} >= $2::timestamptz AND ${at} < $3::timestamptz`,
+                [ctx.storeId, ctx.period.start, ctx.period.end],
+            );
+            const lost = round2(n(r.lost));
+            return {
+                value: lost ? -lost : 0, tone: lost > 0 ? 'warn' : 'neutral', href: '/inv/stock-takes',
+                note: lost > 0 ? 'lost or written off, at cost' : lost < 0 ? 'more found than recorded, at cost' : 'none recorded',
+            };
+        },
+    },
 
     /* ---- buying ---- */
     {
@@ -567,6 +625,13 @@ export const METRICS: MetricDef[] = [
         async compute(ctx) {
             const r = await q1(`SELECT COALESCE(SUM(account_balance), 0) AS v, COUNT(*) FILTER (WHERE account_balance > 0)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
             return { value: round2(n(r.v)), note: `${n(r.c)} customer${n(r.c) === 1 ? '' : 's'} on account`, href: '/books#ar_management' };
+        },
+    },
+    {
+        key: 'store_credit', label: 'Customer credit', format: 'money', scopes: [], requires: ['customers:manage'],
+        async compute(ctx) {
+            const r = await q1(`SELECT COALESCE(SUM(store_credit), 0) AS v, COUNT(*) FILTER (WHERE store_credit > 0)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
+            return { value: round2(n(r.v)), note: n(r.c) ? `${plural(n(r.c), 'customer')} can spend it` : 'nobody holds credit', href: '/crm/customers' };
         },
     },
 
@@ -691,6 +756,14 @@ export const METRICS: MetricDef[] = [
             const today = tradingToday(ctx.dayStartHour);
             const vat = await computeVatReport(ctx.storeId, today.slice(0, 8) + '01', today);
             return { value: vat.netPayable, note: 'output less input, month to date', href: '/books#taxes:this_month' };
+        },
+    },
+    {
+        key: 'vat_collected', label: 'VAT collected', format: 'money', scopes: [], requires: ['accounting:manage'],
+        module: MODULES.BOOKS,
+        async compute(ctx) {
+            const vat = await computeVatReport(ctx.storeId, ctx.period.startDay, ctx.period.endDay);
+            return { value: round2(vat.outputTax - vat.refundsTax - vat.cancelledTax), note: 'on sales, less refunds', href: '/books#taxes' };
         },
     },
     {

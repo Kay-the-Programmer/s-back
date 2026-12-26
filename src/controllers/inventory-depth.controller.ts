@@ -3,7 +3,7 @@ import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService } from '../services/accounting.service';
-import { addBatch, consumeFefo, syncProductExpiry, trimToStock } from '../services/inventory-depth.service';
+import { addBatch, consumeFefo, expiringBatches, syncProductExpiry, trimToStock } from '../services/inventory-depth.service';
 
 const n = (v: any) => Number(v) || 0;
 const r2 = (v: number) => Math.round(v * 100) / 100;
@@ -213,23 +213,7 @@ export const labelBatch = async (req: express.Request, res: express.Response) =>
 export const listExpiring = async (req: express.Request, res: express.Response) => {
     const storeId = storeOf(req);
     const days = Math.min(365, Math.max(0, Math.floor(n(req.query.days) || 30)));
-    // Catch the batches up with counts and edits before reporting them.
-    const owners = await db.query(
-        `SELECT DISTINCT product_id FROM product_batches WHERE store_id = $1 AND qty_remaining > 0 AND expiry_date <= CURRENT_DATE + $2::int`, [storeId, days]);
-    for (const r of owners.rows) await trimToStock(db as any, storeId, r.product_id);
-    const { rows } = await db.query(
-        `SELECT b.id, b.product_id, p.name, p.sku, b.batch_no, b.expiry_date, b.qty_remaining,
-                COALESCE(b.unit_cost, p.cost_price, 0) AS unit_cost, p.price,
-                (b.expiry_date - CURRENT_DATE) AS days_left
-           FROM product_batches b JOIN products p ON p.id = b.product_id AND p.store_id = b.store_id
-          WHERE b.store_id = $1 AND b.qty_remaining > 0 AND b.expiry_date IS NOT NULL
-            AND b.expiry_date <= CURRENT_DATE + $2::int
-          ORDER BY b.expiry_date, p.name`, [storeId, days]);
-    const items = rows.map((r: any) => ({
-        batchId: r.id, productId: r.product_id, name: r.name, sku: r.sku, batchNo: r.batch_no,
-        expiryDate: dateOut(r.expiry_date), daysLeft: n(r.days_left), quantity: n(r.qty_remaining),
-        valueAtCost: r2(n(r.qty_remaining) * n(r.unit_cost)), valueAtPrice: r2(n(r.qty_remaining) * n(r.price)),
-    }));
+    const items = await expiringBatches(storeId, days);
     res.json({
         days,
         expired: items.filter(i => i.daysLeft < 0),

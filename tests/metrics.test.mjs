@@ -62,7 +62,7 @@ const db = new pg.Client({ connectionString: DATABASE_URL });
 const STORES = [STORE, STORE2];
 
 const cleanup = async () => {
-    for (const t of ['customer_orders', 'open_tab_items', 'open_tabs', 'room_bookings', 'rooms', 'return_items', 'returns',
+    for (const t of ['customer_orders', 'open_tab_items', 'open_tabs', 'room_bookings', 'rooms', 'return_items', 'returns', 'product_batches',
         'payments', 'sale_items', 'sales', 'customers', 'supplier_invoices', 'notifications', 'products', 'accounts',
         'journal_entry_lines', 'journal_entries', 'store_settings']) {
         await db.query(`DELETE FROM ${t} WHERE store_id = ANY($1)`, [STORES]).catch(() => {});
@@ -96,7 +96,7 @@ const sale = async ({ id, store = STORE, at = 'NOW()', subtotal, discount = 0, t
 
 /** A journal entry beside a planted record: every figure is read from the books. */
 let entries = 0;
-const ACCOUNTS = { cash: ['1010', 'asset', true], inventory: ['1200', 'asset', true], sales_tax_payable: ['2200', 'liability', false], sales_revenue: ['4010', 'revenue', false], cogs: ['5010', 'expense', true] };
+const ACCOUNTS = { cash: ['1010', 'asset', true], inventory: ['1200', 'asset', true], sales_tax_payable: ['2200', 'liability', false], sales_revenue: ['4010', 'revenue', false], cogs: ['5010', 'expense', true], inventory_adjustment: ['6020', 'expense', true] };
 const post = async (store, at, lines) => {
     const id = `je-${RUN}-${++entries}`;
     await db.query(`INSERT INTO journal_entries (id, date, description, source_type, store_id) VALUES ($1, ${at}, 'planted', 'manual', $2)`, [id, store]);
@@ -305,6 +305,32 @@ const run = async () => {
         .toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })).join();
     check('the week chart is the last 7 days, today last, under the right names',
         trend.map(t => t.label).join() === lastSeven && trend.length === 7, trend.map(t => `${t.label} ${t.value}`).join(', '));
+
+    // ── The dashboard's extra insights ────────────────────────────────────
+    const EXTRA = 'missing_cost,expiring_stock,stock_adjustments,store_credit,vat_collected';
+    const sold = (await req('GET', '/metrics?keys=net_profit,profit_trend&period=week', null, OH)).data?.metrics || {};
+    check('the profit chart adds up to the Net profit card',
+        sold.profit_trend?.series?.length === 7 && Math.abs(sold.profit_trend.value - sold.net_profit.value) < 0.01,
+        `chart=${sold.profit_trend?.value} card=${sold.net_profit?.value}`);
+
+    await db.query('UPDATE products SET cost_price = 0 WHERE id = $1', [P_DEAD]);
+    await db.query(
+        `INSERT INTO product_batches (id, store_id, product_id, batch_no, expiry_date, qty_received, qty_remaining, unit_cost, source)
+         VALUES ($1, $3, $4, 'A', CURRENT_DATE - 2, 5, 5, 60, 'opening'), ($2, $3, $4, 'B', CURRENT_DATE + 10, 5, 5, 60, 'opening')`,
+        [`b1-${RUN}`, `b2-${RUN}`, STORE, P_SOLD]);
+    await db.query(`INSERT INTO customers (id, name, store_id, store_credit, account_balance) VALUES ($1, 'Credit Holder', $2, 35, 0)`, [`cu-${RUN}`, STORE]);
+    await post(STORE, 'NOW()', [['inventory_adjustment', 'debit', 40], ['inventory', 'credit', 40]]);
+    const x = (await req('GET', `/metrics?keys=${EXTRA}&period=today`, null, OH)).data?.metrics || {};
+    check('no cost price: the one counted product without a cost, not the untracked ones', x.missing_cost?.value === 1, `got ${x.missing_cost?.value}`);
+    const listed = (await req('GET', '/inventory/expiring?days=30', null, OH)).data;
+    check('expiring counts products, not batches, and names what is already expired',
+        x.expiring_stock?.value === 1 && x.expiring_stock.note === '1 already expired' && listed?.expired?.length === 1 && listed?.expiringSoon?.length === 1,
+        `${JSON.stringify(x.expiring_stock)} list=${listed?.expired?.length}+${listed?.expiringSoon?.length}`);
+    check('stock differences: K40 written off shows as a loss', x.stock_adjustments?.value === -40, `got ${x.stock_adjustments?.value}`);
+    check('customer credit is what customers can still spend', x.store_credit?.value === 35, `got ${x.store_credit?.value}`);
+    check('VAT collected is the tax on the sales in the period', x.vat_collected?.value === 30, `got ${x.vat_collected?.value}`);
+    const hidden = (await req('GET', `/metrics?keys=${EXTRA},profit_trend`, null, CH)).data?.metrics || {};
+    check('a cashier gets none of the money ones', Object.keys(hidden).every(k => k === 'expiring_stock'), Object.keys(hidden).join());
 
     // Bad input is harmless.
     const unknown = await req('GET', '/metrics?keys=revenue,not_a_metric', null, OH);
