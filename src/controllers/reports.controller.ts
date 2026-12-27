@@ -361,20 +361,26 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         const salesByCategoryResult = await db.query(salesByCategoryQuery, channelParams);
 
         // --- Cashflow from Journal Entries ---
-        // Cash means CASH only. Accounts receivable is not cash — counting AR debits
-        // as "inflow" booked credit sales as cash received before any money moved.
+        // Money in and out by every tender: notes, mobile money and bank together.
+        // It counted notes only, so a shop paid by Airtel showed next to no inflow.
+        // Accounts receivable is not money: a credit sale counts once it is paid.
+        // Each entry counts by what it did to the three together, so banking the
+        // day's cash is neither in nor out.
         const cashflowQuery = `
         SELECT
-        DATE(je.date):: text as date,
-            SUM(CASE WHEN jel.type = 'debit' THEN jel.amount ELSE 0 END) as inflow,
-            SUM(CASE WHEN jel.type = 'credit' THEN jel.amount ELSE 0 END) as outflow
-            FROM journal_entries je
-                     JOIN journal_entry_lines jel ON je.id = jel.journal_entry_id
-                     JOIN accounts a ON jel.account_id = a.id
-            WHERE je.date BETWEEN $1 AND $2
-              AND a.sub_type = 'cash'
-              AND je.store_id = $3
-            GROUP BY DATE(je.date)
+        DATE(e.date):: text as date,
+            SUM(GREATEST(e.net, 0)) as inflow,
+            SUM(GREATEST(-e.net, 0)) as outflow
+            FROM (SELECT je.id, je.date,
+                         SUM(CASE WHEN jel.type = 'debit' THEN jel.amount ELSE -jel.amount END) as net
+                    FROM journal_entries je
+                             JOIN journal_entry_lines jel ON je.id = jel.journal_entry_id
+                             JOIN accounts a ON jel.account_id = a.id
+                    WHERE je.date BETWEEN $1 AND $2
+                      AND a.sub_type IN ('cash', 'mobile_money', 'bank')
+                      AND je.store_id = $3
+                    GROUP BY je.id, je.date) e
+            GROUP BY DATE(e.date)
             ORDER BY date ASC;
         `;
         const cashflowResult = await db.query(cashflowQuery, [periodStart, adjustedEndDate, storeId]);
@@ -384,17 +390,17 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         SELECT
         a_dest.name as category,
             SUM(jel_dest.amount) as amount
-            FROM journal_entry_lines jel_source
-            JOIN journal_entries je ON jel_source.journal_entry_id = je.id
+            FROM journal_entries je
             JOIN journal_entry_lines jel_dest ON je.id = jel_dest.journal_entry_id
-            JOIN accounts a_source ON jel_source.account_id = a_source.id
             JOIN accounts a_dest ON jel_dest.account_id = a_dest.id
             WHERE je.store_id = $3
               AND je.date BETWEEN $1 AND $2
-              AND jel_source.type = 'credit'
-              AND a_source.sub_type = 'cash'
               AND jel_dest.type = 'debit'
-              AND a_dest.sub_type IS DISTINCT FROM 'cash'
+              AND COALESCE(a_dest.sub_type, '') NOT IN ('cash', 'mobile_money', 'bank')
+              -- Once per entry, however many tenders paid it.
+              AND EXISTS (SELECT 1 FROM journal_entry_lines src JOIN accounts a_source ON a_source.id = src.account_id
+                           WHERE src.journal_entry_id = je.id AND src.type = 'credit'
+                             AND a_source.sub_type IN ('cash', 'mobile_money', 'bank'))
             GROUP BY a_dest.name
             ORDER BY amount DESC;
         `;
