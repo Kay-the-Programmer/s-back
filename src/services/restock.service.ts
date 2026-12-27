@@ -31,7 +31,10 @@ export const restockList = async (storeId: string, onlyIds?: string[]): Promise<
                 AND ($2::text[] IS NULL OR p.id = ANY($2::text[]))
          )
          SELECT low.id, low.name, low.stock, low.reorder_point,
-                EXTRACT(EPOCH FROM NOW() - low.created_at) / 86400 AS age_days,
+                -- Products are often entered weeks before the shop's first sale.
+                EXTRACT(EPOCH FROM NOW() - GREATEST(low.created_at, (
+                    SELECT MIN(s."timestamp") FROM sales s WHERE s.store_id = $1 AND ${NOT_CANCELLED}
+                ))) / 86400 AS age_days,
                 COUNT(DISTINCT (s."timestamp" AT TIME ZONE '${BUSINESS_TZ}')::date) FILTER (WHERE ${LINE_QUANTITY} > 0)::int AS sold_days,
                 SUM(${LINE_QUANTITY}) AS sold, SUM(${LINE_REVENUE}) AS earned
            FROM low

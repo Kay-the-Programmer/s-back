@@ -26,7 +26,8 @@ export const needsRestock = (p: {
 }): { perDay: number; daysLeft: number } | null => {
     const sold = num(p.sold);
     if (sold <= 0 || num(p.soldDays) < RESTOCK_MIN_DAYS_SOLD) return null;
-    // A product added last week has a week of sales, not a month of them.
+    // A product added last week, or a shop that opened then, has a week of
+    // sales, not a month of them.
     const age = p.ageDays == null ? RESTOCK_WINDOW_DAYS : num(p.ageDays);
     const days = Math.min(RESTOCK_WINDOW_DAYS, Math.max(7, Math.ceil(age)));
     const perDay = sold / days;

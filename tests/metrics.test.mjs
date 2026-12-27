@@ -353,6 +353,11 @@ const run = async () => {
     check('E: it says how fast it goes and what is left',
         wanted.data?.metrics?.restock?.items?.[1]?.units === 8 && wanted.data?.metrics?.restock?.items?.[1]?.perDay === 1.37);
     check('E: and is reminded of', !!about(wanted.data, 'low_stock') && !!about(wanted.data, 'out_of_stock'));
+    // The same sales, in a shop whose first sale was last week: 41 in 9 days.
+    await db.query(`UPDATE sales SET "timestamp" = NOW() - INTERVAL '8 days' WHERE transaction_id = $1`, [`OLD-${RUN}`]);
+    const young = await req('GET', '/metrics?keys=restock', null, OH);
+    check('E: a new shop is paced over the days it has been selling',
+        young.data?.metrics?.restock?.items?.[1]?.perDay === 4.56, JSON.stringify(young.data?.metrics?.restock));
     // Sold down to its level: one message. Sold again below it: none.
     const sell = (stock, n) => db.query('UPDATE products SET stock = $2 WHERE id = $1', [P_STORELOW, stock]).then(() =>
         req('POST', '/sales', {
