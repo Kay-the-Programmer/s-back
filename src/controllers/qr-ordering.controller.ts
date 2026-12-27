@@ -25,10 +25,10 @@ import { getStoreBranding, logSms } from '../services/sms-outreach.service';
 import { ensureModule } from '../middleware/entitlements.middleware';
 import { MODULES } from '../services/entitlements.service';
 import {
-    issueReward, listRewards, lookupReward, redeemReward,
+    issueJoinReward, issueReward, listRewards, lookupReward, redeemReward,
 } from '../services/member-rewards.service';
 import {
-    cleanLabel, getSettings, getVenue, loadOrder, newCodeToken, orderEarnable, presentOrder,
+    cleanLabel, guestByCode, proveGuest, getSettings, getVenue, loadOrder, newCodeToken, orderEarnable, presentOrder,
     DEFAULT_SETTINGS,
 } from '../services/qr-ordering.service';
 import {
@@ -361,7 +361,7 @@ export const listOrders = async (req: express.Request, res: express.Response) =>
 
         const venue = await getVenue(storeId);
         return res.status(200).json(
-            head.rows.map((o: any) => presentOrder(o, byOrder.get(o.id) || [], venue, { includeCustomer: true })),
+            head.rows.map((o: any) => presentOrder(o, byOrder.get(o.id) || [], venue, { forStaff: true })),
         );
     } catch (error) {
         console.error('[qr-ordering] Error listing orders:', error);
@@ -521,7 +521,7 @@ export const acceptOrder = async (req: express.Request, res: express.Response) =
         ).catch(() => { });
 
         return res.status(200).json({
-            order: presentOrder(loaded!.row, loaded!.items, venue, { includeCustomer: true }),
+            order: presentOrder(loaded!.row, loaded!.items, venue, { forStaff: true }),
             tabId,
         });
     } catch (error) {
@@ -566,7 +566,7 @@ export const rejectOrder = async (req: express.Request, res: express.Response) =
         const loaded = await loadOrder(db, storeId, req.params.id);
         const venue = await getVenue(storeId);
         auditService.log(req.user!, 'Table Order Rejected', `${updated.rows[0].table_label}: ${reason}`).catch(() => { });
-        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { includeCustomer: true }) });
+        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { forStaff: true }) });
     } catch (error) {
         console.error('[qr-ordering] Error rejecting order:', error);
         return res.status(500).json({ message: 'Could not turn that order down.' });
@@ -601,7 +601,7 @@ export const releaseOrder = async (req: express.Request, res: express.Response) 
         }
         const loaded = await loadOrder(db, storeId, req.params.id);
         const venue = await getVenue(storeId);
-        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { includeCustomer: true }) });
+        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { forStaff: true }) });
     } catch (error) {
         console.error('[qr-ordering] Error releasing order:', error);
         return res.status(500).json({ message: 'Could not hand that order back.' });
@@ -652,7 +652,7 @@ export const fulfillOrder = async (req: express.Request, res: express.Response) 
             if (cur.rows[0].status === 'fulfilled' && cur.rows[0].sale_id === saleId) {
                 const loaded = await loadOrder(db, storeId, req.params.id);
                 const venue = await getVenue(storeId);
-                return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { includeCustomer: true }) });
+                return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { forStaff: true }) });
             }
             return res.status(409).json({ message: 'That order has already been dealt with.', code: 'ORDER_NOT_LIVE' });
         }
@@ -664,7 +664,7 @@ export const fulfillOrder = async (req: express.Request, res: express.Response) 
 
         const loaded = await loadOrder(db, storeId, req.params.id);
         const venue = await getVenue(storeId);
-        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { includeCustomer: true }) });
+        return res.status(200).json({ order: presentOrder(loaded!.row, loaded!.items, venue, { forStaff: true }) });
     } catch (error) {
         console.error('[qr-ordering] Error fulfilling order:', error);
         return res.status(500).json({ message: 'Could not mark that order sold.' });
@@ -1048,5 +1048,36 @@ export const grantMemberReward = async (req: express.Request, res: express.Respo
     } catch (error) {
         console.error('[qr-ordering] Error granting a reward:', error);
         return res.status(500).json({ message: 'Could not create that reward.' });
+    }
+};
+
+/** GET /qr-ordering/members/phone/:code: whose record this guest's phone is asking for. */
+export const checkMemberPhone = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+    try {
+        const guest = await guestByCode(storeId, req.params.code);
+        if (!guest) return res.status(404).json({ message: 'No phone is waiting with that code.' });
+        return res.status(200).json({ name: guest.name, phone: guest.phone, typedName: guest.details.name });
+    } catch (error) {
+        console.error('[qr-ordering] Error checking a member code:', error);
+        return res.status(500).json({ message: 'Could not check that code.' });
+    }
+};
+
+/** POST /qr-ordering/members/phone/:code: staff agree it is them. Their points and rewards appear on the phone. */
+export const confirmMemberPhone = async (req: express.Request, res: express.Response) => {
+    const storeId = storeOf(req);
+    if (!storeId) return noStore(res);
+    try {
+        const done = await proveGuest(storeId, req.params.code);
+        if (!done) return res.status(404).json({ message: 'No phone is waiting with that code.' });
+        // The welcome reward was held back until now.
+        await issueJoinReward(storeId, done.customerId, await getSettings(storeId))
+            .catch((e: any) => console.error('[qr-ordering] welcome reward:', e?.message));
+        return res.status(200).json({ name: done.name });
+    } catch (error) {
+        console.error('[qr-ordering] Error confirming a member phone:', error);
+        return res.status(500).json({ message: 'Could not confirm that phone.' });
     }
 };

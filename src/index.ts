@@ -14,6 +14,7 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import apiRoutes from './api';
 import { errorMiddleware } from './middleware/error.middleware';
+import { notFound, responseGuard } from './middleware/response-guard.middleware';
 import { idempotency } from './middleware/idempotency.middleware';
 import { csrfGuard, CSRF_HEADER } from './auth/session-cookie';
 import { isIntegrationOrigin } from './services/integrations/clients';
@@ -42,9 +43,13 @@ if (isProduction && !process.env.LENCO_WEBHOOK_SECRET) {
 
 // --- Security headers & response compression ---
 app.use(helmet({
-  // This server is a JSON API; CSP is for HTML documents and would only
-  // interfere with the (non-production) Swagger UI.
-  contentSecurityPolicy: false,
+  // Nothing here is a page: if a browser is ever made to open an answer as one,
+  // it may run and load nothing, and no site may frame it.
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: { defaultSrc: ["'none'"], baseUri: ["'none'"], formAction: ["'none'"], frameAncestors: ["'none'"] },
+  },
+  xFrameOptions: { action: 'deny' },
   // /uploads images are embedded by the frontend on a DIFFERENT origin
   // (Vercel/salepilot.space) — the default same-origin policy would block them.
   crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -90,7 +95,7 @@ const corsOptions: cors.CorsOptions = {
       return callback(null, true);
     } else {
       console.error(`❌ CORS Blocked Origin: "${origin}" (Normalized: "${normalizedOrigin}")`);
-      return callback(new Error(`CORS: Origin ${origin} not allowed`), false);
+      return callback(Object.assign(new Error('CORS: origin not allowed'), { type: 'cors.refused' }), false);
     }
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
@@ -122,6 +127,7 @@ const connectedAppCors = cors({
 });
 const appCors = cors(corsOptions);
 app.use((req, res, next) => (req.path.startsWith('/api/v1/') ? connectedAppCors : appCors)(req, res, next)); // answers preflights too
+app.use('/api', responseGuard);
 // Capture the raw request body so webhook handlers can verify signatures
 // (e.g. WhatsApp's X-Hub-Signature-256 must be computed over the exact bytes).
 // 5mb is ample for JSON payloads — image uploads go through multer (multipart),
@@ -138,7 +144,7 @@ app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 // several staff sign in each morning isn't throttled.
 const authLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
-  limit: 30,
+  limit: Number(process.env.AUTH_FAILURES_PER_10_MIN) || 30,
   skipSuccessfulRequests: true,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
@@ -172,12 +178,13 @@ app.use('/api', csrfGuard);
 app.use('/api', idempotency);
 
 app.use('/api', apiRoutes);
+app.use('/api', notFound);
 
 // --- Swagger Documentation ---
 // Never expose the full API map on the public internet: available in
 // non-production, or in production only when ENABLE_API_DOCS=true is set.
 if (!isProduction || process.env.ENABLE_API_DOCS === 'true') {
-  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  app.use('/api-docs', (_req: express.Request, res: express.Response, next: express.NextFunction) => { res.removeHeader('Content-Security-Policy'); next(); }, swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 }
 
 // --- Basic Route ---
@@ -187,6 +194,8 @@ app.get('/', (req: express.Request, res: express.Response) => {
 
 
 // Serve static files from uploads directory
+// ID documents are opened through a short-lived link instead (storage.service.ts).
+app.use('/uploads/verification', notFound);
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 app.use('/images', express.static(path.join(__dirname, '../public/images')));
 
@@ -294,6 +303,18 @@ const startServer = async () => {
     };
     sweepArchives();
     setInterval(sweepArchives, 24 * 60 * 60 * 1000);
+
+    // Accounts nobody confirmed within a week, and old security records. Daily.
+    // The spike check looks at the last hour, so it runs often.
+    const { checkForSpikes, forgetOldEvents, removeUnconfirmedAccounts } = await import('./services/security-log.service');
+    const tidyAccounts = () => {
+      removeUnconfirmedAccounts().then(n => { if (n) console.log(`[accounts] Removed ${n} never-confirmed account(s)`); })
+        .catch(err => console.error('[accounts] tidy error:', err));
+      forgetOldEvents().catch(err => console.error('[security] tidy error:', err));
+    };
+    tidyAccounts();
+    setInterval(tidyAccounts, 24 * 60 * 60 * 1000);
+    setInterval(() => { checkForSpikes().catch(err => console.error('[security] spike check error:', err)); }, 10 * 60 * 1000);
 
     // WhatsApp marketing automation: send due scheduled/recurring campaigns and
     // evaluate triggers (win-back, welcome, post-purchase) every 5 minutes.

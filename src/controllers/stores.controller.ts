@@ -6,6 +6,8 @@ import { generateId, toCamelCase } from '../utils/helpers';
 import { storeInitService } from '../services/store-init.service';
 import { subscriptionService, SUBSCRIPTION_PLANS, getEffectivePlan } from '../services/subscription.service';
 import { sendStoreOTPVerificationEmail } from '../services/email.service';
+import { CODE_MINUTES, CODE_TRIES, mayEmail, newCode, sameText } from '../services/email-codes';
+import { mailboxKey } from '../services/signup-guard';
 import { invalidateUserCache } from '../middleware/auth.middleware';
 import SocketService from '../services/socket.service';
 import { setEnabledModules } from '../services/entitlements.service';
@@ -60,13 +62,14 @@ export const requestStoreSetupOtp = async (req: express.Request, res: express.Re
       return res.status(400).json({ message: 'A store with this name already exists. Please choose a different name.' });
     }
 
-    const otp = crypto.randomInt(100000, 999999).toString();
-    const expires = new Date();
-    expires.setHours(expires.getHours() + 1); // short-lived; the whole setup happens in one sitting
-
+    if (!(await mayEmail(user.id))) {
+      return res.status(429).json({ message: 'A code was just sent. Check your inbox, or wait a little and try again.' });
+    }
+    const otp = newCode();
     await db.query(
-      'UPDATE users SET store_setup_otp = $1, store_setup_otp_expires = $2, last_verification_sent_at = NOW() WHERE id = $3',
-      [otp, expires, user.id]
+      `UPDATE users SET store_setup_otp = $1, store_setup_otp_attempts = 0,
+              store_setup_otp_expires = NOW() + make_interval(mins => $2) WHERE id = $3`,
+      [otp, CODE_MINUTES, user.id]
     );
 
     // Fire and forget OTP email
@@ -126,13 +129,14 @@ export const registerStore = async (req: express.Request, res: express.Response)
     const hasOtp = otp !== undefined && otp !== null && String(otp).trim() !== '';
     if (hasOtp) {
       const urow = (await db.query(
-        'SELECT store_setup_otp, store_setup_otp_expires FROM users WHERE id = $1',
-        [user.id]
+        `UPDATE users SET store_setup_otp_attempts = store_setup_otp_attempts + 1
+          WHERE id = $1 AND store_setup_otp_attempts < $2 RETURNING store_setup_otp, store_setup_otp_expires`,
+        [user.id, CODE_TRIES]
       )).rows[0];
       if (!urow || !urow.store_setup_otp) {
         return res.status(400).json({ message: 'No verification in progress. Please request a new code.' });
       }
-      if (urow.store_setup_otp !== String(otp).trim()) {
+      if (!sameText(urow.store_setup_otp, String(otp).trim())) {
         return res.status(400).json({ message: 'Invalid verification code.' });
       }
       if (new Date(urow.store_setup_otp_expires) < new Date()) {
@@ -185,17 +189,19 @@ export const registerStore = async (req: express.Request, res: express.Response)
       // counts too: a second email address is easier to get than a second line.
       const phone9 = (normalizedPhone || '').replace(/\D/g, '').slice(-9);
       const phoneKey = phone9.length === 9 ? phone9 : null;
+      // Nor is a second spelling of the same mailbox a second person.
+      const emailKey = user.email ? mailboxKey(user.email) : null;
       let trialUsed = false;
       if (user.role !== 'superadmin') {
         // Two sign-ups at once must not both find the trial unused.
-        for (const who of [user.id, phoneKey].filter(Boolean).sort()) {
+        for (const who of [user.id, phoneKey, emailKey].filter(Boolean).sort()) {
           await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`trial:${who}`]);
         }
         trialUsed = ((await client.query(
-          'SELECT 1 FROM trial_claims WHERE owner_id = $1 OR phone9 = $2 LIMIT 1', [user.id, phoneKey],
+          'SELECT 1 FROM trial_claims WHERE owner_id = $1 OR phone9 = $2 OR email_key = $3 LIMIT 1', [user.id, phoneKey, emailKey],
         )).rowCount ?? 0) > 0;
         if (!trialUsed) {
-          await client.query('INSERT INTO trial_claims (owner_id, phone9, first_shop) VALUES ($1, $2, $3)', [user.id, phoneKey, storeId]);
+          await client.query('INSERT INTO trial_claims (owner_id, phone9, email_key, first_shop) VALUES ($1, $2, $3, $4)', [user.id, phoneKey, emailKey, storeId]);
         }
       }
 
@@ -210,7 +216,7 @@ export const registerStore = async (req: express.Request, res: express.Response)
       // email is already verified (registration OTP or Google sign-in), the
       // store inherits it — no second OTP ceremony.
       const isVerifiedStore = hasOtp || !!user.isVerified;
-      const storeOtp = isVerifiedStore ? null : crypto.randomInt(100000, 999999).toString();
+      const storeOtp = isVerifiedStore ? null : newCode();
       const storeOtpExpires = isVerifiedStore ? null : (() => { const e = new Date(); e.setHours(e.getHours() + 24); return e; })();
 
       await client.query(
@@ -303,12 +309,14 @@ export const verifyStoreRegistration = async (req: express.Request, res: express
     }
 
     const storeRes = await db.query(
-      'SELECT id, verification_token, verification_token_expires FROM stores WHERE id = $1',
-      [storeId]
+      `UPDATE stores SET verification_attempts = verification_attempts + 1
+        WHERE id = $1 AND owner_id = $2 AND verification_attempts < $3
+        RETURNING id, verification_token, verification_token_expires`,
+      [storeId, req.user!.id, CODE_TRIES]
     );
 
     if (storeRes.rows.length === 0) {
-      return res.status(404).json({ message: 'Store not found' });
+      return res.status(404).json({ message: 'Store not found, or too many wrong codes. Contact support.' });
     }
 
     const store = storeRes.rows[0];
@@ -317,7 +325,7 @@ export const verifyStoreRegistration = async (req: express.Request, res: express
       return res.status(400).json({ message: 'Store is already verified or no OTP requested' });
     }
 
-    if (store.verification_token !== String(otp).trim()) {
+    if (!sameText(store.verification_token, String(otp).trim())) {
       return res.status(400).json({ message: 'Invalid OTP' });
     }
 

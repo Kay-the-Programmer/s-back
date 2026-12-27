@@ -59,6 +59,26 @@ const check = (name, ok, detail = '') => {
     console.log(`${ok ? 'PASS' : 'FAIL'} | ${name}${detail ? ' | ' + detail : ''}`);
 };
 
+/**
+ * Everything a customer's phone was sent. Anybody can read a reply, so what the
+ * page leaves off the screen is still given away: cost, SKU and stock are ours.
+ */
+const SHOP_ONLY = ['costPrice', 'cost_price', 'sku', 'trackStock', 'taxClass', 'stock'];
+const leaks = new Set();
+const orderReplies = new Set();
+const noteGuestReply = (method, path, data) => {
+    const route = `${method} ${path.split('?')[0].split('/').slice(3).map(p => (/^(orders|join|me|claim|cancel|bookings)$/.test(p) ? p : ':id')).join('/')}`;
+    const walk = (v) => {
+        if (!v || typeof v !== 'object') return;
+        if (Array.isArray(v.items) && 'estimatedTotal' in v) orderReplies.add(route);
+        for (const [k, inner] of Object.entries(v)) {
+            if (!Array.isArray(v) && SHOP_ONLY.includes(k)) leaks.add(`${route} ${k}`);
+            walk(inner);
+        }
+    };
+    walk(data);
+};
+
 const req = async (method, path, body, headers = {}) => {
     const r = await fetch(API + path, {
         method,
@@ -68,6 +88,7 @@ const req = async (method, path, body, headers = {}) => {
     const text = await r.text();
     let data;
     try { data = JSON.parse(text); } catch { data = text; }
+    if (path.startsWith('/order/')) noteGuestReply(method, path, data);
     return { status: r.status, data };
 };
 
@@ -427,9 +448,29 @@ const main = async () => {
 
     const MEMBER = { 'X-Member-Token': joined.data.memberToken };
 
+    // A phone number is not a secret: typing a regular's shows nothing of theirs.
+    const nosy = await req('GET', `/order/${table1.token}/me`, undefined, MEMBER);
+    check('a phone that only typed a regular’s number sees none of their points, rewards or orders',
+        nosy.status === 200 && nosy.data?.points === null && nosy.data.rewards.length === 0 && nosy.data.orders.length === 0
+        && nosy.data.birthdayOffer === null && /^\d{6}$/.test(joined.data?.proofCode || ''),
+        JSON.stringify(nosy.data).slice(0, 160));
+    const untouched = await db.query('SELECT name, member_token_hash FROM customers WHERE id = $1', [REGULAR_ID]);
+    check('nor does it change their record or sign their own phone out',
+        untouched.rows[0].name !== 'Chanda M Mwale' && untouched.rows[0].member_token_hash === null, untouched.rows[0].name);
+    const again = await req('POST', `/order/${table1.token}/join`, { name: 'Chanda M Mwale', phone: REGULAR_PHONE_INTL }, MEMBER);
+    check('scanning again keeps the same code on the screen',
+        again.data?.memberToken === joined.data.memberToken && again.data?.proofCode === joined.data.proofCode);
+    const PHONE = `/qr-ordering/members/phone/${joined.data.proofCode}`;
+    const whose = await req('GET', PHONE, undefined, WAITER);
+    check('staff are told whose record the code is for', whose.status === 200 && whose.data?.typedName === 'Chanda M Mwale', `status=${whose.status}`);
+    check('a guest cannot confirm themselves', (await req('POST', PHONE, {}, MEMBER)).status === 401);
+    check('staff confirm the phone, once',
+        (await req('POST', PHONE, {}, WAITER)).status === 200 && (await req('POST', PHONE, {}, WAITER)).status === 404);
+    const proven = await req('GET', `/order/${table1.token}/me`, undefined, MEMBER);
+
     check('the birthday reward is offered on the day',
-        joined.data?.birthdayOffer?.discountPercent === 10,
-        JSON.stringify(joined.data?.birthdayOffer));
+        proven.data?.birthdayOffer?.discountPercent === 10,
+        JSON.stringify(proven.data?.birthdayOffer));
 
     const stored = await db.query(
         'SELECT birth_month, birth_day, marketing_opt_in, member_since, member_token_hash FROM customers WHERE id = $1',
@@ -441,10 +482,9 @@ const main = async () => {
         && stored.rows[0].marketing_opt_in === true
         && !!stored.rows[0].member_since,
         JSON.stringify(stored.rows[0]).slice(0, 120));
+    const kept = await db.query('SELECT token_hash FROM member_sessions WHERE customer_id = $1 AND proven_at IS NOT NULL', [REGULAR_ID]);
     check('the member token is stored hashed, never in the clear',
-        stored.rows[0].member_token_hash !== joined.data.memberToken
-        && /^[0-9a-f]{64}$/.test(stored.rows[0].member_token_hash || ''),
-        `hash=${String(stored.rows[0].member_token_hash).slice(0, 16)}…`);
+        kept.rows[0]?.token_hash !== joined.data.memberToken && /^[0-9a-f]{64}$/.test(kept.rows[0]?.token_hash || ''));
 
     const badName = await req('POST', `/order/${table1.token}/join`, { name: '', phone: '0977000111' });
     check('joining without a name is refused', badName.status === 400, `status=${badName.status}`);
@@ -554,6 +594,9 @@ const main = async () => {
     check('the till sees the reward the customer was promised',
         typeof queued?.offerLabel === 'string' && queued.offerLabel.includes('10%'),
         queued?.offerLabel);
+    check('the till still gets the cost it needs to ring the order up',
+        queued?.items?.some(i => i.productId === DRINK_ID && Number(i.costPrice) === 15),
+        JSON.stringify(queued?.items?.map(i => i.costPrice)));
 
     const accepted = await req('POST', `/qr-ordering/orders/${order.id}/accept`, {}, WAITER);
     check('a waiter can take the order onto the table’s bill',
@@ -812,6 +855,12 @@ const main = async () => {
     const foreign = await req('GET', `/order/${table1.token}/me`, undefined, { 'X-Member-Token': 'not-a-real-member-token' });
     check('a made-up member token reads nothing',
         foreign.status === 401, `status=${foreign.status}`);
+
+    const everyReply = ['POST orders', 'GET orders/:id', 'POST orders/:id/cancel', 'POST orders/:id/claim', 'GET me'];
+    check('every kind of reply that carries an order was looked at',
+        everyReply.every(r => orderReplies.has(r)), [...orderReplies].join(', '));
+    check('no reply to a customer’s phone carries the shop’s cost, SKU or stock details',
+        leaks.size === 0, [...leaks].join(', '));
 };
 
 main()

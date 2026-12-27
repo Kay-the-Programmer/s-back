@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { uploadVerificationDocument, getVerificationStatus, verifyStore, verifyPhone } from '../controllers/verification.controller';
-import { protect } from '../middleware/auth.middleware';
+import { openVerificationFile, uploadVerificationDocument, getVerificationStatus, verifyStore, verifyPhone } from '../controllers/verification.controller';
+import { protect, superAdminOnly } from '../middleware/auth.middleware';
 
 const router = Router();
 
@@ -39,16 +39,18 @@ router.post('/upload', protect, uploadVerificationDocument);
  */
 router.get('/status', protect, getVerificationStatus);
 
+router.get('/file/:name', openVerificationFile);
+
 /**
  * @openapi
  * /verification/verify:
  *   post:
  *     tags: [Verification]
- *     summary: Submit a store for admin verification
+ *     summary: Mark a store verified or not (super admin only)
  *     security:
  *       - bearerAuth: []
  */
-router.post('/verify', protect, verifyStore);
+router.post('/verify', protect, superAdminOnly, verifyStore);
 
 /**
  * @openapi

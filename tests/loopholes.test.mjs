@@ -153,7 +153,10 @@ await group('accounts', async () => {
     if (made.d?.id) people.push(made.d.id);
     check('team: adding a cashier does not return a password hash', made.s === 201 && !/hash|\$2[aby]\$/i.test(JSON.stringify(made.d)), made.s);
     const s1 = (await call(cash, 'GET', '/settings')).d, s2 = (await call(owner, 'GET', '/settings')).d;
-    check('settings: only a manager gets the Lenco secret key', !JSON.stringify(s1).includes('secret-of-shop') && s1.lencoReady === true && s2.lencoSecretKey === 'secret-of-shop');
+    check('settings: nobody is sent the Lenco secret key, the owner included', !JSON.stringify([s1, s2]).includes('secret-of-shop') && s1.lencoReady === true && s2.lencoSecretKeySet === true);
+    const key = async () => (await q('SELECT lenco_secret_key k FROM store_settings WHERE store_id = $1', [A]))[0].k;
+    const saved = await call(owner, 'PUT', '/settings', { ...s2, lencoSecretKey: '' });
+    check('settings: saving the form without it keeps the saved one, and does not send it back', saved.s === 200 && await key() === 'secret-of-shop' && !JSON.stringify(saved.d).includes('secret-of-shop'), saved.s);
 });
 
 await group('cancelling', async () => {

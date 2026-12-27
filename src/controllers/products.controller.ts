@@ -206,9 +206,6 @@ export const createProduct = async (req: express.Request, res: express.Response)
             }
         }
 
-        console.log('Creating product with data:', req.body);
-        console.log('Files received:', req.files);
-
         const {
             name, description, sku, barcode, price, stock,
             brand, status, custom_attributes,
@@ -438,9 +435,6 @@ export const createProduct = async (req: express.Request, res: express.Response)
 
 export const updateProduct = async (req: express.Request, res: express.Response) => {
     const { id } = req.params;
-
-    console.log('Request body:', req.body);
-    console.log('Files:', req.files);
 
     // Handle both snake_case (from FormData) and camelCase (from JSON)
     const body = req.body;

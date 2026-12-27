@@ -1,3 +1,4 @@
+import { CODE_MINUTES } from './email-codes';
 import nodemailer from 'nodemailer';
 import { adminDb } from '../firebase';
 import dns from 'node:dns';
@@ -43,11 +44,11 @@ const sendViaBrevo = async (to: string, subject: string, html: string, text?: st
         });
         if (!resp.ok) {
             const body = await resp.text().catch(() => '');
-            console.error(`[email] Brevo API error ${resp.status} for "${subject}" -> ${to}: ${body.slice(0, 300)}`);
+            console.error(`[email] Brevo API error ${resp.status} for "${subject}" -> ${masked(to)}: ${body.slice(0, 300)}`);
             return false;
         }
         const data: any = await resp.json().catch(() => ({}));
-        console.log(`[email] Sent via Brevo: ${data.messageId || '(no id)'} -> ${to}`);
+        console.log(`[email] Sent via Brevo: ${data.messageId || '(no id)'} -> ${masked(to)}`);
         return true;
     } catch (error) {
         console.error('[email] Error sending email via Brevo:', error);
@@ -57,6 +58,9 @@ const sendViaBrevo = async (to: string, subject: string, html: string, text?: st
 
 // ─── Transport 2: SMTP (nodemailer) ────────────────────────────────────────────
 const isProduction = process.env.NODE_ENV === 'production';
+
+/** Enough of an address to recognise it in the log. */
+const masked = (to: unknown): string => String(to).replace(/(^|[\s,<])([^\s@,<])[^\s@,<]*@/g, '$1$2***@');
 
 // Say this once at boot, in EVERY environment, and name NODE_ENV while doing
 // it. Two reasons it is not gated on production:
@@ -131,7 +135,7 @@ export const sendEmail = async (to: string, subject: string, html: string, text?
             // Never print the body here. These messages carry verification
             // codes and password-reset links, and a container log is not the
             // place for either.
-            console.error(`[email] NOT SENT to ${to} ("${subject}"): no BREVO_API_KEY and no SMTP_HOST/USER/PASS. `
+            console.error(`[email] NOT SENT to ${masked(to)} ("${subject}"): no BREVO_API_KEY and no SMTP_HOST/USER/PASS. `
                 + 'Set one in the production environment — registration cannot complete without it.');
         } else {
             console.warn(`\n=== EMAIL NOT SENT (NO BREVO/SMTP CONFIG) ===\nTo: ${to}\nSubject: ${subject}\n\n${text || 'HTML Content (see below)\n' + html}\n=======================================\n`);
@@ -143,8 +147,6 @@ export const sendEmail = async (to: string, subject: string, html: string, text?
                 await adminDb.collection('mail_logs').add({
                     to,
                     subject,
-                    html,
-                    text,
                     timestamp: new Date()
                 });
             } catch (e) { }
@@ -167,6 +169,10 @@ export const sendEmail = async (to: string, subject: string, html: string, text?
         return false;
     }
 };
+
+/** For anything a person typed: a name is not allowed to carry markup into an email. */
+export const escapeHtml = (s: string): string =>
+    s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
 // ─── Shared branded shell ──────────────────────────────────────────────────────
 // Mirrors the email-engine wrapper (email-template.service.ts): logo masthead on
@@ -206,7 +212,7 @@ function buildOtpHtml(otp: string): string {
     <div style="background:${CANVAS};border:1px solid ${HAIRLINE};padding:20px 32px;border-radius:8px;text-align:center;margin:0 0 20px;">
         <span style="font-size:36px;font-weight:800;letter-spacing:0.35em;color:${NAVY};">${otp}</span>
     </div>
-    <p style="margin:0;color:${INK_MUTED};font-size:14px;line-height:20px;">Code expires in 24&nbsp;hours. If you didn't sign up for SalePilot, ignore this email.</p>`);
+    <p style="margin:0;color:${INK_MUTED};font-size:14px;line-height:20px;">Code expires in ${CODE_MINUTES}&nbsp;minutes. If you didn't sign up for SalePilot, ignore this email.</p>`);
 }
 
 // ─── OTP Verification email ────────────────────────────────────────────────────
@@ -245,7 +251,7 @@ export const sendWelcomeEmail = async (email: string, name: string) => {
     const subject = 'Welcome to SalePilot! 🎉 Your email is verified';
     const text = `Hi ${name}, your SalePilot account has been successfully verified. You now have full access to all features.`;
     const html = brandShell(`
-    <h1 style="margin:0 0 12px;color:${INK};font-size:24px;font-weight:600;line-height:32px;letter-spacing:-0.01em;text-align:center;">You're all set, ${name}!</h1>
+    <h1 style="margin:0 0 12px;color:${INK};font-size:24px;font-weight:600;line-height:32px;letter-spacing:-0.01em;text-align:center;">You're all set, ${escapeHtml(name)}!</h1>
     <p style="margin:0 0 24px;color:${INK_MUTED};font-size:16px;line-height:24px;text-align:center;">Your email has been successfully verified. Welcome to SalePilot — your business management platform.</p>
     <div style="background:${CANVAS};border:1px solid ${HAIRLINE};padding:20px 24px;border-radius:8px;margin:0 0 24px;">
         <p style="margin:0 0 12px;font-size:14px;font-weight:700;color:${INK};">Here's what you can do now:</p>

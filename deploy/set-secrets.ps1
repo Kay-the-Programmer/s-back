@@ -24,6 +24,7 @@ $fields = @(
     @{ k = "SMTP_FROM";            q = "Email: From address (e.g. SalePilot <no-reply@salepilot.space>)" },
     @{ k = "EMAIL_FROM";           q = "Email: sender address for Brevo (e.g. no-reply@salepilot.space)" },
     @{ k = "LENCO_WEBHOOK_SECRET"; q = "Lenco: webhook secret (Lenco dashboard > Webhooks)"; secret = $true },
+    @{ k = "TURNSTILE_SECRET_KEY"; q = "Sign-up bot check: Cloudflare Turnstile SECRET key (only after the web app is live with the site key)"; secret = $true },
     @{ k = "SENTRY_DSN";           q = "Sentry: backend DSN (sentry.io > Project > Client Keys)" },
     @{ k = "CLOUDINARY_CLOUD_NAME"; q = "Cloudinary: cloud name" },
     @{ k = "CLOUDINARY_API_KEY";   q = "Cloudinary: API key" },

@@ -60,6 +60,16 @@ export const toIsoInstant = (value: string | Date): string => {
  * @param obj - The object to convert (can be object, array, or primitive).
  * @returns The object with camelCase keys and formatted timestamps.
  */
+/**
+ * Columns no app has a use for. Rows are often read whole (`SELECT *`) and
+ * answered through toCamelCase, so this is where they are left behind.
+ */
+const NEVER_SENT = new Set([
+    'password_hash', 'verification_token', 'verification_attempts', 'reset_password_token', 'store_setup_otp',
+    'store_setup_otp_attempts', 'member_token_hash', 'manager_pin_hash', 'till_pin_hash', 'lenco_secret_key',
+    'app_secret', 'access_token', 'page_access_token', 'user_access_token', 'refresh_token_enc', 'token_version',
+]);
+
 export const toCamelCase = (obj: any): any => {
     if (obj === null || obj === undefined) {
         return obj;
@@ -75,7 +85,7 @@ export const toCamelCase = (obj: any): any => {
 
     const camelCaseObj: any = {};
     for (const key in obj) {
-        if (obj.hasOwnProperty(key)) {
+        if (obj.hasOwnProperty(key) && !NEVER_SENT.has(key)) {
             const camelKey = key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
             let value = obj[key];
 

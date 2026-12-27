@@ -51,7 +51,7 @@ export const notificationSchedulerService = {
                             'INSERT INTO periodic_notification_logs (id, user_id, notification_type) VALUES ($1, $2, $3)',
                             [generateId('notlog'), user.id, tip.key],
                         );
-                        console.log(`[scheduler] Sent ${tip.key} to ${user.email}`);
+                        console.log(`[scheduler] Sent ${tip.key} to user ${user.id}`);
                     }
                 }
             }

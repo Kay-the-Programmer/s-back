@@ -3,7 +3,6 @@ import { forgetDayStartHour } from '../utils/dayStart';
 import express from 'express';
 import db from '../db_client';
 import { auditService } from '../services/audit.service';
-import { roleHasPermission, type Role } from '../auth/rbac';
 import { StoreSettings } from '../types';
 import { toCamelCase } from '../utils/helpers';
 import { isModuleEnabled, MODULES } from '../services/entitlements.service';
@@ -23,18 +22,15 @@ const withoutRoleReportCards = <T extends Record<string, any>>(row: T) => {
 };
 
 /**
- * The shop's Lenco SECRET key moves the shop's money. Every cashier reads the
- * settings, and it used to be in them. Only somebody who may change settings
- * gets it (their form sends it back on save); a till is told whether automatic
- * payments will work, which is all it needs.
+ * The shop's Lenco SECRET key moves the shop's money, so once saved it is
+ * never sent to anybody again, the owner included: a browser keeps settings on
+ * the device. The form is told one is saved, and a till whether automatic
+ * payments will work.
  */
-const settingsFor = (role: unknown, row: Record<string, any>) => {
+const settingsFor = (row: Record<string, any>) => {
     const { lenco_secret_key: secret, ...rest } = withoutRoleReportCards(row);
-    return {
-        ...rest,
-        lenco_ready: !!(String(secret || '').trim() && String(row.lenco_public_key || '').trim()),
-        ...(roleHasPermission(role as Role, 'settings:manage') ? { lenco_secret_key: secret } : {}),
-    };
+    const saved = !!String(secret || '').trim();
+    return { ...rest, lenco_secret_key_set: saved, lenco_ready: saved && !!String(row.lenco_public_key || '').trim() };
 };
 
 /**
@@ -83,6 +79,7 @@ export const ensureStoreSettingsRow = async (storeId: string): Promise<any> => {
         const insert = await db.query(
         `INSERT INTO store_settings (store_id, name, address, phone, email, website, tax_rate, currency, receipt_message, low_stock_threshold, sku_prefix, enable_store_credit, payment_methods, supplier_payment_methods, lenco_public_key, lenco_secret_key, sms_display_name)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         ON CONFLICT (store_id) DO NOTHING
          RETURNING *;`,
         [
         storeId,
@@ -106,7 +103,9 @@ export const ensureStoreSettingsRow = async (storeId: string): Promise<any> => {
         registeredStoreName.trim().slice(0, 20) || 'Store'
         ]
         );
-    return insert.rows[0];
+    if (insert.rowCount) return insert.rows[0];
+    // A new shop's first screen asks from several places at once; another got here first.
+    return (await db.query('SELECT * FROM store_settings WHERE store_id = $1', [storeId])).rows[0];
 };
 
 export const getSettings = async (req: express.Request, res: express.Response) => {
@@ -146,7 +145,7 @@ export const getSettings = async (req: express.Request, res: express.Response) =
                 'SELECT business_types, subscription_plan, subscription_status FROM stores WHERE id = $1',
                 [storeId],
             );
-            return res.status(200).json(toCamelCase(settingsFor(req.user?.role, {
+            return res.status(200).json(toCamelCase(settingsFor({
                 ...created,
                 business_types: firstStore.rows[0]?.business_types ?? [],
                 subscription_plan: firstStore.rows[0]?.subscription_plan ?? null,
@@ -154,7 +153,7 @@ export const getSettings = async (req: express.Request, res: express.Response) =
             })));
         }
 
-        res.status(200).json(toCamelCase(settingsFor(req.user?.role, result.rows[0])));
+        res.status(200).json(toCamelCase(settingsFor(result.rows[0])));
     } catch (error) {
         console.error("Error fetching settings:", error);
         res.status(500).json({ message: "Error fetching settings" });
@@ -209,10 +208,13 @@ export const updateSettings = async (req: express.Request, res: express.Response
         // locked separately until the add-on is purchased).
         const newPub = String(newSettings.lencoPublicKey || '').trim();
         const newSec = String(newSettings.lencoSecretKey || '').trim();
+        const cur = await db.query('SELECT lenco_public_key, lenco_secret_key FROM store_settings WHERE store_id = $1', [storeId]);
+        const curPub = (cur.rows[0]?.lenco_public_key || '').trim();
+        const curSec = (cur.rows[0]?.lenco_secret_key || '').trim();
+        // The form never has the saved secret, so a blank one means "unchanged".
+        // Clearing the public key disconnects the account, secret and all.
+        const secretToSave = newSec || (newPub ? curSec : '');
         if ((newPub || newSec) && req.user?.role !== 'superadmin') {
-            const cur = await db.query('SELECT lenco_public_key, lenco_secret_key FROM store_settings WHERE store_id = $1', [storeId]);
-            const curPub = (cur.rows[0]?.lenco_public_key || '').trim();
-            const curSec = (cur.rows[0]?.lenco_secret_key || '').trim();
             const connectingNewKeys = (newPub && newPub !== curPub) || (newSec && newSec !== curSec);
             if (connectingNewKeys && !(await isModuleEnabled(storeId, MODULES.PAYMENT_GATEWAY))) {
                 return res.status(402).json({
@@ -374,7 +376,7 @@ export const updateSettings = async (req: express.Request, res: express.Response
             newSettings.taxRate, JSON.stringify(newSettings.currency), newSettings.receiptMessage, newSettings.lowStockThreshold,
             newSettings.skuPrefix, newSettings.enableStoreCredit, JSON.stringify(newSettings.paymentMethods), JSON.stringify(newSettings.supplierPaymentMethods),
             newSettings.lencoPublicKey,
-            newSettings.lencoSecretKey,
+            secretToSave,
             // TPIN + trading line, printed on receipts, delivery notes,
             // quotations and invoices.
             // An unset one comes back as null, which String() would store as the
@@ -423,7 +425,7 @@ export const updateSettings = async (req: express.Request, res: express.Response
             [storeId],
         );
         auditService.log(req.user!, 'Settings Updated', 'Store settings were updated.');
-        res.status(200).json(toCamelCase({
+        res.status(200).json(toCamelCase(settingsFor({
             ...result.rows[0],
             business_types: store.rows[0]?.business_types ?? [],
             // Read-only, as on the read above: the client prices capabilities
@@ -431,7 +433,7 @@ export const updateSettings = async (req: express.Request, res: express.Response
             // that has forgotten which tier the shop is on.
             subscription_plan: store.rows[0]?.subscription_plan ?? null,
             subscription_status: store.rows[0]?.subscription_status ?? null,
-        }));
+        })));
     } catch (error) {
         console.error("Error updating settings:", error);
         res.status(500).json({ message: "Error updating settings" });

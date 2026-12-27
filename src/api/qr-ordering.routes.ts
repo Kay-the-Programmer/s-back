@@ -18,12 +18,13 @@
  * on its counter is not doing anything a restaurant is not.
  */
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import {
     listCodes, createCodes, updateCode,
     getQrSettings, saveQrSettings,
     listOrders, acceptOrder, rejectOrder, releaseOrder, fulfillOrder,
     listPromotions, createPromotion, updatePromotion, notifyPromotion,
-    listMembers,
+    listMembers, checkMemberPhone, confirmMemberPhone,
     listMemberRewards, lookupMemberReward, redeemMemberReward, grantMemberReward,
 } from '../controllers/qr-ordering.controller';
 import { protect } from '../middleware/auth.middleware';
@@ -32,6 +33,12 @@ import { MODULES } from '../services/plans';
 import { requireAnyPermission, requirePermission } from '../auth/rbac';
 
 const router = express.Router();
+
+const memberCodeLimiter = rateLimit({
+    windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false,
+    keyGenerator: (req: any) => String(req.user.id),
+    message: { message: 'Too many tries. Wait a minute and try again.' },
+});
 
 /**
  * @openapi
@@ -193,6 +200,10 @@ router.post('/promotions/:id/notify', protect, requirePermission('messaging:send
  *     security: [{ bearerAuth: [] }]
  */
 router.get('/members', protect, requirePermission('customers:read'), listMembers);
+// A guest whose number was already on file shows staff a code. The first call
+// says whose record it is, the second lets that phone see it.
+router.get('/members/phone/:code', protect, requirePermission('sales:perform'), memberCodeLimiter, checkMemberPhone);
+router.post('/members/phone/:code', protect, requirePermission('sales:perform'), memberCodeLimiter, confirmMemberPhone);
 
 /**
  * Rewards: the codes a member carries away from a scan and brings back.

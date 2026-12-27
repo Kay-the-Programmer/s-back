@@ -28,7 +28,7 @@ export class LencoService {
     this._loggedEnv = true;
 
     const key = secretKey || this.getSecretKey();
-    const maskedKey = key ? `${key.substring(0, 6)}...${key.substring(key.length - 4)}` : 'NOT SET';
+    const maskedKey = key ? `${key.substring(0, 7)}...` : 'NOT SET';
     const currentBaseUrl = this.getBaseUrl(key);
 
     console.log(`[LencoService] Initialized with BaseURL: ${currentBaseUrl} and Masked Key: ${maskedKey}`);
@@ -105,7 +105,7 @@ export class LencoService {
 
       const baseUrl = this.getBaseUrl(key);
       const url = `${baseUrl}/collections/mobile-money`;
-      console.log(`Lenco charging mobile money: ${normalizedPhone} (${detectedOperator}) URL: ${url}`);
+      console.log(`Lenco charging mobile money: ${reference} (${detectedOperator})`);
 
       const response = await axios.post(url, {
         amount,

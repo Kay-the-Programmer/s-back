@@ -23,6 +23,54 @@ const UPLOAD_ROOT = path.join(__dirname, '../../uploads');
 
 const sanitizeSegment = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '') || 'misc';
 
+/** How long a link to an ID document works. */
+const PRIVATE_LINK_SECONDS = 10 * 60;
+const PRIVATE_EXT: Record<string, string> = { '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+const PRIVATE_DIR = path.join(UPLOAD_ROOT, 'verification');
+const linkSignature = (name: string, until: string) =>
+    crypto.createHmac('sha256', `private-file:${process.env.JWT_SECRET || 'CHANGE_ME_DEV_ONLY'}`).update(`${name}:${until}`).digest('hex');
+
+/**
+ * ID documents. They are not at any lasting public address: what is stored is
+ * a name, and `privateLink` turns it into a link that stops working after ten
+ * minutes. Older documents are stored as plain addresses and still open.
+ */
+export const savePrivateFile = async (file: Express.Multer.File): Promise<string> => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (isCloudinaryConfigured()) {
+        const saved: any = await new Promise((resolve, reject) => {
+            const up = cloudinary.uploader.upload_stream(
+                { folder: 'salepilot/verification', type: 'authenticated', resource_type: 'image' },
+                (error, result) => (result ? resolve(result) : reject(error || new Error('No result from Cloudinary'))),
+            );
+            streamifier.createReadStream(file.buffer).pipe(up);
+        });
+        return `private:${saved.format}:${saved.public_id}`;
+    }
+    const name = `${Date.now()}-${crypto.randomBytes(16).toString('hex')}${PRIVATE_EXT[ext] ? ext : '.jpg'}`;
+    await fs.promises.mkdir(PRIVATE_DIR, { recursive: true });
+    await fs.promises.writeFile(path.join(PRIVATE_DIR, name), file.buffer);
+    return `/uploads/verification/${name}`;
+};
+
+export const privateLink = (stored: string): string => {
+    const until = String(Math.floor(Date.now() / 1000) + PRIVATE_LINK_SECONDS);
+    const cloud = /^private:([^:]+):(.+)$/.exec(stored);
+    if (cloud) return cloudinary.utils.private_download_url(cloud[2], cloud[1], { type: 'authenticated', resource_type: 'image', expires_at: Number(until) });
+    if (!stored.startsWith('/uploads/verification/')) return stored;
+    const name = path.basename(stored);
+    return `/api/verification/file/${name}?until=${until}&sig=${linkSignature(name, until)}`;
+};
+
+/** The file a link from `privateLink` points at, or null when the link is wrong or old. */
+export const openPrivateLink = (name: string, until: unknown, sig: unknown): { file: string; type: string } | null => {
+    const want = linkSignature(name, String(until));
+    const given = String(sig || '');
+    if (given.length !== want.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(want))) return null;
+    if (!(Number(until) > Date.now() / 1000) || path.basename(name) !== name) return null;
+    return { file: path.join(PRIVATE_DIR, name), type: PRIVATE_EXT[path.extname(name).toLowerCase()] || 'application/octet-stream' };
+};
+
 const saveToLocalDisk = async (file: Express.Multer.File, folder: string): Promise<string> => {
     const safeFolder = sanitizeSegment(folder);
     const dir = path.join(UPLOAD_ROOT, safeFolder);

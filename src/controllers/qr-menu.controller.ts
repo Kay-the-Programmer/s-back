@@ -89,6 +89,17 @@ const memberView = async (
     storeId: string,
     settings: QrOrderSettings,
 ): Promise<Record<string, any>> => {
+    if (!member.proven) {
+        // Only what this phone typed, and the code that lets staff vouch for it.
+        return {
+            member: {
+                id: member.id, name: member.name, phone: member.phone, birthMonth: null, birthDay: null,
+                marketingOptIn: member.marketingOptIn, memberSince: null,
+            },
+            points: null, offers: await activePromotions(storeId), birthdayOffer: null, rewards: [],
+            proofCode: member.proofCode,
+        };
+    }
     const offers: Offer[] = [];
     const birthday = birthdayOffer(member, settings);
     if (birthday) offers.push(birthday);
@@ -222,7 +233,8 @@ export const joinFromCode = async (req: express.Request, res: express.Response) 
         // are a member either way, and the shop can issue one by hand.
         let welcome: Reward | null = null;
         try {
-            welcome = await issueJoinReward(code.storeId, member.id, settings);
+            // An unproven phone is given nothing yet: staff confirming it issues this.
+            if (member.proven) welcome = await issueJoinReward(code.storeId, member.id, settings);
         } catch (e: any) {
             console.error('[qr-menu] Could not issue the welcome reward:', e?.message);
         }
@@ -260,7 +272,7 @@ export const getMemberSelf = async (req: express.Request, res: express.Response)
             `SELECT * FROM customer_orders
               WHERE store_id = $1 AND customer_id = $2
               ORDER BY placed_at DESC LIMIT 10`,
-            [code.storeId, member.id],
+            [code.storeId, member.proven ? member.id : null],
         );
         const ids = orders.rows.map((o: any) => o.id);
         const items = ids.length
@@ -350,7 +362,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
         // The offer is worked out and FROZEN now. A birthday that passes
         // between ordering and paying, or a percentage the owner edits at
         // closing time, must not change what this customer was promised.
-        const offer = member ? birthdayOffer(member, settings) : null;
+        const offer = member?.proven ? birthdayOffer(member, settings) : null;
         const quote = quoteOrder(lines, offer?.discountPercent ?? null, venue);
 
         const client = await (db as any)._pool.connect();
@@ -427,7 +439,7 @@ export const placeOrder = async (req: express.Request, res: express.Response) =>
                 // The phone's proof that this order is its own, for asking
                 // after it and for cancelling it. A guest has no member token.
                 orderToken: signOrderToken(orderId),
-                points: settings.showPoints && member ? await pointsBalance(code.storeId, member.id) : null,
+                points: settings.showPoints && member?.proven ? await pointsBalance(code.storeId, member.id) : null,
             });
         } catch (error) {
             await client.query('ROLLBACK').catch(() => { });
@@ -454,7 +466,7 @@ const mayTouchOrder = (
     row: { id: string; customer_id: string | null },
     member: MemberRecord | null,
 ): boolean => {
-    if (member && row.customer_id === member.id) return true;
+    if (member?.proven && row.customer_id === member.id) return true;
     const ticket = req.get('X-Order-Token') || (typeof req.query.order === 'string' ? req.query.order : '');
     return verifyOrderToken(row.id, ticket);
 };
@@ -725,13 +737,13 @@ export const bookRoomFromCode = async (req: express.Request, res: express.Respon
         const created = await client.query(
             `INSERT INTO room_bookings
                 (id, store_id, room_id, product_id, room_name, guest_name, guest_phone, customer_id,
-                 check_in, check_out, rate, status, note, source, created_by_name)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'reserved',$12,'qr',$13)
+                 check_in, check_out, rate, status, note, source, created_by_name, member_session)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'reserved',$12,'qr',$13,$14)
              RETURNING *`,
             [
                 id, code.storeId, roomId, room.product_id, room.name,
                 member.name, member.phone, member.id,
-                checkIn, checkOut, Number(room.rate), note, member.name,
+                checkIn, checkOut, Number(room.rate), note, member.name, member.session,
             ],
         );
         await client.query('COMMIT');
@@ -785,9 +797,9 @@ export const listOwnBookings = async (req: express.Request, res: express.Respons
         const venue = await getVenue(code.storeId);
         const res2 = await db.query(
             `SELECT * FROM room_bookings
-              WHERE store_id = $1 AND customer_id = $2
+              WHERE store_id = $1 AND customer_id = $2 AND ($3::text IS NULL OR member_session = $3)
               ORDER BY check_in DESC LIMIT 10`,
-            [code.storeId, member.id],
+            [code.storeId, member.id, member.session],
         );
         return res.status(200).json({
             bookings: res2.rows.map((row: any) => {

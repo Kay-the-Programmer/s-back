@@ -262,6 +262,15 @@ export interface MemberRecord {
     birthDay: number | null;
     marketingOptIn: boolean;
     memberSince: string | null;
+    /**
+     * False for a phone that only typed this customer's number. It can order
+     * as them, which costs them nothing, but sees nothing about them until
+     * staff confirm `proofCode`.
+     */
+    proven: boolean;
+    proofCode: string | null;
+    /** Hash of an unproven phone's token: which bookings are its own. */
+    session: string | null;
 }
 
 const presentMember = (row: any): MemberRecord => ({
@@ -272,6 +281,22 @@ const presentMember = (row: any): MemberRecord => ({
     birthDay: row.birth_day === null || row.birth_day === undefined ? null : Number(row.birth_day),
     marketingOptIn: row.marketing_opt_in === true,
     memberSince: row.member_since ? new Date(row.member_since).toISOString() : null,
+    proven: true,
+    proofCode: null,
+    session: null,
+});
+
+/** What an unproven phone may know about the customer: only what it typed. */
+const presentGuest = (session: any): MemberRecord => ({
+    id: session.customer_id,
+    name: session.details.name,
+    phone: session.details.phone,
+    birthMonth: null, birthDay: null,
+    marketingOptIn: session.details.optIn === true,
+    memberSince: null,
+    proven: false,
+    proofCode: session.code,
+    session: session.token_hash,
 });
 
 /** Resolve a member from the token their phone holds. Scoped to the store, so a token from one venue cannot read another. */
@@ -286,7 +311,40 @@ export const memberByToken = async (
         'SELECT * FROM customers WHERE store_id = $1 AND member_token_hash = $2',
         [storeId, hashMemberToken(token)],
     );
-    return res.rowCount === 0 ? null : presentMember(res.rows[0]);
+    if (res.rowCount) return presentMember(res.rows[0]);
+    const { rows: [session] } = await client.query(
+        'SELECT * FROM member_sessions WHERE store_id = $1 AND token_hash = $2', [storeId, hashMemberToken(token)]);
+    if (!session) return null;
+    if (!session.proven_at) return presentGuest(session);
+    const { rows: [customer] } = await client.query('SELECT * FROM customers WHERE id = $1 AND store_id = $2', [session.customer_id, storeId]);
+    return customer ? presentMember(customer) : null;
+};
+
+/** The phone waiting behind a code a guest is showing to staff. */
+export const guestByCode = async (storeId: string, code: string) => {
+    const { rows } = await db.query(
+    `SELECT s.token_hash, s.details, c.id AS customer_id, c.name, c.phone
+       FROM member_sessions s JOIN customers c ON c.id = s.customer_id
+      WHERE s.store_id = $1 AND s.code = $2 AND s.proven_at IS NULL
+        AND s.created_at > NOW() - INTERVAL '30 days'`,
+    [storeId, String(code || '').trim()]);
+    // Two phones showing the same digits: vouch for neither rather than guess.
+    return rows.length === 1 ? rows[0] : null;
+};
+
+/** Staff have seen the person: this phone is theirs, and what it typed is them speaking. */
+export const proveGuest = async (storeId: string, code: string): Promise<{ customerId: string; name: string } | null> => {
+    const guest = await guestByCode(storeId, code);
+    if (!guest) return null;
+    const done = await db.query('UPDATE member_sessions SET proven_at = NOW() WHERE token_hash = $1 AND proven_at IS NULL', [guest.token_hash]);
+    if (!done.rowCount) return null;
+    const d = guest.details;
+    const { rows } = await db.query(
+        `UPDATE customers SET name = $3, birth_month = COALESCE($4, birth_month), birth_day = COALESCE($5, birth_day),
+                marketing_opt_in = COALESCE($6, marketing_opt_in), member_since = COALESCE(member_since, NOW())
+          WHERE id = $1 AND store_id = $2 RETURNING name`,
+        [guest.customer_id, storeId, d.name, d.birthMonth, d.birthDay, d.optIn]);
+    return { customerId: guest.customer_id, name: rows[0].name };
 };
 
 export interface JoinInput {
@@ -330,8 +388,13 @@ export interface JoinOptions {
  * speaking for themselves. A blank is never written over something the venue
  * already knows.
  *
- * Returns the raw token ONCE. Re-joining rotates it, which is also how a
- * customer who clears their browser gets back in — by giving the same number.
+ * A phone number is not a secret, though, so giving one that already belongs to
+ * a customer proves nothing by itself. That used to open their points, birthday
+ * and reward codes to anybody, change their details, and sign their own phone
+ * out. Such a phone is now a guest of that record until staff confirm the code
+ * on its screen (`proveGuest`); only what it typed is shown back to it.
+ *
+ * Returns the raw token ONCE.
  */
 export const joinMember = async (
     storeId: string,
@@ -360,11 +423,22 @@ export const joinMember = async (
 
     if (existing.rowCount > 0) {
         const row = existing.rows[0];
-        // Keep the token this phone already holds when it is this member's
-        // own. Rotating it here would sign them out of the tab they left open.
-        const keeping = !!existingHash && row.member_token_hash === existingHash;
-        const token = keeping ? existingRaw : fresh;
-        const hash = keeping ? existingHash! : hashMemberToken(fresh);
+        const { rows: [known] } = existingHash ? await client.query(
+            'SELECT * FROM member_sessions WHERE token_hash = $1 AND customer_id = $2 AND store_id = $3', [existingHash, row.id, storeId],
+        ) : { rows: [] };
+        const itsOwn = !!existingHash && (row.member_token_hash === existingHash || !!known?.proven_at);
+        if (!itsOwn) {
+            // Scanning a second code keeps the first one's token, and so its code.
+            if (known) return { member: presentGuest(known), token: existingRaw, isNew: false };
+            const { rows: [session] } = await client.query(
+                `INSERT INTO member_sessions (token_hash, store_id, customer_id, code, details)
+                 VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+                [hashMemberToken(fresh), storeId, row.id, String(crypto.randomInt(100000, 1000000)), JSON.stringify({
+                    name, phone, birthMonth: hasBirthday ? month : null, birthDay: hasBirthday ? day : null,
+                    optIn: typeof input.optIn === 'boolean' ? input.optIn : null,
+                })]);
+            return { member: presentGuest(session), token: fresh, isNew: false };
+        }
 
         const updated = await client.query(
             `UPDATE customers
@@ -375,17 +449,16 @@ export const joinMember = async (
                     -- NULL means the form did not ask; only an explicit answer
                     -- moves their consent, in either direction.
                     marketing_opt_in = COALESCE($7, marketing_opt_in),
-                    member_since = COALESCE(member_since, NOW()),
-                    member_token_hash = $8
+                    member_since = COALESCE(member_since, NOW())
               WHERE id = $1 AND store_id = $2
               RETURNING *`,
             [
                 row.id, storeId, name, phone,
                 hasBirthday ? month : null, hasBirthday ? day : null,
-                typeof input.optIn === 'boolean' ? input.optIn : null, hash,
+                typeof input.optIn === 'boolean' ? input.optIn : null,
             ],
         );
-        return { member: presentMember(updated.rows[0]), token, isNew: false };
+        return { member: presentMember(updated.rows[0]), token: existingRaw, isNew: false };
     }
 
     const token = fresh;
@@ -1053,15 +1126,16 @@ export const venueCanTakeOrders = async (
  *
  * Shared on purpose: when the member's screen says "2 × Mosi, K60" the queue
  * card beside the beer taps has to say the same thing, and two presenters drift
- * the first time either is touched. `includeCustomer` is the only difference —
- * the phone already knows who it is, and the till needs the name to carry the
- * drinks over.
+ * the first time either is touched. `forStaff` is the only difference: the till
+ * needs the name to carry the drinks over, and the cost, SKU and stock details
+ * to ring the order up. A customer's phone must never be sent those, because
+ * anybody can read a reply whether or not the page shows it.
  */
 export const presentOrder = (
     row: any,
     items: any[],
     config: { taxRatePct: number; pricesIncludeTax: boolean },
-    opts: { includeCustomer?: boolean } = {},
+    opts: { forStaff?: boolean } = {},
 ): Record<string, any> => {
     const lines = (items || []).map((i: any) => ({
         id: i.id,
@@ -1092,7 +1166,10 @@ export const presentOrder = (
         tableLabel: row.table_label,
         status: row.status,
         note: row.note ?? null,
-        items: lines,
+        items: opts.forStaff
+            ? lines
+            : lines.map(({ id, productId, name, price, quantity, unitOfMeasure, note }) =>
+                ({ id, productId, name, price, quantity, unitOfMeasure, note })),
         itemCount: round2(lines.reduce((n, l) => n + l.quantity, 0)),
         ...quote,
         offerLabel: row.offer_label ?? null,
@@ -1105,7 +1182,7 @@ export const presentOrder = (
         tabId: row.tab_id ?? null,
         saleId: row.sale_id ?? null,
         decidedReason: row.decided_reason ?? null,
-        ...(opts.includeCustomer
+        ...(opts.forStaff
             ? {
                 customerId: row.customer_id ?? null,
                 customerName: row.customer_name ?? null,

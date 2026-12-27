@@ -665,8 +665,7 @@ GENERATION PARAMETERS:
         if (error.message?.includes('429')) errorMessage += ' (Quota exceeded - try again later)';
 
         res.status(500).json({
-            message: errorMessage,
-            detail: error.message
+            message: errorMessage
         });
     }
 };

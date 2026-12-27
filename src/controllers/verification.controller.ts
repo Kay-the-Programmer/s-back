@@ -22,7 +22,18 @@ const upload = multer({
     }
 });
 
-import { storageService } from '../services/storage.service';
+import { openPrivateLink, privateLink, savePrivateFile } from '../services/storage.service';
+
+const withLinks = (docs: VerificationDocument[] | null) => (docs || []).map(d => ({ ...d, url: privateLink(d.url) }));
+
+/** GET /verification/file/:name: the link itself is the permission, and it runs out. */
+export const openVerificationFile = (req: express.Request, res: express.Response) => {
+    const found = openPrivateLink(req.params.name, req.query.until, req.query.sig);
+    if (!found) return res.status(404).json({ message: 'This link has run out. Open the document from Settings again.' });
+    res.removeHeader('Content-Security-Policy'); // the browser's own PDF viewer needs to load itself
+    res.type(found.type);
+    return res.sendFile(found.file, { cacheControl: false }, err => { if (err && !res.headersSent) res.status(404).json({ message: 'Not found.' }); });
+};
 
 export const uploadVerificationDocument = [
     upload.single('document'),
@@ -39,9 +50,7 @@ export const uploadVerificationDocument = [
                 return res.status(400).json({ message: 'No file uploaded' });
             }
 
-            // Upload to cloud storage
-            // Use 'verification' folder
-            const fileUrl = await storageService.uploadFile(file, 'verification');
+            const fileUrl = await savePrivateFile(file);
 
             const docId = generateId('doc');
             const newDoc: VerificationDocument = {
@@ -60,7 +69,7 @@ export const uploadVerificationDocument = [
         WHERE id = $2
       `, [JSON.stringify(newDoc), storeId]);
 
-            return res.status(201).json(newDoc);
+            return res.status(201).json(withLinks([newDoc])[0]);
 
         } catch (error) {
             console.error('Error uploading document:', error);
@@ -97,7 +106,7 @@ export const getVerificationStatus = async (req: express.Request, res: express.R
 
         return res.json({
             isVerified: is_verified,
-            verificationDocuments: verification_documents || [],
+            verificationDocuments: withLinks(verification_documents),
             isEmailVerified: userRow.email_verified ?? false,
             isPhoneVerified: !!userRow.phone,
             phoneNumber: userRow.phone || null,
@@ -115,10 +124,13 @@ export const verifyPhone = async (req: express.Request, res: express.Response) =
         const user = req.user!;
         if (!user) return res.status(401).json({ message: 'Unauthorized' });
 
-        const { phoneIdToken, phoneNumber } = req.body;
-        if (!phoneIdToken || !phoneNumber) {
-            return res.status(400).json({ message: 'phoneIdToken and phoneNumber are required.' });
+        const { phoneIdToken } = req.body;
+        if (!phoneIdToken) {
+            return res.status(400).json({ message: 'phoneIdToken is required.' });
         }
+        // Only the number the code was sent to. The one in the request is
+        // whatever the caller typed, which proves nothing.
+        let phoneNumber: string;
 
         // Verify the Firebase ID token from phone auth
         const { adminApp } = await import('../firebase');
@@ -128,7 +140,7 @@ export const verifyPhone = async (req: express.Request, res: express.Response) =
                 if (!decoded.phone_number) {
                     return res.status(400).json({ message: 'No phone number in token.' });
                 }
-                // Optionally compare phoneNumber with decoded.phone_number for extra security
+                phoneNumber = decoded.phone_number;
             } catch (authError) {
                 console.error('[verifyPhone] Firebase token verification failed:', authError);
                 return res.status(401).json({ message: 'Invalid phone authentication token.' });
@@ -150,20 +162,12 @@ export const verifyPhone = async (req: express.Request, res: express.Response) =
     }
 };
 
-// Admin only
+/** Super admin only: a shop must not be able to vouch for itself, or for another shop. */
 export const verifyStore = async (req: express.Request, res: express.Response) => {
     try {
         const { storeId, status } = req.body; // status: boolean
-        const user = req.user!;
 
-        // Check if user is admin/superadmin (simplified check)
-        // In a real app, middleware handles this.
-        // Assuming req.user.role is populated.
-        if (user.role !== 'admin' && user.role !== 'superadmin') {
-            return res.status(403).json({ message: 'Forbidden' });
-        }
-
-        await db.query('UPDATE stores SET is_verified = $1 WHERE id = $2', [status, storeId]);
+        await db.query('UPDATE stores SET is_verified = $1 WHERE id = $2', [status === true, storeId]);
 
         // --- Push Notification for Verification ---
         try {

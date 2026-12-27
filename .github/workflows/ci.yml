@@ -40,6 +40,8 @@ jobs:
       # test:loopholes runs, which answers in its place.
       LENCO_API_BASE_URL: http://127.0.0.1:5098
       LENCO_SECRET_KEY: ci-only-lenco-key
+      # Every suite signs up from one address.
+      SIGNUPS_PER_HOUR_PER_IP: '1000'
 
     steps:
       - uses: actions/checkout@v4

@@ -3,20 +3,19 @@ import express from 'express';
 import {
     loginUser,
     registerUser,
-    registerCustomer,
-    registerSupplier,
     getCurrentUser,
     forgotPassword,
     changePassword,
     googleLogin,
-    verifyEmail,
     verifyRegistration,
     resendVerificationEmail,
     resetPassword,
     signOutEverywhere,
     logout
 } from '../controllers/auth.controller';
-import { protect } from '../middleware/auth.middleware';
+import { protect, superAdminOnly } from '../middleware/auth.middleware';
+import { botCheck, checkNewEmail, codeEmailLimiter, loginLimiters, signupLimiter } from '../services/signup-guard';
+import { confirmTwoStep, startTwoStep, turnOffTwoStep, twoStepLimiter, twoStepStatus } from '../controllers/security.controller';
 import { setTillPin, getTillPin, switchCashier } from '../controllers/till-pin.controller';
 
 const router = express.Router();
@@ -48,7 +47,7 @@ const router = express.Router();
  *                 token: { type: string }
  *                 user: { $ref: '#/components/schemas/User' }
  */
-router.post('/login', loginUser);
+router.post('/login', ...loginLimiters, loginUser);
 
 /**
  * @openapi
@@ -66,12 +65,15 @@ router.post('/google', googleLogin);
  *     tags: [Auth]
  *     summary: Register a new admin user
  */
-router.post('/register', registerUser);
-router.post('/register-customer', registerCustomer);
-router.post('/register-supplier', registerSupplier);
+router.post('/register', signupLimiter, checkNewEmail, botCheck, registerUser);
+// Customer and supplier accounts are retired, and no app asks for one. Left
+// open they were only a second door for bots.
+router.post(['/register-customer', '/register-supplier'], (_req, res) => {
+    res.status(410).json({ message: 'This kind of account is no longer offered. Please sign up with a business account.' });
+});
 
 // Password Reset
-router.post('/forgot-password', forgotPassword);
+router.post('/forgot-password', codeEmailLimiter, forgotPassword);
 router.post('/reset-password', resetPassword);
 
 // Email Verification.
@@ -79,9 +81,13 @@ router.post('/reset-password', resetPassword);
 // unverified account is never issued a token, so it can only complete
 // verification through these public, email-addressed endpoints. Brute-force is
 // bounded by the strict authLimiter applied to them in index.ts.
-router.post('/verify-email', verifyEmail);
+// A code on its own used to be enough here, so one guess was tried against
+// every waiting account. No email SalePilot sends uses this address.
+router.post('/verify-email', (_req, res) => {
+    res.status(410).json({ message: 'Please enter your email address and the code we sent you.' });
+});
 router.post('/verify-registration', verifyRegistration);
-router.post('/resend-verification', resendVerificationEmail);
+router.post('/resend-verification', codeEmailLimiter, resendVerificationEmail);
 
 /**
  * @openapi
@@ -106,6 +112,12 @@ router.post('/logout', logout);
 router.post('/change-password', protect, changePassword);
 router.get('/till-pin', protect, getTillPin);
 router.put('/till-pin', protect, setTillPin);
+
+// The second sign-in step (super admin only).
+router.get('/two-step', protect, superAdminOnly, twoStepStatus);
+router.post('/two-step/start', protect, superAdminOnly, twoStepLimiter, startTwoStep);
+router.post('/two-step/confirm', protect, superAdminOnly, twoStepLimiter, confirmTwoStep);
+router.post('/two-step/off', protect, superAdminOnly, twoStepLimiter, turnOffTwoStep);
 router.post('/till-switch', protect, switchCashier);
 
 export default router;

@@ -15,6 +15,7 @@ import {
 } from '../controllers/releases.controller';
 import releaseUpload from '../middleware/release-upload.middleware';
 import { protect, superAdminOnly } from '../middleware/auth.middleware';
+import { securityOverview } from '../controllers/security.controller';
 import { appUsageReport } from '../controllers/inventory-depth.controller';
 
 const router = express.Router();
@@ -32,6 +33,7 @@ const router = express.Router();
  *         description: List of all stores
  */
 router.get('/stores', protect, superAdminOnly, listStores);
+router.get('/security', protect, superAdminOnly, securityOverview);
 // Which apps shops actually open — the data for deciding what to cut.
 router.get('/analytics/app-usage', protect, superAdminOnly, appUsageReport);
 
