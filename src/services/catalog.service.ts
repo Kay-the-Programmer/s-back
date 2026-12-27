@@ -115,7 +115,6 @@ const PLAN_SEED: CatalogPlan[] = PLANS.map(p => ({
 
 // --- Schema + seeding --------------------------------------------------------
 
-let seeded = false;
 
 export const ensureCatalogSeeded = async (): Promise<void> => {
     await db.query(`
@@ -351,7 +350,6 @@ export const ensureCatalogSeeded = async (): Promise<void> => {
         for (const p of PLAN_SEED) await writePlan(p);
         console.log(`[catalog] seeded ${PLAN_SEED.length} subscription plans.`);
     }
-    seeded = true;
     invalidateCache();
 };
 
@@ -464,9 +462,6 @@ const invalidateCache = () => {
     planCachedAt = 0;
 };
 
-/** Drop the cached catalogue so the next read goes to the database. */
-export const refreshCatalog = (): void => invalidateCache();
-
 const loadModules = async (): Promise<CatalogModule[]> => {
     if (moduleCache && fresh(moduleCachedAt)) return moduleCache;
     try {
@@ -566,21 +561,6 @@ export const effectivePlans = async (includeInactive = false): Promise<Effective
 };
 
 /**
- * One tier as configured. Withdrawn tiers are included, because a store on one
- * still has to be told what it is on and still has to be charged for it.
- *
- * An unknown or missing id resolves to the cheapest tier on sale, which is
- * what `DEFAULT_PLAN` meant before the packaging became configurable.
- */
-export const effectivePlan = async (planId?: string | null): Promise<EffectivePlan> => {
-    const all = await effectivePlans(true);
-    const found = planId ? all.find(p => p.id === planId) : undefined;
-    if (found) return found;
-    const onSale = all.filter(p => p.active).sort((a, b) => a.price - b.price);
-    return onSale[0] || seedAsEffective(PLANS[0]);
-};
-
-/**
  * Whether the catalogue marks a capability as included on every tier.
  *
  * This is the Super Admin's "included on every tier" tick. The seed's
@@ -638,13 +618,6 @@ export const modulesForPlan = async (planId?: string | null): Promise<string[]> 
     const plan = await getPlan(planId);
     if (plan) return [...plan.moduleIds];
     return [...ALL_MODULES];
-};
-
-/** Monthly AI request allowance for a plan (-1 unlimited; 0 when unknown). */
-export const getPlanAiLimit = async (planId?: string | null): Promise<number> => {
-    if (!planId) return 0;
-    const plan = await getPlan(planId);
-    return plan ? plan.aiRequestsLimit : 0;
 };
 
 /** Page-key -> module-id map for entitlement gating (only non-core, gated pages). */
@@ -759,5 +732,3 @@ export const deletePlan = async (id: string): Promise<void> => {
     await db.query('DELETE FROM catalog_plans WHERE id = $1', [id]);
     invalidateCache();
 };
-
-export const catalogReady = () => seeded;

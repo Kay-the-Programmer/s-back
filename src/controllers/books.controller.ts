@@ -10,6 +10,8 @@
  * All routes are admin-only (mounted under /accounting).
  */
 import { UNPAID_EXPENSE_SQL } from './expenses.controller';
+import { CUSTOMERS_OWE_SQL, SUPPLIER_BILLS_OWED_SQL } from '../services/receivables';
+import { cents as round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
 import { accountingService } from '../services/accounting.service';
@@ -18,13 +20,14 @@ import { moneyFormatter } from '../utils/storeMoney';
 import { getDayStartHour } from '../utils/dayStart';
 import { dayEndIso, dayStartIso, localDateOf } from '../utils/businessTime';
 import { COST_OF_SALES, afterInclusive, sqlEntryTime } from '../services/profit.service';
+import { MONEY_SUB_TYPES } from '../services/payment-methods';
+import { stockValueSql } from '../services/reorder';
 
 const storeOf = (req: express.Request): string | undefined =>
     (req as any).tenant?.storeId || req.user?.currentStoreId;
 
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
-const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
 /** [from, to] as inclusive days; defaults to this month so far. */
 const periodOf = (req: express.Request) => {
@@ -257,8 +260,12 @@ export const getJournalPage = async (req: express.Request, res: express.Response
         const accountId = typeof req.query.accountId === 'string' && req.query.accountId ? req.query.accountId : null;
         const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
-        const where: string[] = ['je.store_id = $1', 'je.date >= $2::date', 'je.date < ($3::date + 1)'];
-        const params: any[] = [storeId, from, to];
+        // The same trading day as the Profit & Loss, so its entries add up to it.
+        const h = await getDayStartHour(storeId);
+        const at = sqlEntryTime('je.date', h);
+        const endsAt = afterInclusive(dayEndIso(to, h));
+        const where: string[] = ['je.store_id = $1', `${at} >= $2::timestamptz`, `${at} < $3::timestamptz`];
+        const params: any[] = [storeId, dayStartIso(from, h), endsAt];
         if (accountId) {
             params.push(accountId);
             where.push(`EXISTS (SELECT 1 FROM journal_entry_lines x WHERE x.journal_entry_id = je.id AND x.account_id = $${params.length})`);
@@ -299,8 +306,8 @@ export const getJournalPage = async (req: express.Request, res: express.Response
                 const closing = await db.query(
                     `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
                        FROM journal_entry_lines l JOIN journal_entries je ON je.id = l.journal_entry_id AND je.store_id = l.store_id
-                      WHERE l.store_id = $1 AND l.account_id = $2 AND je.date < ($3::date + 1)`,
-                    [storeId, accountId, to],
+                      WHERE l.store_id = $1 AND l.account_id = $2 AND ${at} < $3::timestamptz`,
+                    [storeId, accountId, endsAt],
                 );
                 // Entries newer than this page (within the period) come off first.
                 let newerNet = 0;
@@ -350,17 +357,21 @@ export const getTakings = async (req: express.Request, res: express.Response) =>
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
         const { from, to } = periodOf(req);
         await accountingService.ensureCoreAccounts(storeId);
+        // The same trading day as the Profit & Loss: a bar's 01:00 takings
+        // belong to the night they were made.
+        const h = await getDayStartHour(storeId);
+        const at = sqlEntryTime('je.date', h);
         const { rows } = await db.query(
             `SELECT a.id, a.name, a.sub_type,
-                    COALESCE(SUM(CASE WHEN l.type = 'debit' AND je.date >= $2::date AND je.date < ($3::date + 1) THEN l.amount END), 0) AS money_in,
-                    COALESCE(SUM(CASE WHEN l.type = 'credit' AND je.date >= $2::date AND je.date < ($3::date + 1) THEN l.amount END), 0) AS money_out,
-                    COALESCE(SUM(CASE WHEN je.date < ($3::date + 1) THEN CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END END), 0) AS balance
+                    COALESCE(SUM(CASE WHEN l.type = 'debit' AND ${at} >= $2::timestamptz AND ${at} < $3::timestamptz THEN l.amount END), 0) AS money_in,
+                    COALESCE(SUM(CASE WHEN l.type = 'credit' AND ${at} >= $2::timestamptz AND ${at} < $3::timestamptz THEN l.amount END), 0) AS money_out,
+                    COALESCE(SUM(CASE WHEN ${at} < $3::timestamptz THEN CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END END), 0) AS balance
                FROM accounts a
                LEFT JOIN journal_entry_lines l ON l.account_id = a.id AND l.store_id = a.store_id
                LEFT JOIN journal_entries je ON je.id = l.journal_entry_id AND je.store_id = a.store_id
-              WHERE a.store_id = $1 AND a.sub_type IN ('cash', 'mobile_money', 'bank')
+              WHERE a.store_id = $1 AND a.sub_type = ANY($4::text[])
               GROUP BY a.id ORDER BY a.number`,
-            [storeId, from, to],
+            [storeId, dayStartIso(from, h), afterInclusive(dayEndIso(to, h)), [...MONEY_SUB_TYPES]],
         );
         res.json({
             period: { from, to },
@@ -397,26 +408,24 @@ export const computeBooksHealth = async (storeId: string, opts: { withCauses?: b
         {
             key: 'inventory', label: 'Stock value',
             ledger: await gl('inventory'),
-            // Untracked items (room nights, made-to-order dishes) never enter
-            // the stock account, so their stock figure is not stock value.
-            records: await one(`SELECT COALESCE(SUM(stock * cost_price), 0) FROM products WHERE store_id = $1 AND status = 'active' AND track_stock IS NOT FALSE`),
+            records: await one(`SELECT ${stockValueSql()} FROM products WHERE store_id = $1`),
             hint: 'Stock was added or valued without a matching entry (for example before costs were set). Do a stock take, or post an opening-stock adjustment.',
         },
         {
             key: 'receivables', label: 'Customers owe you',
             ledger: await gl('accounts_receivable'),
-            records: await one(`SELECT COALESCE(SUM(account_balance), 0) FROM customers WHERE store_id = $1`),
+            records: await one(CUSTOMERS_OWE_SQL),
             hint: 'A customer balance was changed outside an invoice, payment or refund. Check recent manual entries.',
         },
         {
-            key: 'payables', label: 'You owe suppliers',
+            key: 'payables', label: 'Bills and expenses to pay',
             ledger: await gl('accounts_payable', true),
             // What is really owed: an overpaid bill owes nothing (it does not
             // owe a negative amount), so an overpayment shows as a difference
             // here instead of quietly netting against other bills.
             // Expenses taken on account are owed too, until they are paid.
             records: round2(
-                await one(`SELECT COALESCE(SUM(GREATEST(amount - amount_paid, 0)), 0) FROM supplier_invoices WHERE store_id = $1`)
+                await one(SUPPLIER_BILLS_OWED_SQL)
                 + await one(`SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE store_id = $1 AND ${UNPAID_EXPENSE_SQL}`)),
             hint: 'A bill paid more than once, or a bill from before 16 Nov 2026 still at the full order value. Void any duplicate payment; run the bill reconciliation for old bills.',
         },

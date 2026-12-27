@@ -48,7 +48,7 @@ const product = (over = {}) => ({
 
 const sale = (over = {}) => ({
     transactionId: 's1', timestamp: '2026-06-15T09:00:00.000Z', customerId: null, customerName: null,
-    total: 100, subtotal: 100, discount: 0, amountPaid: 100, paymentsTotal: 100,
+    total: 100, subtotal: 100, discount: 0, amountPaid: 100, owed: 0, paymentsTotal: 100,
     paymentStatus: 'paid', fulfillmentStatus: 'fulfilled', dueDate: null,
     attendedBy: 'Ada', attendedById: 'u1', channel: 'pos', ...over,
 });
@@ -451,12 +451,12 @@ test('a match is not', () => {
 
 console.log('\nincomplete sales');
 test('money still owed on an old sale', () => {
-    const f = incompleteSaleFindings([sale({ timestamp: '2026-06-14T09:00:00Z', amountPaid: 40, paymentStatus: 'partially_paid' })], POLICY, ASOF);
+    const f = incompleteSaleFindings([sale({ timestamp: '2026-06-14T09:00:00Z', amountPaid: 40, owed: 60, paymentStatus: 'partially_paid' })], POLICY, ASOF);
     assert.equal(f.length, 1);
     assert.equal(f[0].facts.owed, 60);
 });
 test('a sale rung up minutes ago is in progress, not incomplete', () => {
-    assert.equal(incompleteSaleFindings([sale({ timestamp: '2026-06-15T10:29:00Z', amountPaid: 0, paymentStatus: 'unpaid' })], POLICY, ASOF).length, 0);
+    assert.equal(incompleteSaleFindings([sale({ timestamp: '2026-06-15T10:29:00Z', amountPaid: 0, owed: 100, paymentStatus: 'unpaid' })], POLICY, ASOF).length, 0);
 });
 test('paid but not handed over is its own problem', () => {
     const f = incompleteSaleFindings([sale({ timestamp: '2026-06-14T09:00:00Z', fulfillmentStatus: 'pending' })], POLICY, ASOF);
@@ -464,7 +464,7 @@ test('paid but not handed over is its own problem', () => {
     assert.ok(f[0].title.includes('not fulfilled'));
 });
 test('a cancelled sale is over, not incomplete', () => {
-    assert.equal(incompleteSaleFindings([sale({ timestamp: '2026-06-01T09:00:00Z', fulfillmentStatus: 'cancelled', amountPaid: 0, paymentStatus: 'unpaid' })], POLICY, ASOF).length, 0);
+    assert.equal(incompleteSaleFindings([sale({ timestamp: '2026-06-01T09:00:00Z', fulfillmentStatus: 'cancelled', amountPaid: 0, owed: 100, paymentStatus: 'unpaid' })], POLICY, ASOF).length, 0);
 });
 
 console.log('\nduplicate sales');

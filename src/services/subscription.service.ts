@@ -1,9 +1,9 @@
+import { round2 } from '../utils/money';
 import db from '../db_client';
 // @ts-ignore
 import { v4 as uuidv4 } from 'uuid';
 import axios from 'axios';
 import dotenv from 'dotenv';
-import { invalidateUserCache } from '../middleware/auth.middleware';
 import LencoService from './lenco.service';
 import { notifyStoreOwner } from './email-template.service';
 import { setEnabledModules } from './entitlements.service';
@@ -128,6 +128,9 @@ const normalizeCycle = (c?: string): BillingCycle => (c === 'annual' || c === 'y
 export const chargeForCycle = (monthlyPrice: number, cycle: BillingCycle): number =>
     cycle === 'annual' ? Math.round(monthlyPrice * 12 * (1 - ANNUAL_DISCOUNT_PERCENT / 100)) : monthlyPrice;
 
+/** A subscription payment that was really made. Pending and cancelled rows have no date paid, and are not income. */
+export const PAID = `paid_at IS NOT NULL`;
+
 export const subscriptionService = {
     getPlans,
     getPlanById,
@@ -186,7 +189,7 @@ const openPayment = (p: {
     await returnHeldCredit(client, p.storeId);
     const { rows } = await client.query('SELECT discount_balance FROM stores WHERE id = $1', [p.storeId]);
     const discount = Math.max(0, Math.min(Number(rows[0]?.discount_balance) || 0, p.charge));
-    const amount = Math.round((p.charge - discount) * 100) / 100;
+    const amount = round2(p.charge - discount);
     if (discount > 0) {
         await client.query('UPDATE stores SET discount_balance = discount_balance - $1 WHERE id = $2', [discount, p.storeId]);
     }

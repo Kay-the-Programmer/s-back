@@ -1,7 +1,6 @@
 import { DEFAULT_THRESHOLDS } from './override-rules';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
-import { StoreSettings, Account, Category } from '../types';
 import { categoryHierarchy, initialAccountsData, BUSINESS_TYPES, MENU_SECTIONS, isHospitalityType } from '../utils/initial-data';
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
@@ -24,7 +23,7 @@ export class StoreInitService {
         await q.query('UPDATE stores SET business_types = $1 WHERE id = $2', [businessTypes, storeId]);
 
         await this.seedSettings(q, storeId, storeName, phone, address, isHospitality);
-        const accountsMap = await this.seedAccounts(q, storeId);
+        await this.seedAccounts(q, storeId);
         if (isHospitality) {
             await this.seedMenuSections(q, storeId, hospitalityTypes);
         } else {

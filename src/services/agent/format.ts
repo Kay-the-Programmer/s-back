@@ -9,68 +9,62 @@
  * A rule that called `new Date()` inside itself would quietly make the agent
  * non-deterministic at midnight.
  *
- * DAY BOUNDARIES ARE UTC, and every answer says so in its basis lines. A store
- * two hours ahead of UTC has a "today" that starts at 02:00 local, which is
- * before any shop opens, so the window holds a full trading day — but it is
- * stated rather than assumed, because a shopkeeper comparing the agent with the
- * till roll deserves to know where the line was drawn.
+ * DAYS ARE THE SHOP'S TRADING DAYS (utils/businessTime), the ones Reports and
+ * the dashboard use. They used to be UTC days, which begin at 02:00 in Lusaka:
+ * a bar's sales between midnight and two were told apart from the rest of the
+ * night, and "today" here was never the dashboard's today. Every answer still
+ * says where the line was drawn, in the shop's own time.
  */
 
 import type { AgentContext, AgentMetric, AgentPlan, AgentTable } from './types';
 import { num, round2 } from './rules';
+import { BUSINESS_TZ, dayStartIso, localDateOf } from '../../utils/businessTime';
+import { tradingToday } from '../metricsPeriod';
+import { addDays } from '../receivables';
 
 export type Window = { from: Date; to: Date; label: string; days: number };
 
-const startOfUtcDay = (d: Date): Date =>
-    new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+/** What a window needs from the run: the instant, and when the shop's day starts. */
+type Anchor = Pick<AgentContext, 'asOf' | 'dayStartHour'>;
 
-const addDays = (d: Date, n: number): Date => new Date(d.getTime() + n * 86400000);
+/** The half-open window of trading days [first, last]. */
+const daysWindow = (first: string, last: string, label: string, { dayStartHour }: Anchor): Window => ({
+    from: new Date(dayStartIso(first, dayStartHour)),
+    to: new Date(dayStartIso(addDays(last, 1), dayStartHour)),
+    label,
+    days: Math.round((Date.parse(last) - Date.parse(first)) / 86400000) + 1,
+});
+
+const todayOf = (at: Anchor): string => tradingToday(at.dayStartHour, at.asOf.getTime());
 
 /** `today`, `week`, … → a half-open window ending at the end of `asOf`'s day. */
-export const windowForPeriod = (period: string, asOf: Date): Window => {
-    const dayStart = startOfUtcDay(asOf);
-    const tomorrow = addDays(dayStart, 1);
+export const windowForPeriod = (period: string, at: Anchor): Window => {
+    const today = todayOf(at);
+    const [year, month] = [today.slice(0, 4), Number(today.slice(5, 7))];
+    const firstOf = (m: number) => `${year}-${String(m).padStart(2, '0')}-01`;
     switch (period) {
-        case 'yesterday':
-            return { from: addDays(dayStart, -1), to: dayStart, label: 'yesterday', days: 1 };
-        case 'week':
-            return { from: addDays(dayStart, -6), to: tomorrow, label: 'the last 7 days', days: 7 };
-        case 'month': {
-            const from = new Date(Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), 1));
-            return { from, to: tomorrow, label: 'this month', days: Math.max(1, Math.round((tomorrow.getTime() - from.getTime()) / 86400000)) };
-        }
-        case 'quarter': {
-            const q = Math.floor(asOf.getUTCMonth() / 3) * 3;
-            const from = new Date(Date.UTC(asOf.getUTCFullYear(), q, 1));
-            return { from, to: tomorrow, label: 'this quarter', days: Math.max(1, Math.round((tomorrow.getTime() - from.getTime()) / 86400000)) };
-        }
-        case 'year': {
-            const from = new Date(Date.UTC(asOf.getUTCFullYear(), 0, 1));
-            return { from, to: tomorrow, label: 'this year', days: Math.max(1, Math.round((tomorrow.getTime() - from.getTime()) / 86400000)) };
-        }
+        case 'yesterday': return daysWindow(addDays(today, -1), addDays(today, -1), 'yesterday', at);
+        case 'week': return daysWindow(addDays(today, -6), today, 'the last 7 days', at);
+        case 'month': return daysWindow(firstOf(month), today, 'this month', at);
+        case 'quarter': return daysWindow(firstOf(Math.floor((month - 1) / 3) * 3 + 1), today, 'this quarter', at);
+        case 'year': return daysWindow(firstOf(1), today, 'this year', at);
         case 'today':
-        default:
-            return { from: dayStart, to: tomorrow, label: 'today', days: 1 };
+        default: return daysWindow(today, today, 'today', at);
     }
 };
 
 /** A rolling window of N whole days, the last of which is `asOf`'s own day. */
-export const windowForDays = (days: number, asOf: Date): Window => {
+export const windowForDays = (days: number, at: Anchor): Window => {
     const n = Math.max(1, Math.round(num(days)));
-    const dayStart = startOfUtcDay(asOf);
-    return {
-        from: addDays(dayStart, -(n - 1)),
-        to: addDays(dayStart, 1),
-        label: n === 1 ? 'today' : `the last ${n} days`,
-        days: n,
-    };
+    const today = todayOf(at);
+    return daysWindow(addDays(today, -(n - 1)), today, n === 1 ? 'today' : `the last ${n} days`, at);
 };
 
 /** The window an action's params ask for: an explicit period wins over days. */
-export const windowFor = (params: Record<string, unknown>, asOf: Date): Window => {
-    if (typeof params.period === 'string') return windowForPeriod(params.period, asOf);
-    if (params.days !== undefined && params.days !== null) return windowForDays(num(params.days), asOf);
-    return windowForPeriod('today', asOf);
+export const windowFor = (params: Record<string, unknown>, at: Anchor): Window => {
+    if (typeof params.period === 'string') return windowForPeriod(params.period, at);
+    if (params.days !== undefined && params.days !== null) return windowForDays(num(params.days), at);
+    return windowForPeriod('today', at);
 };
 
 /** One money format for the whole agent, and it never rounds to the nearest unit. */
@@ -135,4 +129,8 @@ export const planOf = (
 
 /** The line every answer carries: when it was taken, and on what boundary. */
 export const windowBasis = (w: Window, asOf: Date): string =>
-    `Window: ${w.label} — ${w.from.toISOString().slice(0, 16).replace('T', ' ')} to ${w.to.toISOString().slice(0, 16).replace('T', ' ')} UTC, as of ${asOf.toISOString().slice(0, 16).replace('T', ' ')} UTC.`;
+    `Window: ${w.label} — ${shopTime(w.from)} to ${shopTime(w.to)}, as of ${shopTime(asOf)} (shop time).`;
+
+/** '2026-12-26 06:00' on the shop's clock. */
+const shopTime = (d: Date): string =>
+    `${localDateOf(d)} ${new Intl.DateTimeFormat('en-GB', { timeZone: BUSINESS_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d)}`;

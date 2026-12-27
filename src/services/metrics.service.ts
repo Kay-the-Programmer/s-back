@@ -1,4 +1,5 @@
 import { moneyFormatter } from '../utils/storeMoney';
+import { num as n, round2 } from '../utils/money';
 /**
  * THE metrics layer — every summary number any client shows is defined here.
  * --------------------------------------------------------------------------
@@ -26,17 +27,19 @@ import db from '../db_client';
 import { Permission, Role, roleHasPermission } from '../auth/rbac';
 import { isModuleEnabled } from './entitlements.service';
 import { MODULES } from './plans';
-import { NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY } from '../utils/revenue';
-import { lowStockSql } from './reorder';
+import { NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY, SALE_NET_OF_REFUNDS } from '../utils/revenue';
+import { lowStockSql, stockRetailSql, stockValueSql } from './reorder';
+import { CUSTOMERS_OWE_SQL, SUPPLIER_BILLS_OWED_SQL } from './receivables';
 import { expiringBatches } from './inventory-depth.service';
 import { getDayStartHour } from '../utils/dayStart';
 import { ResolvedPeriod, resolvePeriod, tradingToday } from './metricsPeriod';
 import { computeBooksHealth, computeVatReport } from '../controllers/books.controller';
 import { BUSINESS_TZ } from '../utils/businessTime';
+import { DEAD_STOCK_DAYS } from './automation';
 import { loadProfitTrend, sqlEntryTime } from './profit.service';
 import { isRealGap, loadSalesBridge, SalesBridge } from './sales-bridge.service';
 
-export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books';
+export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books' | 'orders';
 export type MetricFormat = 'money' | 'count' | 'pct' | 'number';
 export type MetricTone = 'neutral' | 'good' | 'warn' | 'danger';
 
@@ -94,11 +97,6 @@ interface MetricDef {
 
 /* ---------------------------------------------------------------- helpers */
 
-const n = (v: unknown): number => {
-    const x = Number(v);
-    return Number.isFinite(x) ? x : 0;
-};
-const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
 const q1 = async (sql: string, params: unknown[]) => (await db.query(sql, params)).rows[0] || {};
 
 const deltaPct = (cur: number, prev: number): number | null =>
@@ -110,8 +108,6 @@ const periodic = (ctx: MetricContext, cur: number, prev: number) => ctx.period.c
 
 /** How long without a purchase before a customer counts as lapsing. ONE rule. */
 export const LAPSING_DAYS = 60;
-/** How long in stock without a sale before stock counts as dead. */
-export const DEAD_STOCK_DAYS = 60;
 /** How far ahead the expiry warning looks. */
 export const EXPIRING_DAYS = 30;
 
@@ -120,7 +116,7 @@ export const EXPIRING_DAYS = 30;
  * one figure Reports and Books → Profit & Loss also show. How they are reached
  * from the sales themselves is services/sales-bridge.
  */
-type SalesTotals = Pick<SalesBridge, 'goods' | 'delivery' | 'salesMade' | 'orders' | 'refunds' | 'refundCount' | 'cancelled' | 'other' | 'unexplained'> & {
+type SalesTotals = Pick<SalesBridge, 'goods' | 'delivery' | 'salesMade' | 'orders' | 'averageSale' | 'refunds' | 'refundCount' | 'cancelled' | 'other' | 'unexplained'> & {
     revenue: number; cogs: number; grossProfit: number; expenses: number; netProfit: number; realGap: boolean;
 };
 const salesTotals = (ctx: MetricContext, start: string, end: string): Promise<SalesTotals> =>
@@ -148,7 +144,7 @@ const booksHealth = (ctx: MetricContext) =>
     ctx.memo('books-health', () => computeBooksHealth(ctx.storeId, { withCauses: false }));
 
 const NO_SALES: SalesTotals = {
-    goods: 0, delivery: 0, salesMade: 0, orders: 0, refunds: 0, refundCount: 0, cancelled: 0, other: 0, unexplained: 0,
+    goods: 0, delivery: 0, salesMade: 0, orders: 0, averageSale: 0, refunds: 0, refundCount: 0, cancelled: 0, other: 0, unexplained: 0,
     revenue: 0, cogs: 0, grossProfit: 0, expenses: 0, netProfit: 0, realGap: false,
 };
 
@@ -180,8 +176,8 @@ const stockCounts = (ctx: MetricContext) => ctx.memo('stock', async () => {
         // stock chip of the same name in the inventory list it opens.
         `SELECT COUNT(*) FILTER (WHERE ${lowStockSql('p', '$2')} AND p.stock > 0)::int AS low,
                 COUNT(*) FILTER (WHERE ${lowStockSql('p', '$2')} AND p.stock <= 0)::int AS out,
-                COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)) FILTER (WHERE p.status = 'active'), 0) AS value_cost,
-                COALESCE(SUM(p.stock * COALESCE(p.price, 0)) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE), 0) AS value_retail,
+                ${stockValueSql('p')} AS value_cost,
+                ${stockRetailSql('p')} AS value_retail,
                 COUNT(*) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE AND COALESCE(p.cost_price, 0) = 0)::int AS missing_cost
            FROM products p WHERE p.store_id = $1`,
         [ctx.storeId, ctx.settings.lowStockThreshold],
@@ -194,7 +190,7 @@ const trendSeries = async (ctx: MetricContext, figure: 'revenue' | 'profit') => 
     const { start, end } = ctx.period;
     const spanDays = (Date.parse(end) - Date.parse(start)) / 86400_000;
     const unit = spanDays <= 1.5 ? 'hour' : spanDays <= 35 ? 'day' : spanDays <= 190 ? 'week' : 'month';
-    const tz = process.env.BUSINESS_TZ || process.env.AUTOMATION_TZ || 'Africa/Lusaka';
+    const tz = BUSINESS_TZ;
     // Bucket in the shop's local time, shifted by the trading-day start. Read
     // from the ledger, so the bars add up to the Sales figure beside them.
     const buckets = await ctx.memo('trend', () => loadProfitTrend(ctx.storeId, start, end, ctx.dayStartHour, at =>
@@ -240,6 +236,20 @@ const trendSeries = async (ctx: MetricContext, figure: 'revenue' | 'profit') => 
     }
     return out;
 };
+
+/** Every online order that was not cancelled, and what they came to (the Orders page). */
+const onlineOrders = (ctx: MetricContext) => ctx.memo('online-orders', async () => {
+    const r = await q1(
+        `SELECT COUNT(*)::int AS orders, COUNT(*) FILTER (WHERE s.fulfillment_status = 'pending')::int AS pending,
+                COALESCE(SUM(${SALE_NET_OF_REFUNDS('COALESCE(ret.net, 0)')}), 0) AS value
+           FROM sales s
+           LEFT JOIN (SELECT original_sale_id, SUM(subtotal_amount) AS net FROM returns WHERE store_id = $1 GROUP BY original_sale_id) ret
+                  ON ret.original_sale_id = s.transaction_id
+          WHERE s.store_id = $1 AND s.channel = 'online' AND ${NOT_CANCELLED}`,
+        [ctx.storeId],
+    );
+    return { orders: n(r.orders), pending: n(r.pending), value: round2(n(r.value)) };
+});
 
 /* --------------------------------------------------------------- catalogue */
 
@@ -293,11 +303,7 @@ export const METRICS: MetricDef[] = [
         key: 'aov', label: 'Average sale', format: 'money', scopes: ['home', 'sales'], requires: MONEY_READERS,
         async compute(ctx) {
             const [c, p] = await Promise.all([current(ctx), previous(ctx)]);
-            // Per sale made, from those sales: other income is not a sale.
-            const each = (t: typeof c) => (t.orders ? (t.goods - t.refunds) / t.orders : 0);
-            const cur = each(c);
-            const prev = each(p);
-            return { value: round2(cur), ...periodic(ctx, cur, prev), upIsGood: true };
+            return { value: c.averageSale, ...periodic(ctx, c.averageSale, p.averageSale), upIsGood: true };
         },
     },
     {
@@ -477,7 +483,7 @@ export const METRICS: MetricDef[] = [
         key: 'dead_stock', label: 'Not selling', format: 'count', scopes: ['inventory'], requires: ['inventory:read'],
         async compute(ctx) {
             const r = await q1(
-                `SELECT COUNT(*)::int AS c, COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)), 0) AS v
+                `SELECT COUNT(*)::int AS c, ${stockValueSql('p')} AS v
                    FROM products p
                   WHERE p.store_id = $1 AND p.status = 'active' AND p.track_stock IS NOT FALSE AND p.stock > 0
                     AND COALESCE(p.created_at, NOW() - INTERVAL '1 year') < NOW() - ($2 || ' days')::interval
@@ -558,24 +564,20 @@ export const METRICS: MetricDef[] = [
         key: 'payables', label: 'You owe suppliers', format: 'money', scopes: ['procure', 'books'], requires: ['suppliers:manage'],
         async compute(ctx) {
             const r = await q1(
-                `SELECT COALESCE(SUM(GREATEST(amount - COALESCE(amount_paid, 0), 0)), 0) AS owed, COUNT(*)::int AS c
-                   FROM supplier_invoices WHERE store_id = $1 AND status IS DISTINCT FROM 'paid' AND amount - COALESCE(amount_paid, 0) > 0`,
+                SUPPLIER_BILLS_OWED_SQL,
                 [ctx.storeId],
             );
-            return { value: round2(n(r.owed)), note: `${n(r.c)} unpaid bill${n(r.c) === 1 ? '' : 's'}`, href: '/books#ap_management' };
+            return { value: round2(n(r.owed)), note: `${n(r.bills)} unpaid bill${n(r.bills) === 1 ? '' : 's'}`, href: '/books#ap_management' };
         },
     },
     {
         key: 'overdue_bills', label: 'Overdue bills', format: 'money', scopes: ['home', 'procure', 'books'], requires: ['suppliers:manage'],
         async compute(ctx) {
             const r = await q1(
-                `SELECT COALESCE(SUM(GREATEST(amount - COALESCE(amount_paid, 0), 0)), 0) AS owed, COUNT(*)::int AS c
-                   FROM supplier_invoices
-                  WHERE store_id = $1 AND status IS DISTINCT FROM 'paid' AND amount - COALESCE(amount_paid, 0) > 0
-                    AND (status = 'overdue' OR due_date < CURRENT_DATE)`,
+                `${SUPPLIER_BILLS_OWED_SQL} AND (status = 'overdue' OR due_date < CURRENT_DATE)`,
                 [ctx.storeId],
             );
-            const c = n(r.c);
+            const c = n(r.bills);
             return {
                 value: round2(n(r.owed)), tone: c > 0 ? 'danger' : 'good', note: `${c} bill${c === 1 ? '' : 's'} past due`, href: '/books#ap_management',
                 attention: c > 0 ? { key: 'overdue_bills', severity: 'danger', message: `${c} supplier bill${c === 1 ? ' is' : 's are'} overdue`, href: '/books#ap_management' } : null,
@@ -623,8 +625,8 @@ export const METRICS: MetricDef[] = [
     {
         key: 'receivables', label: 'Customers owe you', format: 'money', scopes: ['home', 'crm', 'books'], requires: ['customers:manage'],
         async compute(ctx) {
-            const r = await q1(`SELECT COALESCE(SUM(account_balance), 0) AS v, COUNT(*) FILTER (WHERE account_balance > 0)::int AS c FROM customers WHERE store_id = $1`, [ctx.storeId]);
-            return { value: round2(n(r.v)), note: `${n(r.c)} customer${n(r.c) === 1 ? '' : 's'} on account`, href: '/books#ar_management' };
+            const r = await q1(CUSTOMERS_OWE_SQL, [ctx.storeId]);
+            return { value: round2(n(r.owed)), note: `${n(r.customers)} customer${n(r.customers) === 1 ? '' : 's'} on account`, href: '/books#ar_management' };
         },
     },
     {
@@ -732,6 +734,25 @@ export const METRICS: MetricDef[] = [
         },
     },
     {
+        key: 'online_orders', label: 'Orders', format: 'count', scopes: ['orders'], requires: ['sales:read'],
+        compute: async ctx => ({ value: (await onlineOrders(ctx)).orders, note: 'cancelled orders left out' }),
+    },
+    {
+        key: 'online_pending', label: 'Pending', format: 'count', scopes: ['orders'], requires: ['sales:read'],
+        compute: async ctx => ({ value: (await onlineOrders(ctx)).pending }),
+    },
+    {
+        key: 'online_value', label: 'Order value', format: 'money', scopes: ['orders'], requires: MONEY_READERS,
+        compute: async ctx => ({ value: (await onlineOrders(ctx)).value, note: 'after refunds, without tax or delivery' }),
+    },
+    {
+        key: 'online_average', label: 'Average order', format: 'money', scopes: ['orders'], requires: MONEY_READERS,
+        async compute(ctx) {
+            const o = await onlineOrders(ctx);
+            return { value: o.orders ? round2(o.value / o.orders) : 0 };
+        },
+    },
+    {
         key: 'top_seller_today', label: 'Top seller today', format: 'count', scopes: ['bar'], requires: ['sales:read'],
         app: 'hospitality',
         async compute(ctx) {
@@ -789,8 +810,6 @@ export const METRICS: MetricDef[] = [
         },
     },
 ];
-
-export const METRIC_KEYS = METRICS.map(m => m.key);
 
 /* ----------------------------------------------------------------- runner */
 

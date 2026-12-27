@@ -1,8 +1,6 @@
 import axios from 'axios';
 
 export class LencoService {
-  private _baseUrl: string | null = null;
-  private _secretKey: string | null = null;
   private _loggedEnv = false;
 
   private getBaseUrl(secretKey?: string): string {

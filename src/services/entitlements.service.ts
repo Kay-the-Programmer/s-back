@@ -4,7 +4,6 @@ import {
     isCoreModule as isSeedCoreModule,
 } from './plans';
 import {
-    effectivePlan,
     effectivePlans,
     isCatalogCoreModule,
     modulesForPlan as catalogModulesForPlan,
@@ -154,31 +153,6 @@ export const isModuleEnabled = async (storeId: string | null | undefined, module
     // row, so the capabilities they ticked are exactly what it grants.
     const tierModules = await catalogModulesForPlan(sub.plan);
     return tierModules.includes(moduleId);
-};
-
-/**
- * Whether a store's subscription currently entitles it to the product at all:
- * on trial or paid, and not past its end date plus the grace days.
- *
- * Computed from the dates rather than trusting `subscription_status` alone, so
- * a late lifecycle job cannot hand out free months and an early one cannot cut
- * a shop off inside its grace. Mirrors the access gate in auth.middleware.
- */
-export const isStoreSubscribed = async (storeId?: string | null): Promise<boolean> => {
-    if (!storeId) return false;
-    const sub = await readSubscription(storeId);
-    if (!sub) return false;
-    return isCurrent(sub);
-};
-
-/**
- * The tier a store is on, as the catalogue has it — so copy that names the
- * current plan uses the Super Admin's name and price, not the shipped one.
- */
-export const planForStore = async (storeId?: string | null) => {
-    if (!storeId) return effectivePlan(null);
-    const sub = await readSubscription(storeId);
-    return effectivePlan(sub?.plan);
 };
 
 /** Replace a store's granted modules (superadmin-controlled "unlock at a fee"). */

@@ -1,4 +1,5 @@
 import { getDayStartHour } from '../utils/dayStart';
+import { round2 } from '../utils/money';
 import { consumeFefo, recordBatchUse } from '../services/inventory-depth.service';
 import crypto from 'crypto';
 import express from 'express';
@@ -25,11 +26,11 @@ import { accountingService, sendIfBooksLocked, PostingInputError } from '../serv
 import { notifyStoreOwner, sendTemplatedEmail } from '../services/email-template.service';
 import { claimGatewayPayments, sendGatewayError, verifyGatewayPayments } from '../services/gateway-payments';
 import { applyExchangeCredit, ExchangeCreditError } from '../services/exchange-credit';
-import { awardPointsForSale, voidPointsForSale } from '../services/loyalty.service';
+import { awardPointsForSale } from '../services/loyalty.service';
 import SocketService from '../services/socket.service';
 import { notCancelledFor, periodBounds } from '../utils/revenue';
 import { cancelSaleInTx, CancelRefusedError } from '../services/sale-cancel.service';
-import { addDays, dueDateFrom, owedOnSale, returnedOnAccount } from '../services/receivables';
+import { addDays, dueDateFrom, owedOnSale, REFUNDS_OF_SALE, returnedOnAccount, SALE_AMOUNTS } from '../services/receivables';
 import { getSettings as getReminderSettings } from '../services/debt-reminder.service';
 import { localDateOf } from '../utils/businessTime';
 
@@ -47,9 +48,7 @@ export const getSales = async (req: express.Request, res: express.Response) => {
     let baseQuery = `
         FROM sales s
                  LEFT JOIN (
-                     SELECT original_sale_id, SUM(refund_amount) as total_refunded,
-                            -- Taken off what they owe rather than paid back (as in saleRemainder).
-                            SUM(refund_amount - store_credit_restored) FILTER (WHERE refund_method IN ('on_account', 'accounts_receivable')) as on_account
+                     SELECT original_sale_id, ${REFUNDS_OF_SALE}
                      FROM returns 
                      WHERE store_id = $1 
                      GROUP BY original_sale_id
@@ -134,11 +133,7 @@ export const getSales = async (req: express.Request, res: express.Response) => {
                -- so without this join every till-made invoice came back with no
                -- name at all and read as "Walk-in" on every client.
                COALESCE(s.customer_details->>'name', cust.name) as "customerName",
-               s.total as "originalTotal",
-               COALESCE(ret.total_refunded, 0) as "totalRefunded",
-               COALESCE(ret.on_account, 0) as "returnedOnAccount",
-               (s.total - COALESCE(ret.total_refunded, 0)) as total,
-               (s.amount_paid - COALESCE(ret.total_refunded, 0)) as amount_paid,
+               ${SALE_AMOUNTS},
                COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'stock', p.stock, 'costPrice', si.cost_at_sale, 'returnedQuantity', si.returned_quantity, 'taxClass', si.tax_class, 'soldAs', si.sold_as)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart,
                COALESCE(json_agg(DISTINCT pay.*) FILTER (WHERE pay.id IS NOT NULL), '[]') as payments
         ${baseQuery}
@@ -179,7 +174,6 @@ export const getSales = async (req: express.Request, res: express.Response) => {
         res.status(500).json({ message: 'Error fetching sales' });
     }
 };
-
 
 /**
  * Quick "Hustle Mode" sale — records freeform amounts with no catalogue
@@ -304,8 +298,6 @@ export const createQuickSale = async (req: express.Request, res: express.Respons
         client.release();
     }
 };
-
-const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
  * An id for a sale whose till did not send one.
@@ -1110,7 +1102,6 @@ export const createSale = async (req: express.Request, res: express.Response) =>
     }
 };
 
-
 /**
  * Book a payment against one invoice, inside the caller's transaction.
  *
@@ -1143,7 +1134,7 @@ export const applyInvoicePayment = async (
         payment = { ...payment, method: 'store_credit' };
     }
 
-    const newAmountPaid = Math.round((Number(sale.amount_paid) + Number(payment.amount)) * 100) / 100;
+    const newAmountPaid = round2(Number(sale.amount_paid) + Number(payment.amount));
     // Settled once nothing is owed, counting goods returned on account. By the
     // original total, an invoice with a return on it could never be finished.
     const returned = await returnedOnAccount(client, storeId, [sale.transaction_id]);
@@ -1201,7 +1192,7 @@ const checkInvoicePayment = async (
  */
 export const receiveCustomerPayment = async (req: express.Request, res: express.Response) => {
     const { id: customerId } = req.params;
-    const amount = Math.round((Number(req.body?.amount) || 0) * 100) / 100;
+    const amount = round2(Number(req.body?.amount) || 0);
     const date = req.body?.date || new Date().toISOString();
     const method = req.body?.method;
     const reference = req.body?.reference;
@@ -1234,7 +1225,7 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
             [customerId, storeId, saleIds],
         );
         const returned = await returnedOnAccount(client, storeId, open.rows.map((s: any) => s.transaction_id));
-        const owed = Math.round(open.rows.reduce((a: number, s: any) => a + owedOnSale(s, returned), 0) * 100) / 100;
+        const owed = round2(open.rows.reduce((a: number, s: any) => a + owedOnSale(s, returned), 0));
         if (owed <= 0) {
             await client.query('ROLLBACK');
             return res.status(400).json({ message: `${cust.rows[0].name} has no unpaid invoices.` });
@@ -1249,17 +1240,17 @@ export const receiveCustomerPayment = async (req: express.Request, res: express.
         for (const sale of open.rows) {
             if (left <= 0.004) break;
             const due = owedOnSale(sale, returned);
-            const take = Math.min(due, Math.round(left * 100) / 100);
+            const take = Math.min(due, round2(left));
             if (take <= 0) continue;
             const updated = await applyInvoicePayment(client, storeId, sale, { amount: take, date, method, reference, cashSessionId }, req.user!);
             applied.push({ saleId: sale.transaction_id, amount: take, fullyPaid: updated.payment_status === 'paid' });
-            left = Math.round((left - take) * 100) / 100;
+            left = round2(left - take);
         }
 
         // One payment, however many invoices it settles.
         await claimGatewayPayments(client, storeId, applied[0].saleId, gatewayUses);
         await client.query('COMMIT');
-        res.status(200).json({ applied, remainingOwed: Math.round((owed - amount) * 100) / 100 });
+        res.status(200).json({ applied, remainingOwed: round2(owed - amount) });
     } catch (error: any) {
         await client.query('ROLLBACK');
         if (sendGatewayError(res, error)) return;

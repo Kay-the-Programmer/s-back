@@ -44,12 +44,3 @@ export const revokeUserSessions = async (userId: string, client?: { query: Funct
     SocketService.getInstance()?.dropUser(userId);
     return result.rows[0]?.token_version ?? 0;
 };
-
-/**
- * Read a user's current token_version, for signing a fresh token right after
- * revoking the old ones (otherwise the new token is stranded too).
- */
-export const currentTokenVersion = async (userId: string): Promise<number> => {
-    const result = await db.query('SELECT token_version FROM users WHERE id = $1', [userId]);
-    return result.rows[0]?.token_version ?? 0;
-};

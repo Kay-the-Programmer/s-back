@@ -178,14 +178,14 @@ const main = async () => {
 
         // ── the records and the ledger agree ──────────────────────────────
         const sum = (await req('GET', `/accounting/summary?startDate=${day(-1)}&endDate=${day()}`, null, H)).data;
-        check('health: stock records match the Inventory account', sum?.checks?.inventoryMatch === true,
-            `records=${sum?.summary?.inventoryValue} ledger=162`);
-        check('stock on hand is valued at 162 (9 beers)', near(sum?.summary?.inventoryValue, 162), `value=${sum?.summary?.inventoryValue}`);
         check('reported revenue is 120', near(sum?.period?.revenue, 120), `revenue=${sum?.period?.revenue}`);
         check('reported cost of sales is the 18 of stock sold', near(sum?.period?.cogs, 18), `cogs=${sum?.period?.cogs}`);
         check('reported gross profit is 102', near(sum?.period?.grossProfit, 102), `gross=${sum?.period?.grossProfit}`);
 
         const health = (await req('GET', '/accounting/health', null, H)).data;
+        const stock = health?.checks?.find(c => c.key === 'inventory');
+        check('health: stock records match the Inventory account', stock?.ok === true, `records=${stock?.records} ledger=${stock?.ledger}`);
+        check('stock on hand is valued at 162 (9 beers)', near(stock?.records, 162), `value=${stock?.records}`);
         check('books health: every check agrees', health?.allOk === true,
             JSON.stringify(health?.checks?.filter(c => !c.ok)));
 

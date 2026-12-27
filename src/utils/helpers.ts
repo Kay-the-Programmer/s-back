@@ -20,18 +20,6 @@ export const generateId = (prefix: string): string => {
 };
 
 
-/**
- * Converts a Date object to a 'YYYY-MM-DD' string.
- * @param date - The date to convert.
- * @returns The formatted date string.
- */
-export const toDateInputString = (date: Date): string => {
-    const year = date.getFullYear();
-    const month = (date.getMonth() + 1).toString().padStart(2, '0');
-    const day = date.getDate().toString().padStart(2, '0');
-    return `${year}-${month}-${day}`;
-};
-
 /** A plain calendar day, `YYYY-MM-DD`, with no time and no zone. */
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 

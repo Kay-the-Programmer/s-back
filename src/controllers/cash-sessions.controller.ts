@@ -1,3 +1,4 @@
+import { round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
@@ -42,7 +43,7 @@ const parseAmount = (raw: unknown): number | null => {
     // A ceiling no real drawer reaches: a typo of six extra zeros should be
     // refused, not recorded as a vast surplus.
     if (n > 100000000) return null;
-    return Math.round((n + Number.EPSILON) * 100) / 100;
+    return round2(n);
 };
 
 const shape = (row: any) => ({

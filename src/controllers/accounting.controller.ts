@@ -1,13 +1,14 @@
-import { UNPAID_EXPENSE_SQL } from './expenses.controller';
+import { cents } from '../utils/money';
 import { getDayStartHour } from '../utils/dayStart';
-import { dayStartIso, dayEndIso } from '../utils/businessTime';
+import { dayStartIso, dayEndIso, sqlTradingDay } from '../utils/businessTime';
+import { tradingToday } from '../services/metricsPeriod';
 import express from 'express';
 import db from '../db_client';
-import { Account, JournalEntry, SupplierInvoice, SupplierPayment, Sale, Customer } from '../types';
+import { JournalEntry, SupplierInvoice } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
-import { afterInclusive, loadProfit } from '../services/profit.service';
+import { afterInclusive, loadProfit, loadProfitTrend } from '../services/profit.service';
 
 
 // --- Chart of Accounts ---
@@ -211,6 +212,14 @@ export const adjustAccountBalance = async (req: express.Request, res: express.Re
     }
 };
 
+/**
+ * GET /accounting/summary?startDate&endDate&months: the Books overview.
+ * Profit is services/profit, the one figure every screen shows. With `months`,
+ * also what was sold and what it cost for each of the last months (1–24).
+ *
+ * What the shop owns and owes is the Balance Sheet (GET /accounting/statements);
+ * whether the books agree with the records is GET /accounting/health.
+ */
 export const getFinancialOverview = async (req: express.Request, res: express.Response) => {
     try {
         const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;
@@ -218,102 +227,43 @@ export const getFinancialOverview = async (req: express.Request, res: express.Re
 
         const { startDate, endDate } = req.query as { startDate?: string, endDate?: string };
         const dayStartHour = await getDayStartHour(storeId);
-        const adjustedEndDate = endDate ? dayEndIso(endDate, dayStartHour) : new Date().toISOString();
+        const end = endDate ? afterInclusive(dayEndIso(endDate, dayStartHour)) : new Date().toISOString();
         const start = startDate ? dayStartIso(startDate, dayStartHour) : new Date(0).toISOString(); // Default to beginning of time if no start date
+        const months = Math.min(24, Math.max(0, parseInt(String(req.query.months || '0'), 10) || 0));
 
-        // 1. Sub-ledger Stats
-        const inventoryQuery = `SELECT COALESCE(SUM(cost_price * stock), 0) as "inventoryValue" FROM products WHERE store_id = $1 AND status = 'active'`;
-        const arQuery = `SELECT COALESCE(SUM(account_balance), 0) as "accountsReceivable" FROM customers WHERE store_id = $1`;
-        const apQuery = `SELECT
-            (SELECT COALESCE(SUM(amount - amount_paid), 0) FROM supplier_invoices WHERE store_id = $1)
-            + (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE store_id = $1 AND ${UNPAID_EXPENSE_SQL}) as "accountsPayable"`;
-        const storeCreditQuery = `SELECT COALESCE(SUM(store_credit), 0) as "storeCreditValue" FROM customers WHERE store_id = $1`;
-
-        // 2. GL Balances
-        const glBalancesQuery = `
-            SELECT 
-                type,
-                sub_type as "subType",
-                COALESCE(SUM(balance), 0) as balance
-            FROM accounts 
-            WHERE store_id = $1 
-            GROUP BY type, sub_type
-        `;
-
-        // 3. Profit & Loss for the period comes from services/profit, the same
-        // ledger figure Reports, Home and Books → Profit & Loss show.
-
-        const [
-            invResult, arResult, apResult, scResult, glResult, profit
-        ] = await Promise.all([
-            db.query(inventoryQuery, [storeId]),
-            db.query(arQuery, [storeId]),
-            db.query(apQuery, [storeId]),
-            db.query(storeCreditQuery, [storeId]),
-            db.query(glBalancesQuery, [storeId]),
-            loadProfit(storeId, start, afterInclusive(adjustedEndDate), dayStartHour),
+        const [profit, trend] = await Promise.all([
+            loadProfit(storeId, start, end, dayStartHour),
+            months ? monthlySalesAndCosts(storeId, months, dayStartHour) : undefined,
         ]);
 
-        const inventoryValue = parseFloat(invResult.rows[0].inventoryValue);
-        const accountsReceivable = parseFloat(arResult.rows[0].accountsReceivable);
-        const accountsPayable = parseFloat(apResult.rows[0].accountsPayable);
-        const storeCreditValue = parseFloat(scResult.rows[0].storeCreditValue);
-
-        const glBalances = glResult.rows.map(r => ({ ...r, balance: parseFloat(r.balance) }));
-        const cashBalance = glBalances.filter(b => b.subType === 'cash').reduce((sum, b) => sum + b.balance, 0);
-
-        const periodNetRevenue = profit.revenue;
-
-        // Total Assets / Liabilities / Equity from GL.
-        const totalAssetsGL = glBalances.filter(b => b.type === 'asset').reduce((sum, b) => sum + b.balance, 0);
-        const totalLiabilitiesGL = glBalances.filter(b => b.type === 'liability').reduce((sum, b) => sum + b.balance, 0);
-        // Equity = contributed capital/equity accounts + retained earnings. The books are
-        // not periodically closed, so retained earnings = accumulated (revenue − expenses).
-        // With a balanced ledger this makes Assets = Liabilities + Equity hold exactly.
-        const equityAccountsGL = glBalances.filter(b => b.type === 'equity').reduce((sum, b) => sum + b.balance, 0);
-        const totalRevenueGL = glBalances.filter(b => b.type === 'revenue').reduce((sum, b) => sum + b.balance, 0);
-        const totalExpenseGL = glBalances.filter(b => b.type === 'expense').reduce((sum, b) => sum + b.balance, 0);
-        const retainedEarnings = totalRevenueGL - totalExpenseGL;
-        const totalEquityGL = equityAccountsGL + retainedEarnings;
-
-        // 4. Diagnostic Data
-        const missingCostQuery = `SELECT COUNT(*)::int as count FROM products WHERE store_id = $1 AND status = 'active' AND (cost_price IS NULL OR cost_price = 0)`;
-        const missingCostResult = await db.query(missingCostQuery, [storeId]);
-        const productsMissingCost = missingCostResult.rows[0].count;
-
         res.status(200).json({
-            summary: {
-                inventoryValue,
-                accountsReceivable,
-                accountsPayable,
-                storeCreditValue,
-                cashBalance,
-                totalAssets: totalAssetsGL,
-                totalLiabilities: totalLiabilitiesGL,
-                equity: totalEquityGL,
-                retainedEarnings
-            },
             period: {
-                revenue: periodNetRevenue,
+                revenue: profit.revenue,
                 cogs: profit.cogs,
                 expenses: profit.operating,
                 grossProfit: profit.grossProfit,
-                netIncome: profit.netProfit
+                netIncome: profit.netProfit,
             },
-            checks: {
-                arMatch: Math.abs(accountsReceivable - (glBalances.find(b => b.subType === 'accounts_receivable')?.balance || 0)) < 0.01,
-                apMatch: Math.abs(accountsPayable - (glBalances.find(b => b.subType === 'accounts_payable')?.balance || 0)) < 0.01,
-                inventoryMatch: Math.abs(inventoryValue - (glBalances.find(b => b.subType === 'inventory')?.balance || 0)) < 0.01,
-                storeCreditMatch: Math.abs(storeCreditValue - Math.abs(glBalances.find(b => b.subType === 'store_credit_payable')?.balance || 0)) < 0.01,
-                hasProductsMissingCost: productsMissingCost > 0,
-                productsMissingCostCount: productsMissingCost,
-                isTaxRatioSkewed: (periodNetRevenue > 0 && (glBalances.find(b => b.subType === 'sales_tax_payable')?.balance || 0) / periodNetRevenue > 0.4)
-            }
+            ...(trend ? { trend } : {}),
         });
     } catch (error) {
         console.error('Error fetching financial overview:', error);
         res.status(500).json({ message: 'Error fetching financial overview' });
     }
+};
+
+/** Net sales and total costs for each of the last `count` months, this one last. */
+const monthlySalesAndCosts = async (storeId: string, count: number, dayStartHour: number) => {
+    const [y, m] = tradingToday(dayStartHour).split('-').map(Number);
+    const months = Array.from({ length: count }, (_, i) => new Date(Date.UTC(y, m - count + i, 1)).toISOString().slice(0, 7));
+    const rows = await loadProfitTrend(
+        storeId, dayStartIso(`${months[0]}-01`, dayStartHour), new Date().toISOString(), dayStartHour,
+        at => `to_char(${sqlTradingDay(at, dayStartHour)}, 'YYYY-MM')`,
+    );
+    return months.map(month => {
+        const r = rows.find(x => x.bucket === month);
+        return { month, sales: cents(r?.revenue || 0), costs: cents(r ? r.cogs + r.operating : 0) };
+    });
 };
 
 // --- Journal Entries ---

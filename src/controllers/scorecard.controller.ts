@@ -31,6 +31,9 @@ import {
     parseRoleReportCards,
 } from '../auth/reportCards';
 import { SALE_REVENUE, NOT_CANCELLED, LINE_QUANTITY, periodBounds } from '../utils/revenue';
+import { afterInclusive } from '../services/profit.service';
+import { owedOnSaleSql } from '../services/receivables';
+import { loadSalesBridge } from '../services/sales-bridge.service';
 import { thresholdFor } from '../services/reorder';
 
 /** The owner's stored switches for this shop. NULL column = all defaults. */
@@ -45,7 +48,7 @@ const loadToggles = async (storeId: string) => {
 const num = (v: unknown) => Number(v) || 0;
 
 /**
- * Totals for one person's sales (or the whole shop when `userId` is null).
+ * Totals for one person's sales.
  *
  * `attended_by_id` is who rang the sale up. It is NULL on rows written before
  * that column existed; a shop with such history simply sees those sales in the
@@ -55,24 +58,19 @@ const num = (v: unknown) => Number(v) || 0;
  */
 const salesTotals = async (
     storeId: string,
-    userId: string | null,
+    userId: string,
     start: string,
     end: string,
 ) => {
-    const params: any[] = [start, end, storeId];
-    let mine = '';
-    if (userId) {
-        params.push(userId);
-        mine = ` AND s.attended_by_id = $${params.length}`;
-    }
     const { rows } = await db.query(
         `SELECT COALESCE(SUM(${SALE_REVENUE}), 0) AS revenue,
                 COUNT(*)                          AS transactions
            FROM sales s
           WHERE s."timestamp" BETWEEN $1 AND $2
             AND s.store_id = $3
-            AND ${NOT_CANCELLED}${mine}`,
-        params,
+            AND s.attended_by_id = $4
+            AND ${NOT_CANCELLED}`,
+        [start, end, storeId, userId],
     );
     const revenue = num(rows[0]?.revenue);
     const transactions = parseInt(rows[0]?.transactions, 10) || 0;
@@ -93,7 +91,8 @@ export const getScorecard = async (req: express.Request, res: express.Response) 
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
-    const [start, end] = periodBounds(startDate, endDate, await getDayStartHour(storeId));
+    const dayStartHour = await getDayStartHour(storeId);
+    const [start, end] = periodBounds(startDate, endDate, dayStartHour);
     const role = req.user?.role as Role | undefined;
     const userId = req.user?.id as string;
 
@@ -174,7 +173,7 @@ export const getScorecard = async (req: express.Request, res: express.Response) 
         if (on('my_credit_given')) {
             const { rows } = await db.query(
                 `SELECT COUNT(*) AS sales,
-                        COALESCE(SUM(GREATEST(s.total - COALESCE(s.amount_paid, 0), 0)), 0) AS outstanding
+                        COALESCE(SUM(${owedOnSaleSql('s')}), 0) AS outstanding
                    FROM sales s
                   WHERE s."timestamp" BETWEEN $1 AND $2
                     AND s.store_id = $3
@@ -197,9 +196,10 @@ export const getScorecard = async (req: express.Request, res: express.Response) 
                 `SELECT COUNT(*) AS returns,
                         COALESCE(SUM(r.refund_amount), 0) AS refunded
                    FROM returns r
+                   JOIN sales s ON s.transaction_id = r.original_sale_id AND s.store_id = r.store_id
                    LEFT JOIN cash_sessions cs ON cs.id = r.cash_session_id
                   WHERE r."timestamp" BETWEEN $1 AND $2
-                    AND r.store_id = $3
+                    AND r.store_id = $3 AND ${NOT_CANCELLED}
                     AND (r.processed_by_id = $4
                          OR (r.processed_by_id IS NULL AND cs.opened_by_id = $4))`,
                 [start, end, storeId, userId],
@@ -230,11 +230,9 @@ export const getScorecard = async (req: express.Request, res: express.Response) 
         // Revenue ONLY. No profit, no margin, no cost — not withheld by the
         // client, simply never put in the payload.
         if (on('store_takings')) {
-            const totals = await salesTotals(storeId, null, start, end);
-            metrics.storeTakings = {
-                revenue: totals.revenue,
-                transactions: totals.transactions,
-            };
+            // The owner's Net sales, so staff and owner never quote two totals.
+            const shop = await loadSalesBridge(storeId, start, afterInclusive(end), dayStartHour);
+            metrics.storeTakings = { revenue: shop.netSales, transactions: shop.orders };
         }
 
         // Thresholds follow the ONE reorder rule (services/reorder.ts), so this
@@ -322,14 +320,17 @@ export const getByCashier = async (req: express.Request, res: express.Response) 
         );
 
         // Refunds per person, same attribution rule as the cashier's own card.
+        // Counted as the shop counts them (services/sales-bridge): what was given
+        // back, tax included, leaving out refunds on sales cancelled since.
         const { rows: refundRows } = await db.query(
             `SELECT COALESCE(r.processed_by_id, cs.opened_by_id) AS user_id,
                     COUNT(*)                                     AS returns,
                     COALESCE(SUM(r.refund_amount), 0)            AS refunded
                FROM returns r
+               JOIN sales s ON s.transaction_id = r.original_sale_id AND s.store_id = r.store_id
                LEFT JOIN cash_sessions cs ON cs.id = r.cash_session_id
               WHERE r."timestamp" BETWEEN $1 AND $2
-                AND r.store_id = $3
+                AND r.store_id = $3 AND ${NOT_CANCELLED}
               GROUP BY COALESCE(r.processed_by_id, cs.opened_by_id)`,
             [start, end, storeId],
         );

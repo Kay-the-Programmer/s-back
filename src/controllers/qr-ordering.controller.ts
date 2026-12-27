@@ -18,6 +18,7 @@ import express from 'express';
 import db from '../db_client';
 import { appUrl, generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
+import { pointsBalances } from '../services/loyalty.service';
 import { smsService } from '../services/sms.service';
 import { resolveOutboundSms } from '../services/sms-branding';
 import { getStoreBranding, logSms } from '../services/sms-outreach.service';
@@ -895,28 +896,19 @@ export const listMembers = async (req: express.Request, res: express.Response) =
     const storeId = storeOf(req);
     if (!storeId) return noStore(res);
     try {
-        const rows = await db.query(
+        const [rows, balances] = await Promise.all([db.query(
             `SELECT c.id, c.name, c.phone, c.birth_month, c.birth_day, c.marketing_opt_in, c.member_since,
-                    COALESCE(lp.points, 0)::int - COALESCE(lr.points, 0)::int AS points,
                     COALESCE(o.orders, 0)::int AS orders
                FROM customers c
-               LEFT JOIN (SELECT customer_id, SUM(points) AS points FROM loyalty_points WHERE store_id = $1 GROUP BY customer_id) lp
-                      ON lp.customer_id = c.id
-               LEFT JOIN (SELECT customer_id, SUM(points) AS points FROM loyalty_redemptions WHERE store_id = $1 GROUP BY customer_id) lr
-                      ON lr.customer_id = c.id
                LEFT JOIN (SELECT customer_id, COUNT(*) AS orders FROM customer_orders WHERE store_id = $1 GROUP BY customer_id) o
                       ON o.customer_id = c.id
               WHERE c.store_id = $1 AND c.member_since IS NOT NULL
               ORDER BY c.member_since DESC
               LIMIT 500`,
             [storeId],
-        );
-        return res.status(200).json(
-            rows.rows.map((r: any) => ({
-                ...toCamelCase(r),
-                points: Math.max(0, Number(r.points) || 0),
-            })),
-        );
+        ), pointsBalances(storeId)]);
+        const points = new Map(balances.map(b => [b.customerId, b.balance]));
+        return res.status(200).json(rows.rows.map((r: any) => ({ ...toCamelCase(r), points: points.get(r.id) ?? 0 })));
     } catch (error) {
         console.error('[qr-ordering] Error listing members:', error);
         return res.status(500).json({ message: 'Could not load your members.' });

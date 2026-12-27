@@ -21,7 +21,7 @@ import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import {
     activePromotions, birthdayOffer, buildMenu, buildRooms, cleanLabel, getSettings, getVenue,
-    joinMember, loadOrder, memberByToken, nightsBetween, noteScan, parseDateOnly, pointsBalance,
+    joinMember, loadOrder, memberByToken, nightsBetween, noteScan, parseDateOnly,
     presentOrder, quoteOrder, resolveCode, roomDateRange, signOrderToken, snapshotLines,
     soldOutAmong, todayISO, verifyOrderToken, orderEarnable,
     venueCanTakeOrders,
@@ -29,7 +29,7 @@ import {
 } from '../services/qr-ordering.service';
 import { issueJoinReward, rewardsForMember, Reward } from '../services/member-rewards.service';
 import { pushService } from '../services/push.service';
-import { awardPointsForCustomerOrder } from '../services/loyalty.service';
+import { awardPointsForCustomerOrder, pointsBalance } from '../services/loyalty.service';
 
 /** How many orders one member may have waiting at once. A tap-happy phone is not a kitchen queue. */
 const MAX_PENDING_PER_MEMBER = 3;

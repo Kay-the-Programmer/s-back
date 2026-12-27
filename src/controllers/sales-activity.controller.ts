@@ -1,17 +1,13 @@
 import express from 'express';
+import { num as n, round2 } from '../utils/money';
 import db from '../db_client';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { afterInclusive } from '../services/profit.service';
+import { REFUNDS_OF_SALE, SALE_AMOUNTS } from '../services/receivables';
 import { loadSalesBridge } from '../services/sales-bridge.service';
 import { getDayStartHour } from '../utils/dayStart';
 import { toCamelCase } from '../utils/helpers';
 import { periodBounds } from '../utils/revenue';
-
-const n = (v: unknown): number => {
-    const x = Number(v);
-    return Number.isFinite(x) ? x : 0;
-};
-const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
 
 /**
  * GET /sales/activity — Sales History as things that HAPPENED.
@@ -81,14 +77,11 @@ export const getSalesActivity = async (req: express.Request, res: express.Respon
             // and the refund form work on either.
             db.query(
                 `SELECT s.*, COALESCE(s.customer_details->>'name', cust.name) AS "customerName",
-                        s.total AS "originalTotal",
-                        COALESCE(ret.refunded, 0) AS "totalRefunded",
-                        s.total - COALESCE(ret.refunded, 0) AS total,
-                        s.amount_paid - COALESCE(ret.refunded, 0) AS amount_paid,
+                        ${SALE_AMOUNTS},
                         COALESCE(items.cart, '[]') AS cart, COALESCE(pay.payments, '[]') AS payments
                    FROM sales s
                    LEFT JOIN customers cust ON cust.id = s.customer_id AND cust.store_id = s.store_id
-                   LEFT JOIN LATERAL (SELECT SUM(refund_amount) AS refunded FROM returns
+                   LEFT JOIN LATERAL (SELECT ${REFUNDS_OF_SALE} FROM returns
                         WHERE store_id = s.store_id AND original_sale_id = s.transaction_id) ret ON TRUE
                    LEFT JOIN LATERAL (
                         SELECT json_agg(json_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale,

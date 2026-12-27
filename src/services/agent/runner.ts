@@ -17,6 +17,7 @@
 import crypto from 'crypto';
 import db from '../../db_client';
 import { generateId } from '../../utils/helpers';
+import { getDayStartHour } from '../../utils/dayStart';
 import { consumeOverride, OverrideError } from '../override.service';
 import { loadStoreConfig } from './queries';
 import { resolve, readParams } from './resolve';
@@ -59,7 +60,7 @@ export const buildContext = async (
     user: { id: string; name: string; role: string },
     asOf?: Date,
 ): Promise<AgentContext> => {
-    const cfg = await loadStoreConfig(storeId);
+    const [cfg, dayStartHour] = await Promise.all([loadStoreConfig(storeId), getDayStartHour(storeId)]);
     return {
         storeId,
         user,
@@ -67,6 +68,7 @@ export const buildContext = async (
         // Truncated to the second: a plan hash must not change because two
         // requests were a millisecond apart.
         asOf: new Date(Math.floor((asOf ?? new Date()).getTime() / 1000) * 1000),
+        dayStartHour,
         currency: cfg.currency,
         overrideId: null,
     };

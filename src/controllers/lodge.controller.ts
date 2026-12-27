@@ -21,10 +21,12 @@
  * already read it.
  */
 import express from 'express';
+import { round2 } from '../utils/money';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { LINE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
+import { getDayStartHour } from '../utils/dayStart';
 
 /* ----------------------------- store scoping ------------------------------ */
 
@@ -45,7 +47,7 @@ const parseAmount = (raw: unknown): number | null => {
     if (raw === null || raw === undefined || raw === '') return null;
     const n = Number(raw);
     if (!Number.isFinite(n) || n < 0 || n > 100000000) return null;
-    return Math.round((n + Number.EPSILON) * 100) / 100;
+    return round2(n);
 };
 
 /**
@@ -110,7 +112,7 @@ const presentBooking = (row: any) => {
     // The driver hands DATE back as 'YYYY-MM-DD' (db_client sets that parser),
     // so nights can be derived here rather than stored and kept in step.
     b.nights = b.checkIn && b.checkOut ? nightsBetween(b.checkIn, b.checkOut) : 0;
-    b.amount = Math.round((Number(b.rate || 0) * b.nights + Number.EPSILON) * 100) / 100;
+    b.amount = round2(Number(b.rate || 0) * b.nights);
     return b;
 };
 
@@ -963,7 +965,7 @@ export const getRoomRevenue = async (req: express.Request, res: express.Response
     if (!startDate || !endDate) {
         return res.status(400).json({ message: 'Give a start and an end date for the period.' });
     }
-    const [start, end] = periodBounds(startDate, endDate);
+    const [start, end] = periodBounds(startDate, endDate, await getDayStartHour(storeId));
     const startDay = startDate.slice(0, 10);
     const endDay = endDate.slice(0, 10);
 
@@ -1032,7 +1034,6 @@ export const getRoomRevenue = async (req: express.Request, res: express.Response
             byTypeMap.set(key, cur);
         }
 
-        const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
         res.json({
             startDate: startDay,
             endDate: endDay,

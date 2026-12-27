@@ -2,15 +2,12 @@ import { soldByToken } from '../services/sold-by';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import db from '../db_client';
-import { User } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import express from 'express';
 import { invalidateUserCache } from '../middleware/auth.middleware';
 import { deriveIsStoreOwner } from '../auth/ownership';
 import { revokeUserSessions } from '../services/session.service';
 import { setSessionCookies, clearSessionCookies } from '../auth/session-cookie';
-import { signInWithEmailAndPassword, signInWithPhoneNumber } from "firebase/auth";
-import { authentication } from "../firebase";
 
 // Use a safe fallback to avoid runtime 500s if JWT_SECRET is missing in env.
 // In production, set JWT_SECRET in your hosting provider (Render) dashboard.
@@ -32,8 +29,7 @@ export const generateToken = (id: string, tokenVersion: number = 0) => {
 };
 
 import crypto from 'crypto';
-import { sendVerificationEmail, sendOTPVerificationEmail, sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service';
-import { adminApp } from '../firebase';
+import { sendOTPVerificationEmail, sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service';
 import { referralService } from '../services/referral.service';
 
 // Helper to generate random token
@@ -254,7 +250,7 @@ export const registerCustomer = async (req: express.Request, res: express.Respon
 };
 
 export const registerSupplier = async (req: express.Request, res: express.Response) => {
-    const { name, email, password, phone, companyName, companyAddress } = req.body || {};
+    const { name, email, password, phone } = req.body || {};
     if (!name || !email || !password) {
         return res.status(400).json({ message: 'Please add all required fields' });
     }

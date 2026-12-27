@@ -10,11 +10,13 @@
  *     minute ago is not chased;
  *   - goods returned on account count, by the same rule as the books.
  */
+import { round2 } from '../utils/money';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { moneyFormatter } from '../utils/storeMoney';
 import { NOT_CANCELLED } from '../utils/revenue';
 import { localNow } from './automation.service';
+import { owedOnSaleSql } from './receivables';
 import { MODULES, isModuleEnabled } from './entitlements.service';
 import { smsService } from './sms.service';
 import { resolveOutboundSms } from './sms-branding';
@@ -148,7 +150,7 @@ export const planReminders = (debts: Debt[], past: PastReminder[], s: ReminderSe
         plan.send.push({
             customerId, name, phone, stage,
             saleIds: rows.map(d => d.saleId),
-            amount: Math.round(rows.reduce((a, d) => a + d.owed, 0) * 100) / 100,
+            amount: round2(rows.reduce((a, d) => a + d.owed, 0)),
             dueOn: rows.map(d => d.dueOn).sort()[0],
         });
     }
@@ -162,10 +164,7 @@ export const loadDebts = async (storeId: string, termsDays: number, customerId?:
             SELECT s.transaction_id AS sale_id, c.id AS customer_id, c.name, COALESCE(c.phone, '') AS phone, c.debt_reminders_paused AS paused,
                    s."timestamp" AS sold_at, to_char(s.due_date, 'YYYY-MM-DD') AS due_date, s.total,
                    to_char(COALESCE(s.due_date, DATE(s."timestamp") + $2::int), 'YYYY-MM-DD') AS due_on,
-                   s.total - s.amount_paid - COALESCE((
-                        SELECT SUM(r.refund_amount - r.store_credit_restored) FROM returns r
-                         WHERE r.original_sale_id = s.transaction_id AND r.store_id = s.store_id
-                           AND r.refund_method IN ('on_account', 'accounts_receivable')), 0) AS owed
+                   ${owedOnSaleSql('s')} AS owed
               FROM sales s JOIN customers c ON c.id = s.customer_id AND c.store_id = s.store_id
              WHERE s.store_id = $1 AND s.payment_status <> 'paid' AND ${NOT_CANCELLED}
                -- An online order nobody has handed over yet is not a debt.

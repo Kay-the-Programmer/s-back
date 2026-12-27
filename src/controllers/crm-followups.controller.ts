@@ -2,6 +2,7 @@
  * Debt reminder settings, follow-up tasks, complaints, tags, and the one call
  * that gathers everything a shop knows about a customer.
  */
+import { round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
@@ -54,7 +55,7 @@ export const previewReminderSettings = inStore('work out who would be reminded',
     const sample = plan.send[0] ?? { name: 'Mary Banda', amount: 250, dueOn: '2027-01-03' };
     return res.json({
         count: plan.send.length,
-        total: Math.round(plan.send.reduce((a, p) => a + p.amount, 0) * 100) / 100,
+        total: round2(plan.send.reduce((a, p) => a + p.amount, 0)),
         noPhone: plan.noPhone, paused: plan.paused,
         customers: plan.send.slice(0, 50).map(({ customerId, name, amount, dueOn }) => ({ customerId, name, amount, dueOn })),
         sampleText: await wordReminder(storeId, s, sample),

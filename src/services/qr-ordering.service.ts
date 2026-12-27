@@ -14,6 +14,7 @@
  * journal, till stamping and points.
  */
 import crypto from 'crypto';
+import { round2 } from '../utils/money';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { computeTax, toTaxClass } from './tax';
@@ -71,8 +72,6 @@ export const verifyOrderToken = (orderId: string, raw: unknown): boolean => {
 
 export const cleanLabel = (raw: unknown, max = 60): string =>
     String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
-
-const round2 = (n: number): number => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 const num = (v: unknown, fallback = 0): number => {
     const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''));
@@ -404,23 +403,6 @@ export const joinMember = async (
     return { member: presentMember(created.rows[0]), token, isNew: true };
 };
 
-/**
- * Points this member can spend: what the ledger says they earned, less what
- * they have already redeemed. The same arithmetic the CRM's redemption screen
- * does — a member must never be shown a balance the till will not honour.
- */
-export const pointsBalance = async (storeId: string, customerId: string, client: Queryable = db): Promise<number> => {
-    const earned = await client.query(
-        'SELECT COALESCE(SUM(points), 0) AS points FROM loyalty_points WHERE store_id = $1 AND customer_id = $2',
-        [storeId, customerId],
-    );
-    const redeemed = await client.query(
-        'SELECT COALESCE(SUM(points), 0) AS points FROM loyalty_redemptions WHERE store_id = $1 AND customer_id = $2',
-        [storeId, customerId],
-    );
-    return Math.max(0, (Number(earned.rows[0].points) || 0) - (Number(redeemed.rows[0].points) || 0));
-};
-
 // --- Offers ------------------------------------------------------------------
 
 export interface Offer {
@@ -644,13 +626,6 @@ export interface PublicRoom {
     available: boolean;
 }
 
-export interface PublicRoomsView {
-    from: string;
-    to: string;
-    nights: number;
-    rooms: PublicRoom[];
-}
-
 /** Nights between two ISO dates; check-out is exclusive, as everywhere in lodge. */
 export const nightsBetween = (checkIn: string, checkOut: string): number =>
     Math.round((Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86400000);
@@ -737,12 +712,6 @@ export const roomDateRange = (rawFrom: unknown, rawTo: unknown): { from: string;
 };
 
 // --- Order lines -------------------------------------------------------------
-
-export interface OrderLineInput {
-    productId: string;
-    quantity: number;
-    note?: string | null;
-}
 
 export interface SnapshotLine {
     productId: string;

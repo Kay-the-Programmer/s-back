@@ -1,4 +1,5 @@
 import express from 'express';
+import { round2 as r2 } from '../utils/money';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
@@ -6,7 +7,6 @@ import { accountingService } from '../services/accounting.service';
 import { addBatch, consumeFefo, expiringBatches, syncProductExpiry, trimToStock } from '../services/inventory-depth.service';
 
 const n = (v: any) => Number(v) || 0;
-const r2 = (v: number) => Math.round(v * 100) / 100;
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 const storeOf = (req: express.Request) => (req as any).tenant?.storeId || req.user?.currentStoreId;
 const isoDate = (v: any): string | null => {

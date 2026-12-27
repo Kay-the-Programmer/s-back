@@ -27,11 +27,11 @@
  *   npm run ledger:drift -- --apply            post the corrections
  */
 import db from '../db_client';
+import { round2 as r2 } from '../utils/money';
 import { accountingService } from '../services/accounting.service';
 
 const apply = process.argv.includes('--apply');
 const storeArg = process.argv.find(a => a.startsWith('--store='))?.split('=')[1];
-const r2 = (n: number) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 type Q = { query: (t: string, p?: any[]) => Promise<any> };
 

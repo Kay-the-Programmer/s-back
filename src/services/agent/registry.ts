@@ -16,7 +16,7 @@ import { FINANCE_ACTIONS } from './actions.finance';
 import { INVENTORY_ACTIONS } from './actions.inventory';
 import { SALES_ACTIONS } from './actions.sales';
 import type { Matchable } from './resolve';
-import type { ActionSpec, AgentDomain } from './types';
+import type { ActionSpec } from './types';
 
 const ALL: ActionSpec[] = [...INVENTORY_ACTIONS, ...SALES_ACTIONS, ...FINANCE_ACTIONS];
 
@@ -77,8 +77,6 @@ export const startersFor = (role: unknown): ActionSpec[] => {
     const allowed = new Set(actionsFor(role).map(a => a.id));
     return STARTERS.filter(id => allowed.has(id)).map(id => actionById(id)!).filter(Boolean);
 };
-
-export const DOMAINS: AgentDomain[] = ['inventory', 'sales', 'finance'];
 
 /** The catalogue as a client renders it: no functions, just the contract. */
 export const catalogueFor = (role: unknown) =>

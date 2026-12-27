@@ -1,5 +1,5 @@
 import express from 'express';
-import { generateDescription, handleChat, generatePoster, proxyImage, getPlatformInsight, getAiUsage } from '../controllers/ai.controller';
+import { generateDescription, handleChat, generatePoster, getPlatformInsight, getAiUsage } from '../controllers/ai.controller';
 import { protect, requirePermission } from '../middleware/auth.middleware';
 import { checkAiLimit } from '../middleware/ai-limit.middleware';
 
@@ -91,20 +91,5 @@ router.get('/platform-insight', protect as any, requirePermission('platform:mana
  *               description: { type: string }
  */
 router.post('/generate-poster', protect, requirePermission('ai:use'), generatePoster);
-
-/**
- * @openapi
- * /ai/proxy-image:
- *   get:
- *     tags: [AI]
- *     summary: Proxy an external image URL (public)
- *     parameters:
- *       - in: query
- *         name: url
- *         required: true
- *         schema:
- *           type: string
- */
-router.get('/proxy-image', proxyImage);
 
 export default router;

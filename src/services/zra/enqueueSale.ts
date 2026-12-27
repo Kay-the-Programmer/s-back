@@ -25,18 +25,12 @@
  */
 
 import db from '../../db_client';
+import { num, round2 } from '../../utils/money';
 import { getConfig } from './config';
 import { buildSale, type SaleLine, type TaxRates } from './payload';
 import { enqueue, originalOf, requeue, holdRejected, listRejected, type FilingKind } from './bridge';
 import { buildFollowUps, nextSarNo } from './stock';
 import { paymentCodeFor } from './codes';
-
-const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? 0));
-    return Number.isFinite(n) ? n : 0;
-};
-
-const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100;
 
 /**
  * How far the rebuilt total may sit from the stored one before we refuse to file.

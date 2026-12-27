@@ -21,15 +21,7 @@ import { dayStartIso, dayEndIso } from './businessTime';
 /** Cancelled sales never happened, financially. */
 export const NOT_CANCELLED = `s.fulfillment_status IS DISTINCT FROM 'cancelled'`;
 
-/**
- * The same two fragments for queries that select `FROM sales` without an alias
- * (several AI-context queries do). Pass '' for no prefix.
- */
-export const saleRevenueFor = (alias = 's') => {
-    const p = alias ? `${alias}.` : '';
-    return `(${p}subtotal - COALESCE(${p}discount, 0))`;
-};
-
+/** {@link NOT_CANCELLED} for a query that selects `FROM sales` without the `s` alias. Pass '' for none. */
 export const notCancelledFor = (alias = 's') => {
     const p = alias ? `${alias}.` : '';
     return `${p}fulfillment_status IS DISTINCT FROM 'cancelled'`;
@@ -44,17 +36,16 @@ export const notCancelledFor = (alias = 's') => {
 export const SALE_REVENUE = `(s.subtotal - COALESCE(s.discount, 0))`;
 
 /**
- * The share of a sale that survived refunds, as a 0–1 factor. Measured against
- * the ORIGINAL total: `sales.total` is the pre-refund figure in the database
- * (the refund-netted one is computed in the read path), so this stays correct
- * as long as it is applied to the raw column.
+ * Sale-level revenue with its refunds taken off, given the sale's
+ * `SUM(returns.subtotal_amount)`: what went back before tax, the figure the
+ * dashboard's Refunds line adds up.
+ *
+ * It used to scale the sale by refund ÷ total. But `sales.total` leaves out
+ * store credit that was spent and carries the delivery fee, so a K50 refund on
+ * a K100 sale half paid with credit wiped out the whole sale.
  */
-export const SURVIVING_FRACTION = (refundedExpr: string) =>
-    `COALESCE(1 - LEAST(1, ${refundedExpr} / NULLIF(s.total, 0)), 1)`;
-
-/** Sale-level revenue with refunds taken off, given a refunds sub-select alias. */
-export const SALE_NET_OF_REFUNDS = (refundedExpr: string) =>
-    `${SALE_REVENUE} * ${SURVIVING_FRACTION(refundedExpr)}`;
+export const SALE_NET_OF_REFUNDS = (refundedNetExpr: string) =>
+    `GREATEST(0, ${SALE_REVENUE} - ${refundedNetExpr})`;
 
 /**
  * What one unit of cart value was worth as revenue: the sale's ex-tax,
@@ -88,13 +79,6 @@ export const LINE_COST = `si.cost_at_sale * si.quantity`;
 
 /** Units sold in the period (returns are counted in their own period). */
 export const LINE_QUANTITY = `si.quantity`;
-
-/**
- * Units returned IN a period, dated by the return. Pairs with the sold figures
- * above so a report can show both without either rewriting the other's history.
- * Expects `return_items ri` joined to `returns r`.
- */
-export const RETURNED_QUANTITY = `ri.quantity`;
 
 /**
  * ONE conversion from a requested reporting period to the SQL bounds used with

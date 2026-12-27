@@ -1,9 +1,7 @@
 import db from '../db_client';
 // @ts-ignore
-import { v4 as uuidv4 } from 'uuid';
-import LencoService from './lenco.service';
 import { getModules } from './catalog.service';
-import { addEnabledModules, getEnabledModules } from './entitlements.service';
+import { addEnabledModules } from './entitlements.service';
 import { invalidateUserCache } from '../middleware/auth.middleware';
 
 /**
@@ -102,24 +100,6 @@ export const getActivePurchasedModuleIds = async (storeId: string): Promise<stri
 };
 
 // --- Auto-renew --------------------------------------------------------------
-
-const pushToStore = async (storeId: string, title: string, body: string) => {
-    try {
-        const users = await db.query('SELECT id FROM users WHERE current_store_id = $1', [storeId]);
-        const userIds = users.rows.map((u: any) => u.id as string);
-        if (userIds.length === 0) return;
-        const { pushService } = await import('./push.service');
-        await pushService.sendToUsers(userIds, { title, body, url: '/settings/subscription' }).catch(() => {});
-    } catch { /* best effort */ }
-};
-
-const ownerPhone = async (storeId: string): Promise<string | null> => {
-    const r = await db.query(
-        `SELECT u.phone FROM stores s JOIN users u ON u.id = s.owner_id WHERE s.id = $1`,
-        [storeId]
-    );
-    return r.rows[0]?.phone || null;
-};
 
 /**
  * Auto-renew & dunning for à-la-carte add-ons. Mobile-money charges always

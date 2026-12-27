@@ -13,18 +13,14 @@
  */
 
 import { isLow, reorderQuantity, thresholdFor } from '../reorder';
+import { cents as round2, num } from '../../utils/money';
 import type { AgentPolicy } from './policy';
-import type { Finding, Severity } from './types';
+import type { Finding } from './types';
 import { SEVERITY_ORDER } from './types';
 
 /* ------------------------------- helpers -------------------------------- */
 
-export const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? 0));
-    return Number.isFinite(n) ? n : 0;
-};
-
-export const round2 = (n: number): number => Math.round((num(n) + Number.EPSILON) * 100) / 100;
+export { num, round2 };
 
 /**
  * Whole days between two instants, counted as calendar days in UTC.
@@ -336,6 +332,8 @@ export interface SaleRow {
     subtotal: number;
     discount: number;
     amountPaid: number;
+    /** Still owed, goods returned on account taken off (services/receivables). */
+    owed: number;
     /** Sum of the payments table for this sale. */
     paymentsTotal: number;
     paymentStatus: string;
@@ -361,7 +359,7 @@ export const incompleteSaleFindings = (sales: SaleRow[], policy: AgentPolicy, as
         const ts = new Date(s.timestamp).getTime();
         if (!Number.isFinite(ts) || ts > cutoff) continue;
         if (s.fulfillmentStatus === 'cancelled') continue;
-        const owed = round2(num(s.total) - num(s.amountPaid));
+        const owed = round2(num(s.owed));
         const unpaid = s.paymentStatus !== 'paid' && owed > 0;
         const unfulfilled = s.fulfillmentStatus === 'pending';
         if (!unpaid && !unfulfilled) continue;
@@ -664,10 +662,4 @@ export const adjustmentNeedsManager = (
     const value = round2(Math.abs(num(quantity)) * num(costPrice));
     if (value <= 0) return false;
     return value >= policy.stockAdjustmentValueLimit;
-};
-
-export const severityOf = (findings: Finding[]): Severity => {
-    if (findings.some(f => f.severity === 'critical')) return 'critical';
-    if (findings.some(f => f.severity === 'warning')) return 'warning';
-    return 'info';
 };

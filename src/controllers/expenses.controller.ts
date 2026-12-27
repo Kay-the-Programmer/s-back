@@ -2,7 +2,6 @@ import { requiresOverride } from '../services/override-rules';
 import { canSelfAuthorize, consumeOverride, loadThresholds, OverrideError } from '../services/override.service';
 import express from 'express';
 import db from '../db_client';
-import { Expense } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';

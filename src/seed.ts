@@ -1,8 +1,7 @@
 import db from './db_client';
 import bcrypt from 'bcryptjs';
 import { generateId } from './utils/helpers';
-import { Pool } from 'pg';
-import { StoreSettings, Account, Supplier, Category, Product } from './types';
+import { StoreSettings, Supplier, Product } from './types';
 import { categoryHierarchy, initialAccountsData } from './utils/initial-data';
 import { isDemoSeedEnabled } from './utils/seed-gate';
 

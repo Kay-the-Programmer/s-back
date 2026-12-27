@@ -1,4 +1,4 @@
-import { User, AuditLog } from '../types';
+import { User } from '../types';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 

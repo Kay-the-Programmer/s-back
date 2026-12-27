@@ -22,6 +22,8 @@
  * the shopper is quoted one figure and charged another.
  */
 
+import { cents as round2, num as toNumber } from '../utils/money';
+
 export type TaxClass = 'standard' | 'zero' | 'exempt';
 
 export const TAX_CLASSES: TaxClass[] = ['standard', 'zero', 'exempt'];
@@ -68,13 +70,6 @@ export interface TaxResult {
     byClass: TaxClassTotal[];
 }
 
-const round2 = (n: number): number =>
-    Math.round((toNumber(n) + Number.EPSILON) * 100) / 100;
-
-const toNumber = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? 0));
-    return Number.isFinite(n) ? n : 0;
-};
 
 /** The rate a class attracts. Zero and exempt both attract none. */
 export const rateFor = (taxClass: TaxClass, standardRatePct: number): number =>

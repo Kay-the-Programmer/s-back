@@ -1,6 +1,6 @@
 import db from '../db_client';
 import { getEffectivePlan } from './subscription.service';
-import { PLANS, DEFAULT_PLAN, planById, PlanLimits } from './plans';
+import { DEFAULT_PLAN, planById, PlanLimits } from './plans';
 
 /**
  * How much of the product each tier holds. Derived from the one tier table in
@@ -15,11 +15,6 @@ import { PLANS, DEFAULT_PLAN, planById, PlanLimits } from './plans';
  * per plan through `catalog_plans.limits` without a deploy.
  */
 export type { PlanLimits } from './plans';
-
-/** Capacity per tier, keyed by plan id. */
-export const PLAN_LIMITS: Record<string, PlanLimits> = Object.fromEntries(
-    PLANS.map(p => [p.id, { ...p.limits }]),
-);
 
 /** What an unknown or missing plan gets: the entry tier's capacity. */
 export const DEFAULT_LIMITS: PlanLimits = { ...DEFAULT_PLAN.limits };

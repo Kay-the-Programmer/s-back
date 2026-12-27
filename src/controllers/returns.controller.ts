@@ -1,17 +1,17 @@
 import express from 'express';
+import { round2 } from '../utils/money';
 import db from '../db_client';
-import { Return, Sale, Product, StoreSettings } from '../types';
+import { Return } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { tillFor } from '../services/cash-session.service';
 import { isCashMethod } from '../services/payment-methods';
 import { reversePointsForReturn } from '../services/loyalty.service';
-import { allocateReturn, computeRefund } from '../services/refund';
+import { allocateReturn, computeRefund, splitRefund } from '../services/refund';
 import { restoreBatches } from '../services/inventory-depth.service';
 import { queueRefundForZra } from '../services/zra/enqueueSale';
 
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 import { requiresOverride } from '../services/override-rules';
 import {
     OverrideError,
@@ -167,9 +167,8 @@ export const createReturn = async (req: express.Request, res: express.Response) 
         // Split the refund. The part of the sale paid with store credit goes
         // back to store credit (in proportion); the rest goes by the method
         // the cashier chose.
-        const scLeft = Math.max(0, round2(storeCreditUsed - (Number(prior.rows[0]?.sc) || 0)));
-        const storeCreditRestored = Math.min(scLeft, grossTotal > 0 ? round2(refundAmount * storeCreditUsed / grossTotal) : 0);
-        const methodPart = round2(refundAmount - storeCreditRestored);
+        const { storeCredit: storeCreditRestored, handBack: methodPart } =
+            splitRefund(refundAmount, grossTotal, storeCreditUsed, Number(prior.rows[0]?.sc) || 0);
 
         const isAccountMethod = refundMethod === 'accounts_receivable' || refundMethod === 'on_account';
         if ((isAccountMethod || refundMethod === 'store_credit' || storeCreditRestored > 0) && !originalSale.customerId) {

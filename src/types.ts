@@ -1,24 +1,8 @@
-
-
-
 export interface VerificationDocument {
   id: string;
   name: string;
   url: string;
   uploadedAt: string;
-}
-
-export interface Store {
-  id: string;
-  name: string;
-  status: 'active' | 'inactive' | 'suspended';
-  subscriptionStatus: 'trial' | 'active' | 'past_due' | 'canceled';
-  subscriptionEndsAt?: string;
-  subscriptionPlan?: string;
-  isVerified: boolean;
-  verificationDocuments: VerificationDocument[];
-  createdAt: string;
-  updatedAt: string;
 }
 
 export interface Product {
@@ -84,25 +68,6 @@ export interface CartItem {
   costPrice?: number; // Cost of the item at the time of sale
   /** "3 × Carton (24) + 5" when the line was sold by the pack. */
   soldAs?: string | null;
-}
-
-export interface Customer {
-  id: string;
-  name: string;
-  email?: string;
-  phone?: string;
-  address?: {
-    street: string;
-    city: string;
-    state: string;
-    zip: string;
-  };
-  notes?: string;
-  createdAt: string;
-  storeCredit: number;
-  accountBalance: number; // A/R Balance
-  /** Pays wholesale prices at the till. */
-  isWholesale?: boolean;
 }
 
 export interface Payment {
@@ -177,22 +142,6 @@ export interface Category {
   cogsAccountId?: string;
 }
 
-export interface CountedItem {
-  productId: string;
-  name: string;
-  sku: string;
-  expected: number;
-  counted: number | null; // null means not yet counted
-}
-
-export interface StockTakeSession {
-  id: string;
-  startTime: string;
-  endTime?: string;
-  status: 'active' | 'completed';
-  items: CountedItem[];
-}
-
 export interface Supplier {
   id: string;
   name: string;
@@ -203,43 +152,6 @@ export interface Supplier {
   paymentTerms?: string;
   bankingDetails?: string;
   notes?: string;
-}
-
-export interface POItem {
-  productId: string;
-  productName: string;
-  sku: string;
-  quantity: number;
-  costPrice: number; // Cost at time of order
-  receivedQuantity: number;
-}
-
-export interface ReceptionEvent {
-  date: string;
-  items: {
-    productId: string;
-    productName: string;
-    quantityReceived: number;
-  }[];
-}
-
-export interface PurchaseOrder {
-  id: string;
-  poNumber: string; // e.g., PO-2024-001
-  supplierId: string;
-  supplierName: string; // denormalized for easy display
-  status: 'draft' | 'ordered' | 'partially_received' | 'received' | 'canceled';
-  items: POItem[];
-  createdAt: string;
-  orderedAt?: string;
-  expectedAt?: string;
-  receivedAt?: string;
-  notes?: string;
-  subtotal: number;
-  shippingCost: number;
-  tax: number;
-  total: number;
-  receptions?: ReceptionEvent[];
 }
 
 export interface StoreSettings {
@@ -351,21 +263,6 @@ export interface SupplierInvoice {
   payments: SupplierPayment[];
 }
 
-export interface Expense {
-  id: string;
-  date: string;
-  description: string;
-  amount: number;
-  expenseAccountId: string;
-  expenseAccountName: string;
-  paymentAccountId: string; // Cash or Accounts Payable
-  paymentAccountName: string;
-  category?: string;
-  reference?: string;
-  createdBy: string;
-  createdAt: string;
-}
-
 export interface RecurringExpense {
   id: string;
   description: string;
@@ -388,80 +285,4 @@ export interface RecurringExpense {
 
 // --- Lodge Types ---
 
-/**
- * A sellable room. `productId` is the room-night item it charges as, so a stay
- * settles through the ordinary sale path; `rate` is this room's nightly price.
- */
-export interface Room {
-  id: string;
-  storeId?: string;
-  name: string;
-  roomType: string;
-  productId: string;
-  rate: number;
-  capacity?: number | null;
-  note?: string | null;
-  status: 'active' | 'out_of_service' | 'archived';
-  createdAt: string;
-  updatedAt: string;
-  // Present on the rooms list: the booking holding this room on the asked-for
-  // date, so a receptionist sees who is in it without a second call.
-  currentBookingId?: string | null;
-  currentGuestName?: string | null;
-  currentGuestPhone?: string | null;
-  currentCheckIn?: string | null;
-  currentCheckOut?: string | null;
-  currentStatus?: RoomBooking['status'] | null;
-  currentSaleId?: string | null;
-}
-
-/**
- * A stay. `checkOut` is EXCLUSIVE — the day the guest leaves, which is a day
- * the room can be let to somebody else.
- *
- * `roomName`, `productId` and `rate` are snapshots taken when the booking was
- * made, so renaming a room or repricing a type never rewrites history.
- * `saleId` is the sale that settled it, and the only link to the ledger.
- */
-export interface RoomBooking {
-  id: string;
-  storeId?: string;
-  roomId: string;
-  productId: string;
-  roomName: string;
-  guestName: string;
-  guestPhone?: string | null;
-  customerId?: string | null;
-  /** 'YYYY-MM-DD' */
-  checkIn: string;
-  /** 'YYYY-MM-DD', exclusive */
-  checkOut: string;
-  rate: number;
-  status: 'reserved' | 'checked_in' | 'checked_out' | 'cancelled' | 'no_show';
-  saleId?: string | null;
-  note?: string | null;
-  cancelReason?: string | null;
-  createdBy?: string | null;
-  createdByName?: string | null;
-  createdAt: string;
-  updatedAt: string;
-  checkedInAt?: string | null;
-  checkedOutAt?: string | null;
-  cancelledAt?: string | null;
-  /** Derived, not stored: nights between checkIn and checkOut. */
-  nights?: number;
-  /** Derived: rate × nights, before tax and before any discount. */
-  amount?: number;
-}
-
 // --- System Types ---
-
-export interface AuditLog {
-  id: string;
-  timestamp: string;
-  userId: string;
-  userName: string;
-  action: string;
-  details: string; // e.g., "Product: 'Coffee Mug' (SKU: 12345)"
-  storeId?: string; // tenant scope
-}

@@ -63,14 +63,3 @@ export const ensureModule = async (
     res.status(402).json(await refusal(moduleId));
     return false;
 };
-
-/**
- * The display name of a tier, for copy that has to say which plan is meant.
- * Read from the catalogue, so a tier renamed in the console reads correctly
- * everywhere; `undefined` for an id the catalogue has never heard of.
- */
-export const planName = async (planId?: string | null): Promise<string | undefined> => {
-    if (!planId) return undefined;
-    const { effectivePlans } = await import('../services/catalog.service');
-    return (await effectivePlans(true)).find(p => p.id === planId)?.name;
-};

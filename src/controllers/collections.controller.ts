@@ -1,4 +1,5 @@
 /** Who owes the shop money: the till's list for collecting it. */
+import { round2 } from '../utils/money';
 import express from 'express';
 import { localNow } from '../services/automation.service';
 import { getSettings, loadDebts } from '../services/debt-reminder.service';
@@ -14,7 +15,7 @@ export const listOwing = async (req: express.Request, res: express.Response) => 
             let c = byCustomer.get(d.customerId);
             // Debts come oldest due date first, so the first one is the most urgent.
             if (!c) byCustomer.set(d.customerId, c = { customerId: d.customerId, name: d.name, phone: d.phone, owed: 0, dueOn: d.dueOn, invoices: [] });
-            c.owed = Math.round((c.owed + d.owed) * 100) / 100;
+            c.owed = round2(c.owed + d.owed);
             c.invoices.push({ saleId: d.saleId, soldAt: d.soldAt, dueOn: d.dueOn, dueDate: d.dueDate, total: d.total, owed: d.owed });
         }
         return res.json({ today: localNow().date, remindersOn: settings.enabled, customers: [...byCustomer.values()] });

@@ -73,6 +73,26 @@ export const lowStockSql = (alias: string, storeThresholdSql: string): string =>
     return `${p}status = 'active' AND ${p}track_stock IS NOT FALSE AND ${p}stock <= ${thresholdSql(alias, storeThresholdSql)}`;
 };
 
+/**
+ * What the stock on hand is worth at cost: the ONE rule, and the one the
+ * Inventory account keeps to. Only active items that carry stock; a dish or a
+ * room night has no shelf, whatever number its stock column holds. Stock below
+ * zero counts against the total, as it does in the books.
+ */
+export const stockValueSql = (alias = ''): string => stockWorthSql(alias, 'cost_price');
+/** How many units that is, by the same rule. */
+export const stockUnitsSql = (alias = ''): string => {
+    const p = alias ? `${alias}.` : '';
+    return `COALESCE(SUM(${p}stock) FILTER (WHERE ${p}status = 'active' AND ${p}track_stock IS NOT FALSE), 0)`;
+};
+/** The same stock at its selling price. */
+export const stockRetailSql = (alias = ''): string => stockWorthSql(alias, 'price');
+
+const stockWorthSql = (alias: string, column: 'cost_price' | 'price'): string => {
+    const p = alias ? `${alias}.` : '';
+    return `COALESCE(SUM(${p}stock * COALESCE(${p}${column}, 0)) FILTER (WHERE ${p}status = 'active' AND ${p}track_stock IS NOT FALSE), 0)`;
+};
+
 /** The threshold itself as SQL — the product's point, else the store's, else 5. */
 export const thresholdSql = (alias: string, storeThresholdSql: string): string => {
     const p = alias ? `${alias}.` : '';

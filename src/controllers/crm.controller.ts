@@ -5,6 +5,8 @@ import { accountingService, sendIfBooksLocked } from '../services/accounting.ser
 import { auditService } from '../services/audit.service';
 import { sendEmail } from '../services/email.service';
 import { customerFigures } from '../services/customer-figures.service';
+import { pointsBalance, pointsBalances } from '../services/loyalty.service';
+import { round2 } from '../utils/money';
 
 /**
  * CRM store-facing endpoints: the loyalty program, its redemption ledger,
@@ -172,21 +174,10 @@ export const getPointsEarned = async (req: express.Request, res: express.Respons
     if (!storeId) return;
     const { customerId } = req.query as { customerId?: string };
     try {
-        const params: any[] = [storeId];
-        let where = 'store_id = $1';
-        if (customerId) { params.push(customerId); where += ` AND customer_id = $${params.length}`; }
-        const result = await db.query(
-            `SELECT customer_id, COALESCE(SUM(points), 0)::int AS points
-               FROM loyalty_points WHERE ${where}
-              GROUP BY customer_id`,
-            params,
-        );
-        res.status(200).json(result.rows.map((r: any) => ({
-            customerId: r.customer_id,
-            // A customer whose returns outweigh their purchases is at zero, not
-            // in debt — the balance maths clamps the same way.
-            points: Math.max(0, Number(r.points) || 0),
-        })));
+        // `points` is what was earned in all; `balance` is what can be spent now.
+        const rows = await pointsBalances(storeId, customerId || null);
+        res.status(200).json(rows.filter(r => r.earned > 0 || r.redeemed > 0)
+            .map(r => ({ customerId: r.customerId, points: r.earned, balance: r.balance })));
     } catch (error) {
         console.error('[crm] Error fetching earned points:', error);
         res.status(500).json({ message: 'Error fetching earned points' });
@@ -228,36 +219,8 @@ export const createRedemption = async (req: express.Request, res: express.Respon
             return res.status(409).json({ message: 'The loyalty program is currently paused.', code: 'LOYALTY_PAUSED' });
         }
 
-        // Points earned come from the append-only ledger — each row written at
-        // the rate in force when that sale happened — minus what has already
-        // been redeemed. They are NOT re-derived from lifetime spend, so
-        // changing the earn rate cannot re-price a balance the customer has
-        // already been shown. Mirrors the client's crmModel.
-        const earnedResult = await client.query(
-            'SELECT COALESCE(SUM(points), 0) AS points FROM loyalty_points WHERE customer_id = $1 AND store_id = $2',
-            [customerId, storeId],
-        );
-        const lastPurchaseResult = await client.query(
-            'SELECT MAX(timestamp) AS last_purchase FROM sales WHERE customer_id = $1 AND store_id = $2',
-            [customerId, storeId],
-        );
-        const lastPurchase = lastPurchaseResult.rows[0].last_purchase ? new Date(lastPurchaseResult.rows[0].last_purchase) : null;
-
-        // Expiry stays an ACCOUNT-level inactivity rule ("points lapse if a
-        // customer hasn't purchased in N months"), which is what the setting
-        // says and what stores that switched it on already have. Lapsing
-        // individual earn rows as they age would be a different, unannounced
-        // promise — and the ledger keeps the dates, so it stays available.
-        const expired = cfg.expiryEnabled && !!lastPurchase
-            && (Date.now() - lastPurchase.getTime()) > cfg.expiryMonths * 30 * 86400000;
-        const earned = expired ? 0 : Math.max(0, Number(earnedResult.rows[0].points) || 0);
-
-        const redeemedResult = await client.query(
-            'SELECT COALESCE(SUM(points), 0) AS points FROM loyalty_redemptions WHERE customer_id = $1 AND store_id = $2',
-            [customerId, storeId],
-        );
-        const alreadyRedeemed = Number(redeemedResult.rows[0].points) || 0;
-        const balance = Math.max(0, earned - alreadyRedeemed);
+        // Read under the customer's lock, so two redemptions cannot both spend it.
+        const balance = await pointsBalance(storeId, customerId, client);
 
         const blocks = Math.floor(balance / cfg.redeemPointsPerUnit);
         if (blocks < 1 || balance < cfg.minRedeemPoints) {
@@ -272,7 +235,7 @@ export const createRedemption = async (req: express.Request, res: express.Respon
         }
 
         const points = blocks * cfg.redeemPointsPerUnit;
-        const value = Number((blocks * cfg.redeemValuePerUnit).toFixed(2));
+        const value = round2(blocks * cfg.redeemValuePerUnit);
 
         const id = generateId('rdm');
         await client.query(

@@ -7,6 +7,8 @@
  * automation.service.ts; this file only does arithmetic.
  */
 
+import { round2 } from '../utils/money';
+
 const num = (v: unknown): number => {
     const n = Number(v);
     return Number.isFinite(n) ? n : 0;
@@ -99,6 +101,7 @@ export interface StockIssue {
     fix: 'count' | 'receive' | 'set_cost' | 'set_price' | 'discount';
 }
 
+/** How long in stock without a sale before stock counts as dead. ONE rule, for every screen. */
 export const DEAD_STOCK_DAYS = 60;
 
 /** Every problem with one product, most serious first. Untracked items (services, made-to-order) only get price checks. */
@@ -198,8 +201,10 @@ export interface DaySummaryInput {
     dateLabel: string;
     currency: string;
     salesCount: number;
+    /** Net sales, as on the dashboard. */
     revenue: number;
-    profit: number | null;
+    /** Gross profit, as on the dashboard. */
+    profit: number;
     cashVariance: number | null;
     topItems: { name: string; quantity: number }[];
     lowStockCount: number;
@@ -207,7 +212,7 @@ export interface DaySummaryInput {
 }
 
 const money = (currency: string, v: number) =>
-    `${currency}${(Math.round(v * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    `${currency}${(round2(v)).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** Fixed template: the same input always gives the same message. */
 export const formatDaySummary = (d: DaySummaryInput): { title: string; message: string } => {
@@ -216,9 +221,9 @@ export const formatDaySummary = (d: DaySummaryInput): { title: string; message: 
         return { title, message: `No sales recorded on ${d.dateLabel}.` };
     }
     const lines = [
-        `${d.salesCount} sale${d.salesCount === 1 ? '' : 's'}, ${money(d.currency, d.revenue)} taken.`,
+        `${d.salesCount} sale${d.salesCount === 1 ? '' : 's'}. Net sales: ${money(d.currency, d.revenue)}.`,
     ];
-    if (d.profit != null) lines.push(`Profit: ${money(d.currency, d.profit)}.`);
+    lines.push(`Gross profit: ${money(d.currency, d.profit)}.`);
     if (d.cashVariance != null && Math.abs(d.cashVariance) >= 0.01) {
         lines.push(`Till ${d.cashVariance < 0 ? 'short' : 'over'} by ${money(d.currency, Math.abs(d.cashVariance))}.`);
     }

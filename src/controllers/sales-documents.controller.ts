@@ -1,4 +1,5 @@
 import express from 'express';
+import { cents as round2 } from '../utils/money';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
@@ -23,8 +24,6 @@ type DocType = 'quotation' | 'invoice' | 'delivery_note' | 'receipt';
 
 const DOC_TYPES: DocType[] = ['quotation', 'invoice', 'delivery_note', 'receipt'];
 
-const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
-
 const PREFIX: Record<DocType, string> = {
     quotation: 'QUO',
     invoice: 'INV',
@@ -45,7 +44,6 @@ const DOC_LABEL: Record<DocType, string> = {
  * no line items at all.
  */
 const needsLineItems = (t: DocType) => t !== 'receipt';
-const isMoneyDocument = (t: DocType) => t === 'quotation' || t === 'invoice' || t === 'receipt';
 
 /**
  * Status transitions we accept. Anything not listed is rejected, so a document
@@ -341,7 +339,7 @@ export const createDocument = async (req: express.Request, res: express.Response
             try {
                 await client.query('BEGIN');
                 const number = await nextNumber(client, storeId, docType);
-                const doc = await client.query(
+                await client.query(
                     `INSERT INTO sales_documents
                         (id, store_id, doc_type, number, status, customer_id, customer_name,
                          customer_phone, customer_email, customer_address, issue_date, valid_until,

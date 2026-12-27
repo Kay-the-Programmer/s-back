@@ -20,7 +20,8 @@ import db from '../../db_client';
 import { generateId } from '../../utils/helpers';
 import { auditService } from '../audit.service';
 import { accountingService } from '../accounting.service';
-import { reorderQuantity, thresholdFor } from '../reorder';
+import { poTotalsAtRate } from '../purchase-order-totals';
+import { reorderQuantity } from '../reorder';
 import { capped, metric, money, planOf, qty, windowBasis, windowForDays } from './format';
 import * as q from './queries';
 import {
@@ -28,6 +29,10 @@ import {
     expiryFindings, lowStockFindings, num, reconciliationFindings, round2,
 } from './rules';
 import type { ActionSpec, AgentContext, AgentPlan, AppliedResult, PlannedChange } from './types';
+
+/** What an order for these lines comes to, as the purchase order screen works it out. */
+const totalsOf = (lines: { product: any; quantity: number }[], taxRatePct: number) =>
+    poTotalsAtRate(lines.map(l => ({ quantity: l.quantity, costPrice: l.product.costPrice })), taxRatePct);
 
 /** Shared by the three writers: find the one product a sentence named. */
 const resolveProduct = async (ctx: AgentContext, params: Record<string, unknown>) => {
@@ -80,9 +85,8 @@ const stockSnapshot: ActionSpec = {
     plan: async (ctx, params) => {
         const products = await q.loadProducts(ctx.storeId);
         const cfg = await q.loadStoreConfig(ctx.storeId);
+        const { value, units } = await q.loadStockWorth(ctx.storeId);
         const active = products.filter(p => p.status === 'active');
-        const value = round2(active.reduce((s, p) => s + num(p.stock) * num(p.costPrice), 0));
-        const units = round2(active.reduce((s, p) => s + num(p.stock), 0));
         const low = lowStockFindings(active, cfg.lowStockThreshold, ctx.policy);
         const out = active.filter(p => isCountedProduct(p) && num(p.stock) <= 0).length;
         return planOf('inventory.stock_snapshot', params, {
@@ -95,7 +99,7 @@ const stockSnapshot: ActionSpec = {
                 metric('Out of stock', String(out), out),
             ],
             basis: [
-                `Value is stock × cost price, archived products excluded.`,
+                'Value is stock × cost price for everything on sale that is counted, so dishes and rooms are left out: the Stock value on the dashboard and in Books.',
                 `"Low" is the shared reorder rule: the product's own reorder point, else the store threshold of ${cfg.lowStockThreshold || 'none set'}, else 5.`,
             ],
         });
@@ -549,7 +553,7 @@ const reorderDraft: ActionSpec = {
 
         const ordered = [...groups.values()].sort((a, b) => (a.supplierId ?? '').localeCompare(b.supplierId ?? ''));
         const changes: PlannedChange[] = ordered.map(g => {
-            const subtotal = round2(g.lines.reduce((s, l) => s + l.quantity * num(l.product.costPrice), 0));
+            const { subtotal, tax, total: orderTotal } = totalsOf(g.lines, cfg.taxRatePct);
             return {
                 entity: 'purchase_orders', operation: 'create' as const,
                 subject: `${g.supplierName} — ${g.lines.length} line${g.lines.length === 1 ? '' : 's'}`,
@@ -558,11 +562,13 @@ const reorderDraft: ActionSpec = {
                     supplier: [null, g.supplierName],
                     lines: [null, g.lines.length],
                     subtotal: [null, subtotal],
+                    tax: [null, tax],
+                    total: [null, orderTotal],
                 },
             };
         });
 
-        const total = round2(ordered.reduce((s, g) => s + g.lines.reduce((t, l) => t + l.quantity * num(l.product.costPrice), 0), 0));
+        const total = round2(ordered.reduce((s, g) => s + totalsOf(g.lines, cfg.taxRatePct).subtotal, 0));
         return planOf('inventory.reorder_draft', params, {
             headline: changes.length
                 ? `${changes.length} draft order${changes.length === 1 ? '' : 's'} for ${low.length} product${low.length === 1 ? '' : 's'}, ${money(ctx, total)} at cost`
@@ -621,13 +627,13 @@ const reorderDraft: ActionSpec = {
             for (const g of [...groups.values()].sort((a, b) => (a.supplierId ?? '').localeCompare(b.supplierId ?? ''))) {
                 const id = generateId('po');
                 const poNumber = `PO-${Date.now().toString().slice(-6)}-${ids.length + 1}`;
-                const subtotal = round2(g.lines.reduce((s, l) => s + l.quantity * num(l.product.costPrice), 0));
+                const { subtotal, tax, total } = totalsOf(g.lines, cfg.taxRatePct);
                 await client.query(
                     `INSERT INTO purchase_orders
                         (id, po_number, supplier_id, supplier_name, status, created_at, subtotal, shipping_cost, tax, total, store_id, notes)
-                     VALUES ($1, $2, $3, $4, 'draft', $5, $6, 0, 0, $6, $7, $8)`,
+                     VALUES ($1, $2, $3, $4, 'draft', $5, $6, 0, $9, $10, $7, $8)`,
                     [id, poNumber, g.supplierId, g.supplierName, ctx.asOf.toISOString(), subtotal, ctx.storeId,
-                        `Drafted by the SalePilot agent from the reorder rule.`],
+                        `Drafted by the SalePilot agent from the reorder rule.`, tax, total],
                 );
                 for (const l of g.lines) {
                     await client.query(
@@ -817,7 +823,7 @@ const stockMonitor: ActionSpec = {
             ...deadStockFindings(products, ctx.policy, ctx.asOf),
             ...duplicateProductFindings(products),
         ];
-        const w = windowForDays(1, ctx.asOf);
+        const w = windowForDays(1, ctx);
         const byRule = new Map<string, number>();
         for (const f of findings) byRule.set(f.rule, (byRule.get(f.rule) ?? 0) + 1);
         return planOf('inventory.monitor', params, {

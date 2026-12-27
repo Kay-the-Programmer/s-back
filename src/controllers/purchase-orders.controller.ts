@@ -1,13 +1,14 @@
 import { addBatch } from '../services/inventory-depth.service';
+import { round2 as r2 } from '../utils/money';
 import { kindOf, rulesFor, KIND_ERRORS, sendKindError, KindError } from '../services/itemKind';
 import express from 'express';
 import db from '../db_client';
-import { PurchaseOrder, ReceptionEvent, SupplierInvoice } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService } from '../services/accounting.service';
 import { adminDb } from '../firebase';
 import { isLow, reorderQuantity, thresholdFor } from '../services/reorder';
+import { poTotals, poTotalsAtRate } from '../services/purchase-order-totals';
 
 export const getPurchaseOrders = async (req: express.Request, res: express.Response) => {
     try {
@@ -30,19 +31,6 @@ export const getPurchaseOrders = async (req: express.Request, res: express.Respo
         console.error('Error fetching purchase orders:', error);
         res.status(500).json({ message: 'Error fetching purchase orders' });
     }
-};
-
-const r2 = (n: number) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
-/**
- * A purchase order's money is worked out here, from its lines — never taken
- * from the client, whose subtotal and total used to be stored as sent.
- */
-const poTotals = (items: any[], shippingCost: unknown, tax: unknown) => {
-    const subtotal = r2((items || []).reduce((a, i) => a + (Number(i.quantity) || 0) * (Number(i.costPrice) || 0), 0));
-    const shipping = Math.max(0, Number(shippingCost) || 0);
-    const t = Math.max(0, Number(tax) || 0);
-    return { subtotal, shipping: r2(shipping), tax: r2(t), total: r2(subtotal + shipping + t) };
 };
 
 const badLine = (items: any[]): string | null => {
@@ -586,10 +574,8 @@ export const getReorderSuggestions = async (req: express.Request, res: express.R
         }
 
         const drafts = Array.from(bySupplier.values()).map(d => {
-            const subtotal = d.items.reduce((s, it) => s + it.quantity * it.costPrice, 0);
-            const units = d.items.reduce((s, it) => s + it.quantity, 0);
-            const tax = subtotal * (taxRate / 100);
-            return { ...d, units, subtotal, tax, total: subtotal + tax };
+            const { subtotal, tax, total } = poTotalsAtRate(d.items, taxRate);
+            return { ...d, units: d.items.reduce((s, it) => s + it.quantity, 0), subtotal, tax, total };
         // Biggest orders first; the "no supplier yet" group always last.
         }).sort((a, b) => (a.supplierId ? 0 : 1) - (b.supplierId ? 0 : 1) || b.total - a.total);
 

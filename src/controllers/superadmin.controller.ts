@@ -1,10 +1,11 @@
+import { round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { getEnabledModules, setEnabledModules } from '../services/entitlements.service';
 import { MODULES } from '../services/plans';
-import { SUBSCRIPTION_PLANS, getPlans } from '../services/subscription.service';
+import { PAID, SUBSCRIPTION_PLANS, getPlans } from '../services/subscription.service';
 import { planStoreDeletion, executeStoreDeletion, listArchives, deleteArchive, archiveRetentionDays } from '../services/store-deletion.service';
 import { storageService } from '../services/storage.service';
 import { referralService } from '../services/referral.service';
@@ -176,7 +177,7 @@ export const listStores = async (req: express.Request, res: express.Response) =>
              SELECT store_id, SUM(amount) AS total_revenue,
                     MIN(paid_at) AS first_paid_at, MAX(paid_at) AS last_paid_at
              FROM subscription_payments
-             WHERE paid_at IS NOT NULL
+             WHERE ${PAID}
              GROUP BY store_id
          ) rev ON rev.store_id = s.id
          ORDER BY s.created_at DESC`
@@ -420,9 +421,6 @@ export const getNotificationStatus = async (req: express.Request, res: express.R
 
 export const listRevenueSummary = async (req: express.Request, res: express.Response) => {
   try {
-    // Revenue = cash that was actually paid. Pending/cancelled rows (paid_at IS NULL) are excluded.
-    const PAID = `paid_at IS NOT NULL`;
-
     const [totalRes, byMonth, thisMonthRes, storeAgg] = await Promise.all([
       db.query(`SELECT COALESCE(SUM(amount),0) as total_amount, COUNT(*) as count FROM subscription_payments WHERE ${PAID}`),
       db.query(`
@@ -473,8 +471,8 @@ export const listRevenueSummary = async (req: express.Request, res: express.Resp
         count: Number(totalRes.rows[0]?.count || 0),
         thisMonthCollected: Number(thisMonthRes.rows[0]?.amount || 0),
         byMonth: byMonth.rows,
-        mrr: Math.round(mrr * 100) / 100,
-        arr: Math.round(mrr * 12 * 100) / 100,
+        mrr: round2(mrr),
+        arr: round2(mrr * 12),
         activeSubscriptions,
         activeWithoutPlan,
         trialCount,
@@ -665,7 +663,7 @@ export const getStoreDetails = async (req: express.Request, res: express.Respons
                 COUNT(*)::int AS payments_count,
                 MIN(paid_at) AS first_paid_at,
                 MAX(paid_at) AS last_paid_at
-         FROM subscription_payments WHERE store_id = $1 AND paid_at IS NOT NULL`,
+         FROM subscription_payments WHERE store_id = $1 AND ${PAID}`,
         [id]
       ),
       // Recent payment history (paid + pending) for the billing panel

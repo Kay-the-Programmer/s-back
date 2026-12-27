@@ -1,6 +1,6 @@
+import { round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
-import { Customer } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { canSelfAuthorize } from '../services/override.service';
@@ -55,7 +55,7 @@ export const createCustomer = async (req: express.Request, res: express.Response
     const { name, email, phone, address, notes, storeCredit, isWholesale, marketingOptIn } = req.body;
     const id = generateId('cust');
     const createdAt = new Date().toISOString();
-    const opening = Math.round((Number(storeCredit) || 0) * 100) / 100;
+    const opening = round2(Number(storeCredit) || 0);
     if (isWholesale === true && !canSelfAuthorize(req.user?.role)) return res.status(403).json(WHOLESALE_REFUSAL);
     // Credit is money the shop owes. A cashier who could write it on a new
     // customer could then spend it on goods, with nothing paid.
@@ -127,7 +127,7 @@ export const updateCustomer = async (req: express.Request, res: express.Response
             });
         }
         if (sent(storeCredit)) {
-            const delta = Math.round((Number(storeCredit) - Number(before.store_credit)) * 100) / 100;
+            const delta = round2(Number(storeCredit) - Number(before.store_credit));
             if (!Number.isFinite(delta)) {
                 await client.query('ROLLBACK');
                 return res.status(400).json({ message: 'Store credit must be a number.' });

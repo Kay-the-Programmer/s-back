@@ -50,14 +50,6 @@ export const ZRA_ENDPOINTS = {
     saveStockMaster: '/stockMaster/saveStockMaster',
 } as const;
 
-/** The VSDC answers every call with this envelope. */
-export interface ZraEnvelope<T = unknown> {
-    resultCd: string;
-    resultMsg: string;
-    resultDt: string;
-    data?: T;
-}
-
 /** The one result code that means it worked. Everything else is a refusal. */
 export const ZRA_OK = '000';
 
@@ -317,9 +309,6 @@ export const zraDateTime = (at: Date): string => {
         `${p(at.getHours())}${p(at.getMinutes())}${p(at.getSeconds())}`
     );
 };
-
-/** `yyyyMMdd`, for the date-only fields. */
-export const zraDate = (at: Date): string => zraDateTime(at).slice(0, 8);
 
 /**
  * Cut a value to the length the spec gives it.

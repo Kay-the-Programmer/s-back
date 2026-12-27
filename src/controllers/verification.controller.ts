@@ -1,7 +1,5 @@
 import express from 'express';
 import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { VerificationDocument } from '../types';

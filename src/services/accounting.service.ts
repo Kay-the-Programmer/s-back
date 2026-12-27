@@ -1,4 +1,5 @@
-import { Account, Sale, Product, Category, JournalEntry, JournalEntryLine, Return, Payment, SupplierPayment, SupplierInvoice, StoreSettings, PurchaseOrder } from '../types';
+import { Account, Sale, Product, Category, JournalEntry, JournalEntryLine, Return, Payment, SupplierPayment, SupplierInvoice } from '../types';
+import { round2 } from '../utils/money';
 import { kindOf, rulesFor, ItemKind } from './itemKind';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
@@ -257,11 +258,11 @@ const moneyLinesForSale = async (sale: any, amountPaid: number, storeId: string,
     const out: { account: Account; amount: number; sub: string }[] = [];
     for (const [sub, amount] of groups) {
         const account = (await findAccount(sub as any, storeId, dbClient)) || (await findAccount('cash', storeId, dbClient));
-        if (account && amount > 0.001) out.push({ account, amount: Math.round(amount * 100) / 100, sub });
+        if (account && amount > 0.001) out.push({ account, amount: round2(amount), sub });
     }
     // Rounding: make the lines add up to amountPaid exactly.
-    const drift = Math.round((amountPaid - out.reduce((a, l) => a + l.amount, 0)) * 100) / 100;
-    if (out.length && Math.abs(drift) >= 0.01) out[0].amount = Math.round((out[0].amount + drift) * 100) / 100;
+    const drift = round2(amountPaid - out.reduce((a, l) => a + l.amount, 0));
+    if (out.length && Math.abs(drift) >= 0.01) out[0].amount = round2(out[0].amount + drift);
     return out;
 };
 
@@ -551,19 +552,19 @@ export const saleRemainder = async (transactionId: string, storeId: string, clie
     });
     const revenue = lines.reduce((a: number, l: any) => a + l.revenue, 0) + Number(sale.delivery_fee || 0);
     const tax = Math.max(0, Number(sale.tax) - Number(rets.tax));
-    const value = round2Gl(revenue + tax);
+    const value = round2(revenue + tax);
 
-    const outstanding = Math.max(0, round2Gl(Number(sale.total) - Number(sale.amount_paid) - Number(rets.ar)));
-    const scLeft = Math.max(0, round2Gl(Number(sale.store_credit_used || 0) - Number(rets.sc)));
-    const moneyLeft = Math.max(0, round2Gl(Number(sale.amount_paid) - Number(rets.money)));
+    const outstanding = Math.max(0, round2(Number(sale.total) - Number(sale.amount_paid) - Number(rets.ar)));
+    const scLeft = Math.max(0, round2(Number(sale.store_credit_used || 0) - Number(rets.sc)));
+    const moneyLeft = Math.max(0, round2(Number(sale.amount_paid) - Number(rets.money)));
 
     let rest = value;
-    const ar = Math.min(rest, outstanding); rest = round2Gl(rest - ar);
-    const storeCredit = Math.min(rest, scLeft); rest = round2Gl(rest - storeCredit);
+    const ar = Math.min(rest, outstanding); rest = round2(rest - ar);
+    const storeCredit = Math.min(rest, scLeft); rest = round2(rest - storeCredit);
     // Whatever remains was paid in money. Never more than was received: the
     // last cents of rounding go to money rather than leaving the entry short.
     const money = rest;
-    return { sale, lines, revenue: round2Gl(revenue), tax: round2Gl(tax), value, ar: round2Gl(ar), storeCredit: round2Gl(storeCredit), money: round2Gl(money), moneyLeft };
+    return { sale, lines, revenue: round2(revenue), tax: round2(tax), value, ar: round2(ar), storeCredit: round2(storeCredit), money: round2(money), moneyLeft };
 };
 
 /**
@@ -612,12 +613,12 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
 
     const lines: JournalEntryLine[] = [
         { accountId: taxAccount.id, accountName: taxAccount.name, type: 'debit', amount: rem.tax },
-        { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: round2Gl(totalCogs) },
+        { accountId: inventoryAccount.id, accountName: inventoryAccount.name, type: 'debit', amount: round2(totalCogs) },
         { accountId: arAccount.id, accountName: arAccount.name, type: 'credit', amount: rem.ar },
         { accountId: storeCreditAccount.id, accountName: storeCreditAccount.name, type: 'credit', amount: rem.storeCredit },
     ];
-    revenueBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'debit', amount: round2Gl(amount) }));
-    cogsBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'credit', amount: round2Gl(amount) }));
+    revenueBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'debit', amount: round2(amount) }));
+    cogsBy.forEach(({ account, amount }) => lines.push({ accountId: account.id, accountName: account.name, type: 'credit', amount: round2(amount) }));
     if (rem.money > 0.001) {
         for (const ml of await moneyLinesForSale({ transactionId: sale.transactionId }, rem.money, storeId, dbClient)) {
             lines.push({ accountId: ml.account.id, accountName: ml.account.name, type: 'credit', amount: ml.amount });
@@ -627,10 +628,10 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
     // revenue line so the entry balances exactly.
     const dr = lines.filter(l => l.type === 'debit').reduce((a, l) => a + l.amount, 0);
     const cr = lines.filter(l => l.type === 'credit').reduce((a, l) => a + l.amount, 0);
-    const drift = round2Gl(cr - dr);
+    const drift = round2(cr - dr);
     if (Math.abs(drift) >= 0.01 && Math.abs(drift) <= 0.05) {
         const rl = lines.filter(l => l.type === 'debit' && revenueBy.has(l.accountId)).sort((a, b) => b.amount - a.amount)[0];
-        if (rl) rl.amount = round2Gl(rl.amount + drift);
+        if (rl) rl.amount = round2(rl.amount + drift);
     }
 
     await addJournalEntry({
@@ -642,7 +643,6 @@ const voidSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) =>
 
     return { ar: rem.ar, storeCredit: rem.storeCredit, money: rem.money, tax: rem.tax, lines: rem.lines };
 };
-
 
 /**
  * Standard double-entry treatment per adjustment reason:
@@ -817,9 +817,9 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
     //    it across the sale's own tenders in proportion, so a sale paid half in
     //    cash and half by MTN is refunded half to each (it used to go entirely
     //    to whichever tender happened to be recorded first).
-    const refundTotal = round2Gl(Number(returnInfo.refundAmount || 0));
-    const storeCreditPart = Math.min(refundTotal, round2Gl(Number((returnInfo as any).storeCreditRestored || 0)));
-    const methodPart = round2Gl(refundTotal - storeCreditPart);
+    const refundTotal = round2(Number(returnInfo.refundAmount || 0));
+    const storeCreditPart = Math.min(refundTotal, round2(Number((returnInfo as any).storeCreditRestored || 0)));
+    const methodPart = round2(refundTotal - storeCreditPart);
     const creditLines: JournalEntryLine[] = [];
     if (storeCreditPart > 0.001) {
         if (!storeCreditAccount) throw new Error('Accounting: Store Credit Payable is not configured.');
@@ -846,10 +846,6 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
     const categoryMap = new Map(allCategories.map(c => [c.id, c]));
     const accountsMap = new Map<string, Account>();
 
-    // Calculate original discount ratio to apply to returned items revenue
-    const totalOriginalCartValue = originalSale.cart.reduce((acc, item: any) => acc + (item.priceAtSale || item.price || 0) * item.quantity, 0);
-    const originalDiscountRatio = totalOriginalCartValue > 0 ? (originalSale.subtotal) / totalOriginalCartValue : 1;
-
     // Calculate total returned "nominal" value (before discount)
     const nominalReturnedItemsValue = returnInfo.returnedItems.reduce((acc, item) => {
         const saleItem = originalSale.cart.find(si => si.productId === item.productId);
@@ -871,9 +867,6 @@ const recordReturn = async (returnInfo: Return, originalSale: Sale, client?: DBC
         const price = saleItem ? ((saleItem as any).priceAtSale || (saleItem as any).price || 0) : (product.price || 0);
 
         // Calculate item's portion of the revenue reduction.
-        // We use the nominal value * original discount ratio, but then we might need to adjust
-        // if refundAmount differs from calculated value.
-        // For simplicity and balance, we'll calculate the item's weight.
         const nominalItemValue = price * item.quantity;
         const weight = nominalReturnedItemsValue > 0 ? (nominalItemValue / nominalReturnedItemsValue) : (1 / returnInfo.returnedItems.length);
 
@@ -1070,7 +1063,6 @@ const recordCustomerPayment = async (sale: Sale, payment: Payment, client?: DBCl
  * GR/IR was debited at the PO TOTAL and never netted to zero, and freight/tax
  * never reached the P&L. Invoices not linked to a PO are all goods.
  */
-const round2Gl = (n: number) => Math.round(n * 100) / 100;
 
 const splitInvoiceForGl = async (invoice: SupplierInvoice, storeId: string, dbClient: DBClient): Promise<{ goods: number; other: number; tax?: number }> => {
     const amount = Number(invoice.amount) || 0;
@@ -1080,14 +1072,14 @@ const splitInvoiceForGl = async (invoice: SupplierInvoice, storeId: string, dbCl
     const postedOther = (invoice as any).postedOther ?? (invoice as any).posted_other;
     if (postedGoods !== null && postedGoods !== undefined) {
         const postedTax = Number((invoice as any).postedTax ?? (invoice as any).posted_tax) || 0;
-        return { goods: Number(postedGoods) || 0, other: round2Gl((Number(postedOther) || 0) - postedTax), tax: postedTax };
+        return { goods: Number(postedGoods) || 0, other: round2((Number(postedOther) || 0) - postedTax), tax: postedTax };
     }
     const poId = (invoice as any).purchaseOrderId || (invoice as any).purchase_order_id;
     if (poId) {
         const poRes = await dbClient.query('SELECT subtotal FROM purchase_orders WHERE id = $1 AND store_id = $2', [poId, storeId]);
         if (poRes.rowCount > 0) {
             const goods = Math.min(amount, Number(poRes.rows[0].subtotal) || 0);
-            return { goods, other: Math.round((amount - goods) * 100) / 100 };
+            return { goods, other: round2(amount - goods) };
         }
     }
     return { goods: amount, other: 0 };
@@ -1235,8 +1227,6 @@ export interface BillSyncResult {
     after: number;
     reason?: string;
 }
-
-const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
  * Keep a purchase order's supplier bill equal to what has actually arrived.
@@ -1631,7 +1621,6 @@ const reverseExpense = async (expense: any, client?: DBClient, storeIdParam?: st
     }
 };
 
-
 /**
  * Accounts nothing may be posted against by hand, because each is kept in step
  * with its own sub-ledger (customer balances, supplier bills, stock, store
@@ -1707,7 +1696,7 @@ const recordCashMovement = async (
  * own P&L line (Cash Over/Short).
  */
 const recordCashOverShort = async (variance: number, sessionId: string, storeId: string, client?: DBClient) => {
-    const v = round2Gl(Number(variance) || 0);
+    const v = round2(Number(variance) || 0);
     if (Math.abs(v) < 0.005) return;
     const dbClient = client || db;
     await ensureCoreAccounts(storeId, dbClient);
@@ -1744,7 +1733,7 @@ const recordStoreCreditChange = async (
     storeId: string,
     client: DBClient,
 ) => {
-    const delta = round2Gl(Number(c.delta) || 0);
+    const delta = round2(Number(c.delta) || 0);
     if (Math.abs(delta) < 0.005) return;
     await ensureCoreAccounts(storeId, client);
     const upd = await client.query(
@@ -1771,7 +1760,6 @@ const recordStoreCreditChange = async (
     }, storeId, client);
     return Number(upd.rows[0].store_credit);
 };
-
 
 export const accountingService = {
     ensureCoreAccounts,

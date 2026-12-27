@@ -1,3 +1,4 @@
+import { round2 } from '../utils/money';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import db from '../db_client';
@@ -21,7 +22,7 @@ const storeOf = (req: express.Request): string | undefined =>
 const parseAmount = (raw: unknown): number | null => {
     const n = typeof raw === 'number' ? raw : parseFloat(String(raw ?? ''));
     if (!Number.isFinite(n) || n < 0 || n > 100000000) return null;
-    return Math.round((n + Number.EPSILON) * 100) / 100;
+    return round2(n);
 };
 
 /** Ask a manager to allow something. */

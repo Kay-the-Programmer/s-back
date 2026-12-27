@@ -1,5 +1,6 @@
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
+import { NOT_CANCELLED } from '../utils/revenue';
 
 /**
  * Loyalty points as an append-only ledger.
@@ -19,6 +20,48 @@ export interface Queryable {
 }
 
 export const DEFAULT_EARN_SPEND_PER_POINT = 10;
+
+export interface PointsBalance { customerId: string; earned: number; redeemed: number; balance: number }
+
+/**
+ * Points customers can spend: the ONE place it is worked out. The CRM, the
+ * members list, a member's own screen and the redemption itself all read this,
+ * so nobody is shown a balance the till will not honour.
+ *
+ * Earned less redeemed, never below zero. Nothing can be spent while the
+ * program is paused, or once the customer has not bought anything for the
+ * months the shop set: that lapses the whole account, not single points.
+ *
+ * One row per customer, or only `customerId`'s.
+ */
+export const pointsBalances = async (
+    storeId: string, customerId: string | null = null, client: Queryable = db,
+): Promise<PointsBalance[]> => {
+    const { rows } = await client.query(
+        `SELECT c.id, GREATEST(0, COALESCE(e.points, 0)) AS earned, COALESCE(r.points, 0) AS redeemed,
+                CASE WHEN p.enabled IS FALSE
+                       OR (p.expiry_enabled AND l.last_purchase < NOW() - p.expiry_months * INTERVAL '30 days') THEN 0
+                     ELSE GREATEST(0, GREATEST(0, COALESCE(e.points, 0)) - COALESCE(r.points, 0)) END AS balance
+           FROM customers c
+           LEFT JOIN loyalty_programs p ON p.store_id = c.store_id
+           LEFT JOIN (SELECT customer_id, SUM(points) AS points FROM loyalty_points
+                       WHERE store_id = $1 AND ($2::text IS NULL OR customer_id = $2) GROUP BY customer_id) e ON e.customer_id = c.id
+           LEFT JOIN (SELECT customer_id, SUM(points) AS points FROM loyalty_redemptions
+                       WHERE store_id = $1 AND ($2::text IS NULL OR customer_id = $2) GROUP BY customer_id) r ON r.customer_id = c.id
+           LEFT JOIN (SELECT s.customer_id, MAX(s."timestamp") AS last_purchase FROM sales s
+                       WHERE s.store_id = $1 AND ($2::text IS NULL OR s.customer_id = $2) AND ${NOT_CANCELLED}
+                       GROUP BY s.customer_id) l ON l.customer_id = c.id
+          WHERE c.store_id = $1 AND ($2::text IS NULL OR c.id = $2)`,
+        [storeId, customerId],
+    );
+    return rows.map((r: any) => ({
+        customerId: r.id, earned: Number(r.earned) || 0, redeemed: Number(r.redeemed) || 0, balance: Number(r.balance) || 0,
+    }));
+};
+
+/** Points one customer can spend. See {@link pointsBalances}. */
+export const pointsBalance = async (storeId: string, customerId: string, client: Queryable = db): Promise<number> =>
+    (await pointsBalances(storeId, customerId, client))[0]?.balance ?? 0;
 
 /**
  * The store's earn rate, or the default when the program has never been
@@ -224,13 +267,4 @@ export const voidPointsForSale = async (
         [generateId('lpt'), opts.storeId, row.customer_id, opts.saleId, -outstanding, row.rate],
     );
     return outstanding;
-};
-
-/** Lifetime points earned (net of return reversals) for one customer. */
-export const getPointsEarned = async (storeId: string, customerId: string, client: Queryable = db): Promise<number> => {
-    const result = await client.query(
-        'SELECT COALESCE(SUM(points), 0) AS points FROM loyalty_points WHERE store_id = $1 AND customer_id = $2',
-        [storeId, customerId],
-    );
-    return Math.max(0, Number(result.rows[0].points) || 0);
 };

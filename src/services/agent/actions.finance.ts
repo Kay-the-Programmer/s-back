@@ -17,6 +17,7 @@
 
 import { capped, metric, money, planOf, pct, qty, windowBasis, windowFor, windowForDays } from './format';
 import * as q from './queries';
+import { isCashMethod } from '../payment-methods';
 import {
     cashVarianceFindings, num, overdueInvoiceFindings, round2, suspiciousFindings,
 } from './rules';
@@ -26,7 +27,7 @@ const dailyRevenue: ActionSpec = {
     id: 'finance.revenue',
     domain: 'finance',
     title: 'Revenue',
-    summary: 'What the shop took, net of discounts and before tax.',
+    summary: 'What the shop sold, after discounts and refunds and before tax.',
     effect: 'observe',
     permission: 'reports:sales',
     params: [{ name: 'period', type: 'period', label: 'Period', default: 'today' }],
@@ -35,7 +36,7 @@ const dailyRevenue: ActionSpec = {
         exclude: ['profit', 'margin', 'expense', 'spend'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const current = await q.loadRevenue(ctx.storeId, w.from, w.to);
         // The same length of window immediately before, so "up or down" is a
         // comparison of like with like rather than against a calendar month.
@@ -53,6 +54,7 @@ const dailyRevenue: ActionSpec = {
                 metric('Net revenue', money(ctx, current.net), current.net),
                 metric('Gross', money(ctx, current.gross), current.gross),
                 metric('Discounts', money(ctx, current.discounts), current.discounts),
+                metric('Refunds', money(ctx, current.refunds), current.refunds),
                 metric('Tax collected', money(ctx, current.tax), current.tax),
                 metric('Sales', String(current.sales), current.sales),
                 metric('Average sale', money(ctx, current.average), current.average),
@@ -68,7 +70,7 @@ const dailyRevenue: ActionSpec = {
             }],
             basis: [
                 windowBasis(w, ctx.asOf),
-                'Revenue is accrual, net of discount, excluding tax and excluding cancelled sales — one definition, shared with the Reports screen.',
+                'Net revenue is read from the books: after discounts and refunds, without tax, cancelled sales left out. It is the Net sales on the dashboard and in Reports.',
                 'It is what was EARNED, not what was received: money still owed is counted here and appears again under what customers owe.',
             ],
         });
@@ -88,12 +90,9 @@ const grossProfit: ActionSpec = {
         terms: ['profit', 'margin'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
-        const [sold, books] = await Promise.all([
-            q.loadRevenue(ctx.storeId, w.from, w.to),
-            q.loadProfitWindow(ctx.storeId, w.from, w.to),
-        ]);
-        const revenue = { ...sold, net: books.revenue };
+        const w = windowFor(params, ctx);
+        const revenue = await q.loadRevenue(ctx.storeId, w.from, w.to);
+        const books = revenue.profit;
         const cogs = books.cogs;
         const profit = books.grossProfit;
         const margin = revenue.net > 0 ? round2((profit / revenue.net) * 100) : 0;
@@ -137,23 +136,22 @@ const tenderReconcile: ActionSpec = {
         phrases: ['reconcile cash', 'tender breakdown', 'payment method breakdown', 'how was it paid', 'cash card mobile money', 'breakdown by payment', 'payment split'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const [tenders, revenue] = await Promise.all([
             q.loadTenders(ctx.storeId, w.from, w.to),
             q.loadRevenue(ctx.storeId, w.from, w.to),
         ]);
         const received = round2(tenders.reduce((s, t) => s + t.total, 0));
-        const earned = round2(revenue.net + revenue.tax);
-        const gap = round2(earned - received);
-        const cash = tenders.filter(t => /cash/i.test(t.method)).reduce((s, t) => s + t.total, 0);
+        const { billed, owed } = revenue;
+        const cash = tenders.filter(t => isCashMethod(t.method)).reduce((s, t) => s + t.total, 0);
         return planOf('finance.tender_reconcile', params, {
             headline: tenders.length
-                ? `${money(ctx, received)} received ${w.label} across ${tenders.length} tender${tenders.length === 1 ? '' : 's'}${gap === 0 ? ', matching what was billed' : `, ${money(ctx, Math.abs(gap))} ${gap > 0 ? 'still owed' : 'more than billed'}`}`
+                ? `${money(ctx, received)} received ${w.label} across ${tenders.length} tender${tenders.length === 1 ? '' : 's'}${owed > 0 ? `, ${money(ctx, owed)} still owed on the sales made` : ''}`
                 : `No payments ${w.label}`,
             metrics: [
                 metric('Received', money(ctx, received), received),
-                metric('Billed (incl. tax)', money(ctx, earned), earned),
-                metric('Gap', money(ctx, gap), gap),
+                metric('Billed (incl. tax)', money(ctx, billed), billed),
+                metric('Still owed on these sales', money(ctx, owed), owed),
                 metric('Through the drawer', money(ctx, cash), round2(cash)),
             ],
             tables: tenders.length ? [{
@@ -167,7 +165,7 @@ const tenderReconcile: ActionSpec = {
             basis: [
                 windowBasis(w, ctx.asOf),
                 'Only cash passes through the drawer. Card and mobile money are takings but never touch it, which is why a till count is checked against cash alone.',
-                'A positive gap is money billed and not yet received — credit sales, not a missing payment.',
+                'Received counts payments by the day they came in, so it can include money for earlier sales. Still owed is what is left to collect on the sales made in this period.',
             ],
         });
     },
@@ -186,7 +184,7 @@ const cashVariance: ActionSpec = {
         phrases: ['cash variance', 'till short', 'drawer short', 'cash discrepancy', 'over or short', 'till count difference', 'missing cash', 'cash does not balance'],
     },
     plan: async (ctx, params) => {
-        const w = windowForDays(num(params.days) || 7, ctx.asOf);
+        const w = windowForDays(num(params.days) || 7, ctx);
         const sessions = await q.loadSessions(ctx.storeId, w.from, w.to);
         const findings = cashVarianceFindings(sessions, ctx.policy);
         const closed = sessions.filter(s => s.status === 'closed' && s.countedCash !== null);
@@ -236,12 +234,9 @@ const financialReport: ActionSpec = {
         phrases: ['financial report', 'profit and loss', 'income statement', 'financial summary', 'full report', 'how is the business doing', 'bottom line'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
-        const [sold, books] = await Promise.all([
-            q.loadRevenue(ctx.storeId, w.from, w.to),
-            q.loadProfitWindow(ctx.storeId, w.from, w.to),
-        ]);
-        const revenue = { ...sold, net: books.revenue };
+        const w = windowFor(params, ctx);
+        const revenue = await q.loadRevenue(ctx.storeId, w.from, w.to);
+        const books = revenue.profit;
         const cogs = books.cogs;
         const expenses = books.operatingLines;
         const expenseTotal = books.operating;
@@ -302,9 +297,9 @@ const receivables: ActionSpec = {
         terms: ['owing'],
     },
     plan: async (ctx, params) => {
-        const balances = await q.loadCustomerBalances(ctx.storeId, ctx.policy.maxRows * 2);
+        const [balances, all] = await Promise.all([q.loadCustomerBalances(ctx.storeId), q.loadCustomersOwe(ctx.storeId)]);
         const owing = balances.filter(b => b.owingOnSales > 0 || b.accountBalance > 0);
-        const total = round2(owing.reduce((s, b) => s + Math.max(b.owingOnSales, 0), 0));
+        const total = all.owed;
         const overLimit = owing.filter(b => b.creditLimit !== null && b.owingOnSales > (b.creditLimit ?? 0));
         // The running balance and the sales behind it should agree. Where they
         // do not, that is a finding in its own right rather than something to
@@ -312,10 +307,10 @@ const receivables: ActionSpec = {
         const disagreeing = owing.filter(b => round2(b.accountBalance) !== round2(b.owingOnSales));
         return planOf('finance.receivables', params, {
             headline: owing.length
-                ? `${owing.length} customer${owing.length === 1 ? '' : 's'} owe ${money(ctx, total)}${overLimit.length ? `, ${overLimit.length} past their credit limit` : ''}`
+                ? `${all.customers} customer${all.customers === 1 ? ' owes' : 's owe'} ${money(ctx, total)}${overLimit.length ? `, ${overLimit.length} past their credit limit` : ''}`
                 : 'No customer owes anything',
             metrics: [
-                metric('Customers owing', String(owing.length), owing.length),
+                metric('Customers owing', String(all.customers), all.customers),
                 metric('Total owed', money(ctx, total), total),
                 metric('Past credit limit', String(overLimit.length), overLimit.length),
                 metric('Balance disagrees with sales', String(disagreeing.length), disagreeing.length),
@@ -329,6 +324,7 @@ const receivables: ActionSpec = {
                 ]),
             }, ctx.policy.maxRows)] : [],
             basis: [
+                'Total owed is the sum of the running balances: the Customers owe you on the dashboard and in Books.',
                 'Owed on sales is the sum of each unpaid sale. The running balance is the figure carried on the customer record.',
                 'They should agree; where they do not, the sales are the evidence and the balance is the summary.',
             ],
@@ -398,8 +394,8 @@ const expenseReport: ActionSpec = {
         terms: ['expense'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
-        const expenses = await q.loadExpenses(ctx.storeId, w.from, w.to, ctx.policy.maxRows * 2);
+        const w = windowFor(params, ctx);
+        const expenses = await q.loadExpenses(ctx.storeId, w.from, w.to);
         const total = round2(expenses.reduce((s, e) => s + e.total, 0));
         const entries = expenses.reduce((s, e) => s + e.count, 0);
         return planOf('finance.expenses', params, {
@@ -438,7 +434,7 @@ const suspicious: ActionSpec = {
         terms: ['irregular'],
     },
     plan: async (ctx, params) => {
-        const w = windowForDays(num(params.days) || 30, ctx.asOf);
+        const w = windowForDays(num(params.days) || 30, ctx);
         const cfg = await q.loadStoreConfig(ctx.storeId);
         const input = await q.loadSuspicious(
             ctx.storeId, w.from, w.to, cfg.overrideDiscountPercent, ctx.policy.cashVarianceTolerance,

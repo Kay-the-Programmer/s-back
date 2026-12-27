@@ -1,6 +1,5 @@
 import express from 'express';
 import db from '../db_client';
-import { User } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { invalidateUserCache } from '../middleware/auth.middleware';

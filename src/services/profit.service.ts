@@ -1,4 +1,5 @@
 import db from '../db_client';
+import { cents as round2 } from '../utils/money';
 import { clampDayStartHour } from '../utils/businessTime';
 
 /**
@@ -14,8 +15,6 @@ import { clampDayStartHour } from '../utils/businessTime';
  * move: cancelling an old sale lands on the day it was cancelled, exactly like
  * a refund lands on the day it was given.
  */
-
-const round2 = (n: number) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
 
 /** Cost of sales is what was sold AND what the kitchen used to make it. */
 export const COST_OF_SALES = new Set(['cogs', 'kitchen_cost']);

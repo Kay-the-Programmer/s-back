@@ -1,4 +1,6 @@
 import db from '../db_client';
+import { cents as r2 } from '../utils/money';
+import { OWED_ON_BILL } from './receivables';
 
 type Money = (v: number) => string;
 
@@ -32,7 +34,6 @@ export interface HealthCause {
 }
 
 const LIMIT = 20;
-const r2 = (n: unknown) => Math.round((Number(n) || 0) * 100) / 100;
 /** The shop's own day, which is what the journal filters by. */
 const day = (d: unknown) => (d instanceof Date ? localDateOf(d) : String(d || '')).slice(0, 10);
 
@@ -130,11 +131,11 @@ const payableCauses = async (storeId: string, money: Money): Promise<HealthCause
               LEFT JOIN supplier_invoices sp ON si.id IS NULL AND sp.purchase_order_id = je.source_id AND sp.store_id = je.store_id
              WHERE l.store_id = $1
          )
-         SELECT si.id, si.invoice_number, si.supplier_name, COALESCE(b.net, 0) AS books, si.amount - si.amount_paid AS records
+         SELECT si.id, si.invoice_number, si.supplier_name, COALESCE(b.net, 0) AS books, ${OWED_ON_BILL} AS records
            FROM supplier_invoices si
            LEFT JOIN (SELECT invoice_id, SUM(net) AS net FROM lines WHERE invoice_id IS NOT NULL GROUP BY invoice_id) b ON b.invoice_id = si.id
-          WHERE si.store_id = $1 AND ABS(COALESCE(b.net, 0) - (si.amount - si.amount_paid)) >= 0.01
-          ORDER BY ABS(COALESCE(b.net, 0) - (si.amount - si.amount_paid)) DESC
+          WHERE si.store_id = $1 AND ABS(COALESCE(b.net, 0) - ${OWED_ON_BILL}) >= 0.01
+          ORDER BY ABS(COALESCE(b.net, 0) - ${OWED_ON_BILL}) DESC
           LIMIT ${LIMIT}`,
         [storeId],
     )).rows;

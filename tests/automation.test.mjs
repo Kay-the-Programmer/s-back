@@ -64,7 +64,7 @@ console.log('day summary');
 const day = { storeName: 'Shop', dateLabel: '2026-12-17', currency: 'K', salesCount: 2, revenue: 150, profit: 40,
     cashVariance: -5, topItems: [{ name: 'Bread', quantity: 3 }], lowStockCount: 1, issueCount: 0 };
 test('full message', () => assert.equal(a.formatDaySummary(day).message,
-    '2 sales, K150.00 taken. Profit: K40.00. Till short by K5.00. Best sellers: Bread (3). 1 item to reorder.'));
+    '2 sales. Net sales: K150.00. Gross profit: K40.00. Till short by K5.00. Best sellers: Bread (3). 1 item to reorder.'));
 test('title carries the total', () => assert.equal(a.formatDaySummary(day).title, 'Shop: 2026-12-17 — K150.00'));
 test('no sales', () => assert.equal(a.formatDaySummary({ ...day, salesCount: 0 }).message, 'No sales recorded on 2026-12-17.'));
 test('balanced till not mentioned', () => assert.ok(!a.formatDaySummary({ ...day, cashVariance: 0 }).message.includes('Till')));

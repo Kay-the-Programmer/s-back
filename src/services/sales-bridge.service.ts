@@ -1,4 +1,5 @@
 import db from '../db_client';
+import { num as n, round2 } from '../utils/money';
 import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
 import { loadProfit, ProfitFigures, sqlEntryTime } from './profit.service';
 
@@ -23,6 +24,8 @@ export interface SalesBridge {
     /** Sales tax charged, less the tax given back with refunds. */
     tax: number;
     orders: number;
+    /** What one sale was worth: goods less refunds, per sale made. */
+    averageSale: number;
     /** Refunds before tax, as a positive amount. */
     refunds: number;
     /** What customers were given back, tax included. */
@@ -35,12 +38,6 @@ export interface SalesBridge {
     unexplained: number;
     profit: ProfitFigures;
 }
-
-const n = (v: unknown): number => {
-    const x = Number(v);
-    return Number.isFinite(x) ? x : 0;
-};
-const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
 
 /** The bridge for [start, end): `end` is exclusive, as in services/profit. */
 export const loadSalesBridge = async (
@@ -96,10 +93,13 @@ export const loadSalesBridge = async (
     const cancelled = round2(booked('cancelled'));
     const netSales = profit.revenue;
     const other = round2(netSales - (salesMade - refunds + cancelled));
+    const orders = n(s.orders);
     return {
         goods, delivery, salesMade,
         tax: round2(n(s.tax) - n(r.tax)),
-        orders: n(s.orders),
+        orders,
+        // From the sales themselves: other income is not a sale.
+        averageSale: orders ? round2((goods - refunds) / orders) : 0,
         refunds,
         refundsPaid: round2(n(r.paid)),
         refundCount: n(r.c),

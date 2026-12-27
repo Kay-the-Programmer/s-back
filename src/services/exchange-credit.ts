@@ -1,6 +1,6 @@
-type Q = { query: (text: string, params?: any[]) => Promise<any> };
+import { round2 } from '../utils/money';
 
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+type Q = { query: (text: string, params?: any[]) => Promise<any> };
 
 /** Goods were said to pay for this sale, but no return shows them coming back. */
 export class ExchangeCreditError extends Error {}

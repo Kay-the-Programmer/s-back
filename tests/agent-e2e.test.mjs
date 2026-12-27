@@ -188,7 +188,10 @@ const run = async () => {
     // Two identical sales to one customer, seconds apart — a double submission.
     const customer = `cust-${RUN}`;
     await db.query(`INSERT INTO customers (id, name, phone, store_id) VALUES ($1, 'Agent Customer', '0970000001', $2)`, [customer, STORE]);
-    const base = new Date(Date.now() - 3 * 3600000);
+    // Three hours ago, but never before midnight: the questions below ask about
+    // "today", so before 03:00 these landed on yesterday and the suite failed.
+    const midnight = new Date(`${new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lusaka' }).format(new Date())}T00:00:00+02:00`);
+    const base = new Date(Math.max(Date.now() - 3 * 3600000, midnight.getTime()));
     for (const [i, offsetSec] of [[1, 0], [2, 20]]) {
         const id = `S-DUP${i}-${RUN}`;
         const ts = new Date(base.getTime() + offsetSec * 1000).toISOString();

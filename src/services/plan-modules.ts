@@ -1,17 +1,4 @@
-import { PLANS, ALL_MODULES as PAID_MODULES, ModuleId } from './plans';
-
-/**
- * Which paid capabilities each tier includes. Derived from the one tier table
- * in `plans.ts` — do not list capabilities here.
- *
- * The ladder is built out of jobs a shopkeeper can name: the books, the money
- * owed to them, what to reorder, reaching a customer by SMS. Everything needed
- * to ring up a sale and see the real margin on it is core and ungated. The
- * reasoning is in `salepilot/PRICING.md`.
- */
-export const PLAN_MODULES: Record<string, ModuleId[]> = Object.fromEntries(
-    PLANS.map(p => [p.id, [...p.modules]]),
-);
+import { ALL_MODULES as PAID_MODULES, ModuleId } from './plans';
 
 /** Every paid capability — the "taste everything" set used during the trial. */
 export const ALL_MODULES: ModuleId[] = [...PAID_MODULES];

@@ -41,6 +41,8 @@ const OWNER = `owner-${RUN}`;      // admin AND stores.owner_id
 const COADMIN = `coadmin-${RUN}`;  // admin, NOT the owner
 const CASH_A = `casha-${RUN}`;
 const CASH_B = `cashb-${RUN}`;
+const ACC_CASH = `acc-cash-${RUN}`;
+const ACC_SALES = `acc-sales-${RUN}`;
 const PROD_HOT = `prod-hot-${RUN}`;
 const PROD_LOW = `prod-low-${RUN}`;
 const PASSWORD = 'scorecard-password-1';
@@ -79,6 +81,8 @@ const cleanup = async () => {
     await db.query('DELETE FROM sales WHERE store_id = $1', [STORE]).catch(() => {});
     await db.query('DELETE FROM products WHERE store_id = $1', [STORE]).catch(() => {});
     await db.query('DELETE FROM notifications WHERE store_id = $1', [STORE]).catch(() => {});
+    await db.query('DELETE FROM journal_entry_lines WHERE store_id = $1', [STORE]).catch(() => {});
+    await db.query('DELETE FROM journal_entries WHERE store_id = $1', [STORE]).catch(() => {});
     await db.query('DELETE FROM accounts WHERE store_id = $1', [STORE]).catch(() => {});
     await db.query('DELETE FROM store_settings WHERE store_id = $1', [STORE]).catch(() => {});
     await db.query('UPDATE users SET current_store_id = NULL WHERE id = ANY($1)', [USERS]).catch(() => {});
@@ -88,6 +92,16 @@ const cleanup = async () => {
 
 const seedSale = async ({ id, cashierId, cashierName, subtotal, discount = 0, paid = null, productId, qty, price, cost, method = 'cash' }) => {
     const total = subtotal - discount;
+    // The till posts every sale to the books, and the shop's total is read there.
+    await db.query(
+        `INSERT INTO journal_entries (id, date, description, source_type, source_id, store_id) VALUES ($1, NOW(), 'Sale', 'sale', $2, $3)`,
+        [`je-${id}`, id, STORE],
+    );
+    await db.query(
+        `INSERT INTO journal_entry_lines (journal_entry_id, account_id, type, amount, account_name, store_id)
+         VALUES ($1, $2, 'debit', $4, 'Cash on Hand', $5), ($1, $3, 'credit', $4, 'Sales Revenue', $5)`,
+        [`je-${id}`, ACC_CASH, ACC_SALES, total, STORE],
+    );
     const amountPaid = paid === null ? total : paid;
     const status = amountPaid >= total ? 'paid' : (amountPaid > 0 ? 'partially_paid' : 'unpaid');
     await db.query(
@@ -141,6 +155,13 @@ const run = async () => {
          VALUES ($1, 'Hot Seller', $2, 100, 60, 50, 'active', 5, $3, TRUE),
                 ($4, 'Nearly Out',  $5, 40,  25, 2,  'active', 10, $3, TRUE)`,
         [PROD_HOT, `SKU-HOT-${RUN}`, STORE, PROD_LOW, `SKU-LOW-${RUN}`],
+    );
+
+    await db.query(
+        `INSERT INTO accounts (id, name, number, type, sub_type, is_debit_normal, balance, store_id)
+         VALUES ($1, 'Cash on Hand', '1010', 'asset', 'cash', TRUE, 0, $3),
+                ($2, 'Sales Revenue', '4010', 'revenue', 'sales_revenue', FALSE, 0, $3)`,
+        [ACC_CASH, ACC_SALES, STORE],
     );
 
     // Cashier A: 2 sales, 300 revenue, one of them on credit.

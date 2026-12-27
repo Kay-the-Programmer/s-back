@@ -244,10 +244,3 @@ export const planById = (planId?: string | null): PlanDef | undefined =>
 
 /** Whether a capability is included on every tier (see CORE_MODULES). */
 export const isCoreModule = (moduleId: string): boolean => CORE_MODULES.includes(moduleId);
-
-/**
- * The cheapest tier that includes a capability — so a 402 can name the tier a
- * shopkeeper has to be on, rather than just saying "upgrade".
- */
-export const cheapestPlanWith = (moduleId: string): PlanDef | undefined =>
-    [...PLANS].sort((a, b) => a.price - b.price).find(p => (p.modules as string[]).includes(moduleId));

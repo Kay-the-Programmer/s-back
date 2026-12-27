@@ -5,6 +5,7 @@
  * only the newest 1,000 sales. In a busy shop an older regular read as "New"
  * with nothing spent, and never showed up as lapsing.
  */
+import { cents } from '../utils/money';
 import db from '../db_client';
 import { NOT_CANCELLED, SALE_NET_OF_REFUNDS } from '../utils/revenue';
 
@@ -12,11 +13,11 @@ import { NOT_CANCELLED, SALE_NET_OF_REFUNDS } from '../utils/revenue';
 export const CUSTOMER_FIGURES_SQL = `
     SELECT s.customer_id,
            COUNT(*)::int AS order_count,
-           COALESCE(SUM(GREATEST(0, ${SALE_NET_OF_REFUNDS('COALESCE(ret.refunded, 0)')})), 0) AS total_spend,
+           COALESCE(SUM(${SALE_NET_OF_REFUNDS('COALESCE(ret.net, 0)')}), 0) AS total_spend,
            MIN(s."timestamp") AS first_purchase,
            MAX(s."timestamp") AS last_purchase
       FROM sales s
-      LEFT JOIN (SELECT original_sale_id, SUM(refund_amount) AS refunded
+      LEFT JOIN (SELECT original_sale_id, SUM(subtotal_amount) AS net
                    FROM returns WHERE store_id = $1 GROUP BY original_sale_id) ret
              ON ret.original_sale_id = s.transaction_id
      WHERE s.store_id = $1 AND s.customer_id IS NOT NULL AND ${NOT_CANCELLED}
@@ -44,7 +45,7 @@ export const customerFigures = async (storeId: string) => {
         customers: figures.rows.map((r: any) => ({
             customerId: r.customer_id,
             orderCount: Number(r.order_count),
-            totalSpend: Math.round(Number(r.total_spend) * 100) / 100,
+            totalSpend: cents(r.total_spend),
             firstPurchase: iso(r.first_purchase),
             lastPurchase: iso(r.last_purchase),
         })),

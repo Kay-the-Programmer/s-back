@@ -33,10 +33,11 @@ const liveMonitor: ActionSpec = {
         phrases: ['sales right now', 'live sales', 'monitor transaction', 'sales feed', 'what is selling now', 'latest sales', 'recent transaction', 'last few sales'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
-        const sales = await q.loadSales(ctx.storeId, w.from, w.to);
+        const w = windowFor(params, ctx);
+        const [sales, { net }] = await Promise.all([
+            q.loadSales(ctx.storeId, w.from, w.to), q.loadRevenue(ctx.storeId, w.from, w.to),
+        ]);
         const live = sales.filter(s => s.fulfillmentStatus !== 'cancelled');
-        const net = round2(live.reduce((s, x) => s + num(x.subtotal) - num(x.discount), 0));
         const latest = [...live].reverse();
         return planOf('sales.live_monitor', params, {
             headline: live.length
@@ -44,7 +45,7 @@ const liveMonitor: ActionSpec = {
                 : `No sales ${w.label} yet`,
             metrics: [
                 metric('Sales', String(live.length), live.length),
-                metric('Net takings', money(ctx, net), net),
+                metric('Net sales', money(ctx, net), net),
                 metric('Cancelled', String(sales.length - live.length), sales.length - live.length),
             ],
             tables: latest.length ? [capped({
@@ -59,7 +60,7 @@ const liveMonitor: ActionSpec = {
                     s.attendedBy ?? '—',
                 ]),
             }, ctx.policy.maxRows)] : [],
-            basis: [windowBasis(w, ctx.asOf), 'Net takings exclude tax, discounts and cancelled sales.'],
+            basis: [windowBasis(w, ctx.asOf), 'Net sales are after discounts and refunds, without tax or cancelled sales: the Net sales on the dashboard and in Reports.'],
         });
     },
 };
@@ -77,7 +78,7 @@ const summary: ActionSpec = {
         exclude: ['duplicate', 'incomplete', 'cancelled', 'discount'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const [revenue, top] = await Promise.all([
             q.loadRevenue(ctx.storeId, w.from, w.to),
             q.loadTopProducts(ctx.storeId, w.from, w.to, ctx.policy.maxRows),
@@ -100,7 +101,7 @@ const summary: ActionSpec = {
                     t.revenue > 0 ? pct(((t.revenue - t.cost) / t.revenue) * 100) : '—',
                 ]),
             }] : [],
-            basis: [windowBasis(w, ctx.asOf), 'Revenue is net of discount and excludes tax and cancelled sales — the same definition the Reports screen uses.'],
+            basis: [windowBasis(w, ctx.asOf), 'Net is after discounts and refunds, without tax or cancelled sales: the Net sales on the dashboard and in Reports.'],
         });
     },
 };
@@ -163,7 +164,7 @@ const duplicates: ActionSpec = {
         phrases: ['duplicate sale', 'duplicate transaction', 'double charge', 'charged twice', 'same sale twice', 'rung up twice', 'double submission'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const sales = await q.loadSales(ctx.storeId, w.from, w.to);
         const findings = duplicateSaleFindings(sales, ctx.policy);
         const value = round2(findings.reduce((s, f) => s + num(f.facts.total), 0));
@@ -209,7 +210,7 @@ const reconcile: ActionSpec = {
         phrases: ['reconcile sales', 'sales reconciliation', 'payment mismatch', 'do the payments match', 'payments do not match', 'reconcile transaction'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const sales = await q.loadSales(ctx.storeId, w.from, w.to);
         const findings = paymentMismatchFindings(sales);
         const live = sales.filter(s => s.fulfillmentStatus !== 'cancelled');
@@ -256,7 +257,7 @@ const discounts: ActionSpec = {
         exclude: ['total discount', 'discount total'],
     },
     plan: async (ctx, params) => {
-        const w = windowFor(params, ctx.asOf);
+        const w = windowFor(params, ctx);
         const sales = await q.loadSales(ctx.storeId, w.from, w.to);
         const findings = discountOutlierFindings(sales, ctx.policy);
         const given = round2(findings.reduce((s, f) => s + num(f.facts.discount), 0));
@@ -309,7 +310,7 @@ const cancellations: ActionSpec = {
     },
     plan: async (ctx, params) => {
         const days = params.days ? num(params.days) : ctx.policy.cancellationWindowDays;
-        const w = windowForDays(days, ctx.asOf);
+        const w = windowForDays(days, ctx);
         const rows = await q.loadCancellations(ctx.storeId, w.from, w.to);
         const findings = cancellationPatternFindings(rows, { ...ctx.policy, cancellationWindowDays: days });
         const cancelled = rows.reduce((s, r) => s + num(r.cancelled), 0);
@@ -357,7 +358,7 @@ const closeTill: ActionSpec = {
         phrases: ['close the till', 'cash up', 'z report', 'end of day', 'close the drawer', 'close my session', 'cash up the till'],
     },
     plan: async (ctx, params) => {
-        const w = windowForDays(1, ctx.asOf);
+        const w = windowForDays(1, ctx);
         const sessions = await q.loadSessions(ctx.storeId, w.from, w.to);
         const open = sessions.filter(s => s.status === 'open');
         return planOf('sales.close_till', params, {

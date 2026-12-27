@@ -11,9 +11,13 @@ import SocketService from '../services/socket.service';
 import { setEnabledModules } from '../services/entitlements.service';
 import { TRIAL_MODULES, TRIAL_DAYS, GRACE_DAYS } from '../services/plan-modules';
 import { limitsForOwner, withinLimit, describeLimit } from '../services/plan-limits';
-import { NOT_CANCELLED, SALE_REVENUE } from '../utils/revenue';
-import { lowStockSql } from '../services/reorder';
-import { BUSINESS_TZ, dayStartIso, localDateOf } from '../utils/businessTime';
+import { lowStockSql, stockRetailSql, stockValueSql } from '../services/reorder';
+import { dayStartIso, sqlTradingDay } from '../utils/businessTime';
+import { getDayStartHour } from '../utils/dayStart';
+import { loadProfit, loadProfitTrend } from '../services/profit.service';
+import { loadSalesBridge } from '../services/sales-bridge.service';
+import { tradingToday } from '../services/metricsPeriod';
+import { addDays } from '../services/receivables';
 
 export const checkStoreName = async (req: express.Request, res: express.Response) => {
   try {
@@ -365,11 +369,40 @@ export const getMyStores = async (req: express.Request, res: express.Response) =
 };
 
 /**
+ * One shop's net sales for the last `days` trading days, from the ledger: the
+ * figure its own dashboard, Reports and Books show (services/profit). The
+ * comparison is the same ELAPSED slice of the days before, so a part-day today
+ * is compared with a part-day (the rule in services/metricsPeriod).
+ */
+const storeWindow = async (storeId: string, days: number) => {
+  const h = await getDayStartHour(storeId);
+  const now = Date.now();
+  const firstDay = addDays(tradingToday(h, now), -(days - 1));
+  const start = dayStartIso(firstDay, h);
+  const prevStart = dayStartIso(addDays(firstDay, -days), h);
+  const prevEnd = new Date(Math.min(Date.parse(prevStart) + (now - Date.parse(start)), Date.parse(start))).toISOString();
+  const end = new Date(now).toISOString();
+  const [current, before, byDay] = await Promise.all([
+    loadSalesBridge(storeId, start, end, h),
+    loadProfit(storeId, prevStart, prevEnd, h),
+    loadProfitTrend(storeId, start, end, h, at => `${sqlTradingDay(at, h)}::text`),
+  ]);
+  const revenueOn = new Map(byDay.map(d => [d.bucket, d.revenue]));
+  return {
+    revenue: current.netSales,
+    prevRevenue: before.revenue,
+    transactions: current.orders,
+    // Every day of the window is present, the quiet ones as 0.
+    trend: Array.from({ length: days }, (_, i) => addDays(firstDay, i))
+      .map(date => ({ date, revenue: revenueOn.get(date) || 0 })),
+  };
+};
+
+/**
  * Portfolio summary for the Business Manager hub: per-store KPIs and a daily
  * revenue trend for every business the user owns, plus combined totals — in
- * one round trip. Window semantics: `days=1` = today (from midnight),
- * `days=7` = last 7 calendar days, etc.; the delta baseline (`prevRevenue`)
- * is the equal-length window immediately before.
+ * one round trip. Window semantics: `days=1` = today, `days=7` = the last 7
+ * trading days, etc.; `prevRevenue` is the same length of time just before.
  */
 export const getMyStoresSummary = async (req: express.Request, res: express.Response) => {
   try {
@@ -387,75 +420,15 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
     }
     const ids = storesRes.rows.map((r: any) => r.id);
 
-    // Day-boundary windows in the SHOP's timezone, not the server's (UTC in
-    // our containers, which split every Lusaka day at 02:00). Current =
-    // [start of today - (days-1)d, now]; previous = the same ELAPSED slice of
-    // the period before, so a part-day today is compared with a part-day,
-    // the rule every other dashboard follows (services/metricsPeriod).
-    const addDays = (day: string, k: number) => {
-      const [y, m, d] = day.split('-').map(Number);
-      return new Date(Date.UTC(y, m - 1, d + k)).toISOString().slice(0, 10);
-    };
-    const todayLocal = localDateOf(Date.now());
-    const firstDay = addDays(todayLocal, -(days - 1));
-    const windowStart = new Date(dayStartIso(firstDay));
-    const prevStart = new Date(dayStartIso(addDays(firstDay, -days)));
-    const prevEnd = new Date(Math.min(prevStart.getTime() + (Date.now() - windowStart.getTime()), windowStart.getTime()));
-    const tz = BUSINESS_TZ.replace(/'/g, '');
-
-    const [curSales, prevSales, trendRes, refundsRes, refundTrendRes, productsRes, customersRes, usersRes] = await Promise.all([
+    const [windows, productsRes, customersRes, usersRes] = await Promise.all([
+      Promise.all(ids.map((id: string) => storeWindow(id, days))),
       db.query(
-        // Same revenue definition as every other screen: ex-tax, net of the
-        // order discount, cancelled sales excluded. This used SUM(total) —
-        // tax-inclusive and refund-blind — so the portfolio read higher than
-        // each store's own dashboard. Refunds are subtracted below, dated by
-        // the RETURN, exactly as the dashboard does it.
-        `SELECT s.store_id, COALESCE(SUM(${SALE_REVENUE}),0)::float AS revenue, COUNT(*)::int AS transactions
-         FROM sales s
-         WHERE s.store_id = ANY($1) AND s."timestamp" >= $2 AND ${NOT_CANCELLED}
-         GROUP BY s.store_id`,
-        [ids, windowStart],
-      ),
-      db.query(
-        `SELECT s.store_id, COALESCE(SUM(${SALE_REVENUE}),0)::float AS revenue
-         FROM sales s
-         WHERE s.store_id = ANY($1) AND s."timestamp" >= $2 AND s."timestamp" < $3 AND ${NOT_CANCELLED}
-         GROUP BY s.store_id`,
-        [ids, prevStart, prevEnd],
-      ),
-      db.query(
-        `SELECT s.store_id, to_char(timezone('${tz}', s."timestamp"), 'YYYY-MM-DD') AS day,
-                COALESCE(SUM(${SALE_REVENUE}),0)::float AS revenue
-         FROM sales s
-         WHERE s.store_id = ANY($1) AND s."timestamp" >= $2 AND ${NOT_CANCELLED}
-         GROUP BY 1, 2`,
-        [ids, windowStart],
-      ),
-      // Refunds by store, dated by the return — subtracted from the windows
-      // above so a refund reduces the period it happened in.
-      db.query(
-        `SELECT store_id,
-                COALESCE(SUM(subtotal_amount) FILTER (WHERE "timestamp" >= $2), 0)::float AS refunds,
-                COALESCE(SUM(subtotal_amount) FILTER (WHERE "timestamp" >= $3 AND "timestamp" < $4), 0)::float AS prev_refunds
-         FROM returns WHERE store_id = ANY($1) AND "timestamp" >= $3
-         GROUP BY store_id`,
-        [ids, windowStart, prevStart, prevEnd],
-      ),
-      db.query(
-        `SELECT store_id, to_char(timezone('${tz}', "timestamp"), 'YYYY-MM-DD') AS day,
-                COALESCE(SUM(subtotal_amount),0)::float AS refunds
-         FROM returns WHERE store_id = ANY($1) AND "timestamp" >= $2
-         GROUP BY 1, 2`,
-        [ids, windowStart],
-      ),
-      db.query(
-        // Low stock by THE reorder rule (services/reorder): it used
-        // COALESCE(reorder_point, 5), which ignored the shop's own threshold.
+        // Low stock and stock value by THE rules in services/reorder.
         `SELECT p.store_id,
                 COUNT(*) FILTER (WHERE p.status = 'active')::int AS products_count,
                 COUNT(*) FILTER (WHERE ${lowStockSql('p', 'ss.low_stock_threshold')})::int AS low_stock_count,
-                COALESCE(SUM(p.stock * COALESCE(p.cost_price, 0)) FILTER (WHERE p.status = 'active'), 0)::float AS inventory_value,
-                COALESCE(SUM(p.stock * COALESCE(p.price, 0)) FILTER (WHERE p.status = 'active' AND p.track_stock IS NOT FALSE), 0)::float AS inventory_retail_value
+                ${stockValueSql('p')}::float AS inventory_value,
+                ${stockRetailSql('p')}::float AS inventory_retail_value
          FROM products p LEFT JOIN store_settings ss ON ss.store_id = p.store_id
          WHERE p.store_id = ANY($1) GROUP BY p.store_id`,
         [ids],
@@ -471,35 +444,15 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
     ]);
 
     const byStore = <T extends { store_id: string }>(rows: T[]) => new Map(rows.map(r => [r.store_id, r]));
-    const cur = byStore(curSales.rows);
-    const prev = byStore(prevSales.rows);
-    const refunds = byStore(refundsRes.rows);
+    const sold = new Map(ids.map((id: string, i: number) => [id, windows[i]]));
     const prod = byStore(productsRes.rows);
     const cust = byStore(customersRes.rows);
     const usrs = byStore(usersRes.rows);
 
-    // Revenue per store per day, with every day of the window present (0-filled).
-    const dayKeys: string[] = [];
-    for (let i = 0; i < days; i++) dayKeys.push(addDays(firstDay, i));
-    const trendMap = new Map<string, Map<string, number>>();
-    for (const row of trendRes.rows as any[]) {
-      if (!trendMap.has(row.store_id)) trendMap.set(row.store_id, new Map());
-      trendMap.get(row.store_id)!.set(row.day, Number(row.revenue) || 0);
-    }
-    // A refund reduces the day it was given, not the day of the original sale.
-    for (const row of refundTrendRes.rows as any[]) {
-      if (!trendMap.has(row.store_id)) trendMap.set(row.store_id, new Map());
-      const day = trendMap.get(row.store_id)!;
-      day.set(row.day, (day.get(row.day) || 0) - (Number(row.refunds) || 0));
-    }
-
     const stores = storesRes.rows.map((s: any) => {
-      const c: any = cur.get(s.id) || {};
-      const p: any = prev.get(s.id) || {};
       const pr: any = prod.get(s.id) || {};
       const cu: any = cust.get(s.id) || {};
       const us: any = usrs.get(s.id) || {};
-      const tm = trendMap.get(s.id);
       return {
         id: s.id,
         name: s.name,
@@ -510,16 +463,13 @@ export const getMyStoresSummary = async (req: express.Request, res: express.Resp
         isVerified: s.is_verified,
         createdAt: s.created_at,
         isCurrent: s.id === currentStoreId,
-        revenue: (Number(c.revenue) || 0) - (Number((refunds.get(s.id) as any)?.refunds) || 0),
-        prevRevenue: (Number(p.revenue) || 0) - (Number((refunds.get(s.id) as any)?.prev_refunds) || 0),
-        transactions: Number(c.transactions) || 0,
+        ...sold.get(s.id)!,
         productsCount: Number(pr.products_count) || 0,
         lowStockCount: Number(pr.low_stock_count) || 0,
         inventoryValue: Number(pr.inventory_value) || 0,
         inventoryRetailValue: Number(pr.inventory_retail_value) || 0,
         customersCount: Number(cu.customers_count) || 0,
         usersCount: Number(us.users_count) || 0,
-        trend: dayKeys.map(day => ({ date: day, revenue: tm?.get(day) || 0 })),
       };
     });
 

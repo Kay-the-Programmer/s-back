@@ -2,6 +2,7 @@
  * Morning notices to the shop: the follow-ups due that day, and the money due
  * from customers. `reference_id` keeps each to one a day however often this runs.
  */
+import { round2 } from '../utils/money';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { NOT_CANCELLED } from '../utils/revenue';
@@ -54,7 +55,7 @@ export const runCollectionNotices = async (now = new Date()): Promise<number> =>
             const { money } = await storeFacts(storeId);
             const customers = new Set(debts.map(d => d.customerId)).size;
             const late = new Set(debts.filter(d => d.dueOn < date).map(d => d.customerId)).size;
-            const total = Math.round(debts.reduce((a, d) => a + d.owed, 0) * 100) / 100;
+            const total = round2(debts.reduce((a, d) => a + d.owed, 0));
             const first = debts[0];
             const title = customers === 1 ? `Collect ${money(total)} from ${first.name}` : `Collect ${money(total)} from ${customers} customers`;
             const message = customers === 1

@@ -3,6 +3,8 @@
  *
  *  - Reports, Home, the Books overview and Books → Profit & Loss must show the
  *    same sales, gross profit and net profit, stock losses included.
+ *  - So must My Shops, the evening summary, the staff scorecard, the agent and
+ *    what the AI chat is told; and a cashier cannot get profit out of the chat.
  *  - Cancelling a sale from an earlier month must not change that month's VAT
  *    or profit: both are taken back in the month of the cancellation.
  *  - A bar's after-midnight sale and its date-only expense land in the same
@@ -12,6 +14,7 @@
  */
 import bcrypt from 'bcryptjs';
 import pg from 'pg';
+import { financialContext, salesContext } from '../dist/services/ai-context.service.js';
 
 const API = (process.env.API_URL || 'http://localhost:5000/api').replace(/\/+$/, '');
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:password@localhost:5432/salepilot';
@@ -95,6 +98,36 @@ const run = async () => {
     check('Home shows the same sales and gross profit', near(home.revenue.value, 200) && near(home.gross_profit.value, 80), JSON.stringify([home.revenue.value, home.gross_profit.value]));
     check('and so does its chart', near(home.revenue_trend.value, 200), home.revenue_trend.value);
 
+    // ── Every other place that quotes sales or profit ──
+    const agentSays = async (query, label) => (await req('POST', '/agent/ask', { query })).data?.plan?.metrics?.find(m => m.label === label)?.raw;
+    const [mine, evening, months, card, took, result, takings, money, books, value] = await Promise.all([
+        req('GET', '/stores/mine/summary?days=1'),
+        req('GET', `/automation/day-summary?date=${today}`),
+        req('GET', `/accounting/summary?startDate=${today}&endDate=${today}&months=6`),
+        req('GET', '/metrics?keys=aov&period=today'),
+        agentSays('how much did we take today', 'Net revenue'),
+        agentSays('profit and loss', 'Operating result'),
+        req('GET', `/accounting/takings?from=${today}&to=${today}`),
+        req('GET', `/reports/dashboard?startDate=${today}&endDate=${today}`),
+        req('GET', '/accounting/health'),
+        req('GET', '/metrics?keys=stock_value'),
+    ]);
+    const shop = mine.data.stores?.find(s => s.id === SHOP);
+    check('My Shops shows the same sales', near(shop?.revenue, 200) && near(shop?.trend?.at(-1)?.revenue, 200), JSON.stringify([shop?.revenue, shop?.trend]));
+    check('the evening summary says the same', /Net sales: K200\.00\. Gross profit: K80\.00\./.test(evening.data.message || ''), evening.data.message);
+    check('the Books chart ends on this month: 200 sold, 180 of costs',
+        months.data.trend?.length === 6 && near(months.data.trend.at(-1).sales, 200) && near(months.data.trend.at(-1).costs, 180), JSON.stringify(months.data.trend?.at(-1)));
+    check('the agent quotes the same sales and net profit', near(took, 200) && near(result, 20), JSON.stringify([took, result]));
+    check('the average sale is one figure', near(card.data.metrics.aov.value, 200) && near(money.data.sales.avgSaleValue, 200), `${card.data.metrics.aov.value} ${money.data.sales.avgSaleValue}`);
+    const cash = takings.data.accounts.reduce((t, x) => t + x.moneyIn, 0);
+    check('money in is the 232 taken, in Reports and in Books', near(cash, 232) && near(money.data.cashflow.totalInflow, 232), `${cash} ${money.data.cashflow.totalInflow}`);
+    const shelf = books.data.checks.find(c => c.key === 'inventory');
+    check('stock value is the figure the books are checked against', near(value.data.metrics.stock_value.value, shelf.records), `${value.data.metrics.stock_value.value} ${shelf.records}`);
+    const told = role => Promise.all([financialContext({ storeId: SHOP, role, symbol: 'K' }), salesContext({ storeId: SHOP, role, symbol: 'K' }, 'today')]);
+    const [owner, cashier] = [(await told('admin')).join('\n'), (await told('staff')).join('\n')];
+    check('the AI chat is told the same figures', /Net Sales: K200\.00/.test(owner) && /Gross Profit: K80\.00/.test(owner) && /Net Profit: K20\.00/.test(owner) && /Today: K200\.00/.test(owner), owner.split('\n').slice(0, 7).join(' '));
+    check('and is not told them when a cashier asks', !/K\d/.test(cashier), cashier);
+
     // ── A filed month stays as filed ──
     const old = await sell(SHOP, 3);
     const moved = await req('PATCH', `/sales/${old.data.transactionId}/date`, { timestamp: `${lastMonth}-10T10:00:00+02:00` });
@@ -134,6 +167,16 @@ const run = async () => {
     const n16 = await figures(`${lastMonth}-16`, `${lastMonth}-16`);
     const n14 = await figures(`${lastMonth}-14`, `${lastMonth}-14`);
     check('and neither neighbour has them', same(n16.books, [0, 0, 0]) && same(n14.books, [0, 0, 0]) && same(n16.reports, [0, 0, 0]) && same(n14.reports, [0, 0, 0]));
+    const [t15, t16, j15, j16, m15] = await Promise.all([
+        ...['15', '16'].map(d => req('GET', `/accounting/takings?from=${lastMonth}-${d}&to=${lastMonth}-${d}`)),
+        ...['15', '16'].map(d => req('GET', `/accounting/journal?from=${lastMonth}-${d}&to=${lastMonth}-${d}`)),
+        req('GET', `/reports/dashboard?startDate=${lastMonth}-15&endDate=${lastMonth}-15`),
+    ]);
+    const till = t => t.data.accounts.find(x => x.subType === 'cash');
+    check('the takings and the journal cut the night where the profit does',
+        near(till(t15).moneyIn, 116) && near(till(t15).moneyOut, 25) && near(till(t16).moneyIn, 0) && near(till(t16).balance, till(t15).balance)
+        && j15.data.total === 2 && j16.data.total === 0, JSON.stringify([till(t15), till(t16), j15.data.total, j16.data.total]));
+    check('Reports says the same money moved', near(m15.data.cashflow.totalInflow, 116) && near(m15.data.cashflow.totalOutflow, 25), JSON.stringify(m15.data.cashflow));
     const same0 = await sell(BAR, 4);
     const daily = async () => { const d = local(new Date(Date.now() - 6 * 36e5)); return figures(d, d); };
     const sold = await daily();

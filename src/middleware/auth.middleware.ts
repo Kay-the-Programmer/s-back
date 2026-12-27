@@ -5,7 +5,7 @@ import { User } from '../types';
 import { authorize, requirePermission, roleHasPermission, Role } from '../auth/rbac';
 import { deriveIsStoreOwner } from '../auth/ownership';
 import { tokenFromRequest } from '../auth/session-cookie';
-import { GRACE_DAYS } from '../services/plan-modules';
+import { storeProblem } from '../services/store-standing';
 
 // Re-export the centralized RBAC helpers so routes can import everything
 // authorization-related from a single module if they prefer.
@@ -192,7 +192,7 @@ export const protect = async (req: express.Request, res: express.Response, next:
             // and the storefront use to take money from a CUSTOMER, so
             // exempting it would let a suspended or unpaid shop keep trading
             // on mobile money with the rest of the app locked.
-            const storeAgnostic = /^\/api\/(auth|stores|subscriptions)(\/|$|\?)/.test(enforcePath);
+            const storeAgnostic = /^\/api\/(auth|stores|subscriptions|connect)(\/|$|\?)/.test(enforcePath);
             // Notification polling stays reachable even when the store is
             // suspended/canceled: it's the only channel that can still deliver the
             // suspend/cancel notice explaining why access was cut off. Blocking it
@@ -210,44 +210,9 @@ export const protect = async (req: express.Request, res: express.Response, next:
                     if (!store) {
                         return res.status(403).json({ message: 'Store not found or not accessible' });
                     }
-                    if (store.status !== 'active') {
-                        const reason = String(store.status_reason || '').trim();
-                        return res.status(403).json({
-                            message: `Store is ${store.status}.${reason ? ` Reason: ${reason}.` : ''} Please contact support.`,
-                            code: 'STORE_INACTIVE',
-                            storeStatus: store.status,
-                        });
-                    }
-                    if (store.subscription_status === 'canceled') {
-                        return res.status(403).json({ message: 'Subscription canceled. Store is not accessible.', code: 'SUBSCRIPTION_CANCELED' });
-                    }
-                    // SalePilot is a paid product: there is no free tier behind
-                    // the trial any more, so an unpaid store loses access. The
-                    // cut is deliberately NOT at the expiry date — GRACE_DAYS
-                    // of slack keep a till trading while a mobile-money payment
-                    // clears, and the client warns throughout. Past that, the
-                    // shop must pay to carry on.
-                    //
-                    // Computed from the dates rather than trusting the nightly
-                    // lifecycle job to have marked the row: if the job is late
-                    // or has not run, a lapsed store must still be locked, and
-                    // a store inside its grace must still be let through even
-                    // if the job marked it past_due early.
-                    const endsAt = store.subscription_ends_at ? new Date(store.subscription_ends_at) : null;
-                    const lockedAt = endsAt ? new Date(endsAt.getTime() + GRACE_DAYS * 86400000) : null;
-                    const lapsed = lockedAt ? Date.now() > lockedAt.getTime() : store.subscription_status === 'past_due';
-                    if (lapsed) {
-                        const wasTrial = store.subscription_status === 'trial';
-                        return res.status(402).json({
-                            message: wasTrial
-                                ? 'Your free trial has ended. Choose a plan to carry on using SalePilot.'
-                                : 'This shop has no active subscription. Choose a plan to carry on using SalePilot.',
-                            code: 'SUBSCRIPTION_REQUIRED',
-                            subscriptionStatus: store.subscription_status,
-                            endedAt: store.subscription_ends_at,
-                            action: 'upgrade',
-                        });
-                    }
+                    // The rules live in services/store-standing, shared with /api/v1.
+                    const problem = storeProblem(store);
+                    if (problem) return res.status(problem.status).json(problem.body);
                 }
             } catch (e) {
                 console.error('Store enforcement error', e);
@@ -276,58 +241,6 @@ export const protect = async (req: express.Request, res: express.Response, next:
             code: 'NO_TOKEN'
         });
     }
-};
-
-export const optionalProtect = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    // Same dual credential as `protect`; identity stays optional here.
-    const token = tokenFromRequest(req);
-    if (token) {
-        try {
-            const decoded = jwt.verify(token, JWT_SECRET) as { id: string; tv?: number };
-
-            const result = await db.query(`
-                SELECT u.id, u.name, u.email, u.role, u.phone, u.current_store_id, u.is_verified,
-                       u.token_version,
-                       s.subscription_status, s.subscription_ends_at, s.subscription_plan,
-                       s.owner_id
-                FROM users u
-                LEFT JOIN stores s ON u.current_store_id = s.id
-                WHERE u.id = $1
-            `, [decoded.id]);
-            const dbUser = result.rows[0];
-
-            // Same revocation rule as `protect`, so a signed-out token cannot
-            // still be used to identify its owner on the public storefront
-            // routes (where identity drives things like trade pricing). The
-            // contract here is "optional", so a revoked token simply means no
-            // user rather than an error: the request continues anonymously.
-            const tv = typeof decoded.tv === 'number' ? decoded.tv : 0;
-            const current = typeof dbUser?.token_version === 'number' ? dbUser.token_version : 0;
-            if (dbUser && tv !== current) {
-                return next();
-            }
-
-            if (dbUser) {
-                req.user = {
-                    id: dbUser.id,
-                    name: dbUser.name,
-                    email: dbUser.email,
-                    phone: dbUser.phone,
-                    role: dbUser.role as any,
-                    currentStoreId: dbUser.current_store_id,
-                    isVerified: dbUser.is_verified,
-                    subscriptionStatus: dbUser.subscription_status,
-                    subscriptionEndsAt: dbUser.subscription_ends_at,
-                    subscriptionPlan: dbUser.subscription_plan,
-                    isStoreOwner: deriveIsStoreOwner(dbUser)
-                } as any;
-            }
-        } catch (error) {
-            console.error('Optional auth failed:', error);
-            // Don't fail the request, just proceed without req.user
-        }
-    }
-    next();
 };
 
 /**

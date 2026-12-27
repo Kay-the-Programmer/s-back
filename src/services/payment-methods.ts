@@ -19,7 +19,8 @@
  *                  in the drawer: counting money that is not there is how a
  *                  till comes up short for no reason.
  */
-export type MoneySubType = 'cash' | 'mobile_money' | 'bank';
+export const MONEY_SUB_TYPES = ['cash', 'mobile_money', 'bank'] as const;
+export type MoneySubType = typeof MONEY_SUB_TYPES[number];
 
 export const moneySubTypeFor = (method?: string | null): MoneySubType => {
     const m = String(method ?? '').trim().toLowerCase();

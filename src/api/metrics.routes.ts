@@ -18,7 +18,7 @@ import { Role } from '../auth/rbac';
 
 const router = express.Router();
 
-const SCOPES: MetricScope[] = ['home', 'sales', 'inventory', 'procure', 'crm', 'lodge', 'bar', 'books'];
+const SCOPES: MetricScope[] = ['home', 'sales', 'inventory', 'procure', 'crm', 'lodge', 'bar', 'books', 'orders'];
 
 router.get('/', protect, async (req, res) => {
     const storeId = (req as any).tenant?.storeId || req.user?.currentStoreId;

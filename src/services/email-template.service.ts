@@ -703,13 +703,6 @@ export const deleteEmailTemplate = async (key: string) => {
     return true;
 };
 
-/** Sample data for previewing/testing a template (built-in def sample or the tip sample). */
-export const getTemplateSample = (key: string): Record<string, any> | null => {
-    const def = DEF_BY_KEY.get(key);
-    if (def) return def.sample;
-    return TIP_SAMPLE; // custom tip
-};
-
 /** Restore a template's subject + HTML to the on-brand default (keeps enabled/config). */
 export const resetEmailTemplate = async (key: string, updatedBy?: string) => {
     const def = DEF_BY_KEY.get(key);
@@ -859,21 +852,4 @@ export const notifyStoreOwner = async (key: string, storeId: string, data: Recor
         console.error(`[email-engine] notifyStoreOwner "${key}" failed:`, err);
         return false;
     }
-};
-
-export const emailTemplateService = {
-    ensureEmailTemplatesSeeded,
-    listEmailTemplates,
-    createCustomTip,
-    updateEmailTemplate,
-    deleteEmailTemplate,
-    resetEmailTemplate,
-    renderEmailTemplate,
-    previewTemplate,
-    sendTemplatedEmail,
-    notifyStoreOwner,
-    getScheduledTipTemplates,
-    getTemplateSample,
-    isBuiltIn,
-    EMAIL_TEMPLATES,
 };

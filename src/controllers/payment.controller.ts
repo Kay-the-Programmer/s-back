@@ -1,3 +1,4 @@
+import { round2 } from '../utils/money';
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { creditVerifiedCollection } from '../services/lenco-credit';
@@ -289,7 +290,7 @@ export const handleLencoWebhook = async (req: Request, res: Response, next: Next
             const after = credited.rows[0] || {};
             // Nothing credited is the usual repeat of a payment the till already
             // recorded. Part credited is money taken that nobody owed.
-            const extra = credit.credited > 0 ? Math.round((collected - credit.credited) * 100) / 100 : 0;
+            const extra = credit.credited > 0 ? round2(collected - credit.credited) : 0;
             if (extra > 0) console.warn(`Lenco webhook: ${reference} collected ${extra} more than sale ${row.sale_id} owed; it is not on the sale`);
             console.log(
                 `Lenco webhook: credited ${credit.credited} of ${collected} ${currency || 'ZMW'} to sale ${row.sale_id} `
@@ -368,7 +369,7 @@ export const chargeMobileMoney = async (req: Request, res: Response) => {
             return;
         }
 
-        const asked = Math.round(Number(amount) * 100) / 100;
+        const asked = round2(Number(amount));
         if (!(asked > 0)) {
             res.status(400).json({ status: false, message: 'The amount must be above zero.' });
             return;

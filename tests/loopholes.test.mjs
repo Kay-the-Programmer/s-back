@@ -453,7 +453,9 @@ await group('ZRA receipt numbers', async () => {
 });
 
 await group('trials', async () => {
-    const open = (who, name) => call(as(who), 'POST', '/stores/register', { name: `${name} ${R}`, planId: 'plan_basic', phone: '0977 555 666', address: 'x' });
+    // A number of its own each run: a claimed trial is kept for good, so a fixed one passed only once per database.
+    const phone = `0977 ${String(Date.now()).slice(-6)}`;
+    const open = (who, name) => call(as(who), 'POST', '/stores/register', { name: `${name} ${R}`, planId: 'plan_basic', phone, address: 'x' });
     const [x, y] = await Promise.all([open(TRIALIST, 'Trial One'), open(TRIALIST, 'Trial Two')]);
     const states = [x, y].map(r => r.d?.store?.subscriptionStatus).sort().join();
     check('trial: one per owner, even two sign-ups at once', states === 'past_due,trial', states);

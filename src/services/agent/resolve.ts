@@ -363,5 +363,3 @@ export const resolve = (utterance: string, actions: Matchable[]): Resolution => 
     const { params, missing } = readParams(utterance, action.params);
     return { kind: 'matched', actionId: top.id, score: top.score, params, missing, ...base };
 };
-
-export const AMBIGUITY = { SCORE_FLOOR, AMBIGUITY_MARGIN, PHRASE_WEIGHT, TERM_WEIGHT, CONTIGUITY_BONUS };

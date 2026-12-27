@@ -209,19 +209,6 @@ function buildOtpHtml(otp: string): string {
     <p style="margin:0;color:${INK_MUTED};font-size:14px;line-height:20px;">Code expires in 24&nbsp;hours. If you didn't sign up for SalePilot, ignore this email.</p>`);
 }
 
-// ─── Verification link email ───────────────────────────────────────────────────
-export const sendVerificationEmail = async (email: string, token: string) => {
-    const verificationUrl = `${appUrl()}/auth/verify-email?token=${token}`;
-    const subject = 'Verify your email address';
-    const html = brandShell(`
-    <h1 style="margin:0 0 12px;color:${INK};font-size:24px;font-weight:600;line-height:32px;letter-spacing:-0.01em;">Welcome to SalePilot!</h1>
-    <p style="margin:0 0 20px;color:${INK_MUTED};font-size:16px;line-height:24px;">Click below to verify your email and activate your account.</p>
-    ${ctaButton(verificationUrl, 'Verify email')}
-    <p style="margin:20px 0 0;color:${INK_MUTED};font-size:13px;line-height:20px;word-break:break-all;">Or copy this link: <a href="${verificationUrl}" style="color:${NAVY};">${verificationUrl}</a></p>`);
-
-    await sendEmail(email, subject, html);
-};
-
 // ─── OTP Verification email ────────────────────────────────────────────────────
 export const sendOTPVerificationEmail = async (email: string, otp: string): Promise<boolean> => {
     const subject = 'Your SalePilot Verification Code';

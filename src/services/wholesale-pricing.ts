@@ -20,6 +20,8 @@
  * a line was sold below what the catalogue offers. Change both, and both tests.
  */
 
+import { num, round2 } from '../utils/money';
+
 export interface PriceTier { minQty: number; price: number }
 
 export interface SellPack {
@@ -53,11 +55,6 @@ export interface LinePrice {
 export const MAX_TIERS = 5;
 export const MAX_PACKS = 4;
 
-const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''));
-    return Number.isFinite(n) ? n : 0;
-};
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round((n + Number.EPSILON) * 1000) / 1000;
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 

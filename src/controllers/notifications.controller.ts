@@ -1,6 +1,6 @@
 import express from 'express';
 import db from '../db_client';
-import { toCamelCase, generateId } from '../utils/helpers';
+import { toCamelCase } from '../utils/helpers';
 
 export const getStoreNotifications = async (req: express.Request, res: express.Response) => {
     const { storeId } = req.params;

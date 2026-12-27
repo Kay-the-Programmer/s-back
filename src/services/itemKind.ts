@@ -35,8 +35,6 @@
 
 export type ItemKind = 'stock' | 'made_to_order' | 'ingredient' | 'room';
 
-export const ITEM_KINDS: readonly ItemKind[] = ['stock', 'made_to_order', 'ingredient', 'room'];
-
 export interface ItemKindRules {
     /** Holds a stock count that sales or kitchen use take down and receipts put up. */
     counted: boolean;
@@ -74,9 +72,6 @@ export const ITEM_KIND_RULES: Record<ItemKind, ItemKindRules> = {
         menuable: false, sellsFreely: false, sellable: true, catalogEditable: false,
     },
 };
-
-/** The kinds whose stock count is real (sold or consumed, bought, counted). */
-export const COUNTED_KINDS: readonly ItemKind[] = ['stock', 'ingredient'];
 
 /**
  * Read a kind a client sent. Accepts the friendly words a form or an import

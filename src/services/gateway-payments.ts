@@ -1,4 +1,5 @@
 import db from '../db_client';
+import { round2 } from '../utils/money';
 import LencoService from './lenco.service';
 import { collectedProblem } from './collected';
 
@@ -22,8 +23,6 @@ export class GatewayPaymentError extends Error {
 
 /** References our own tills make for automatic payments. Typed ones never look like this. */
 const MADE_BY_US = /^(ref-|SP-\d{13}$|SP_\d{13}_)/;
-
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 export const storeLencoKey = async (storeId: string): Promise<string | undefined> => {
     const { rows } = await db.query('SELECT lenco_secret_key FROM store_settings WHERE store_id = $1', [storeId]);

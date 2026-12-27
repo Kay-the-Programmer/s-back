@@ -2,34 +2,12 @@ import express from 'express';
 import { toTaxClass } from '../services/tax';
 import { cleanPacks, cleanTiers } from '../services/wholesale-pricing';
 import db from '../db_client';
-import { Product } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { storageService } from '../services/storage.service';
 import { limitsForStore, withinLimit } from '../services/plan-limits';
 import { resolveKind, kindOf, rulesFor, isCounted, KIND_ERRORS, sendKindError, parseItemKind } from '../services/itemKind';
-import path from "path";
-import fs from "fs";
-
-/**
- * Does this item hold stock?
- *
- * Restaurants sell food that is made to order, so there is nothing to count and
- * the till must never refuse the sale. Drinks still count normally.
- *
- * Tracking is ON unless something explicitly says otherwise: the product form
- * posts multipart, so the value arrives as the string "false", and treating an
- * unrecognised value as "don't track" would quietly switch stock control off
- * for a shop that never asked.
- */
-export const parseTrackStock = (raw: unknown): boolean => {
-    if (raw === undefined || raw === null || raw === '') return true;
-    if (typeof raw === 'boolean') return raw;
-    const s = String(raw).trim().toLowerCase();
-    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
-    return true;
-};
 
 /**
  * The wholesale fields of a save, ready for the database.
@@ -91,7 +69,7 @@ const packProblem = async (storeId: string, packs: { barcode?: string | null }[]
  * It is a flag for today, not a change to the menu: the dish keeps its section,
  * its price and its photograph, and clearing it puts it straight back.
  *
- * The mirror image of `parseTrackStock`: absent means NOT sold out, because a
+ * Absent means NOT sold out, because a
  * partial update that forgot the field must never take a dish off sale.
  */
 export const parseSoldOut = (raw: unknown): boolean => {
@@ -248,9 +226,6 @@ export const createProduct = async (req: express.Request, res: express.Response)
         const files = req.files as Express.Multer.File[];
         const id = generateId('prod');
 
-
-
-
         // Input validation
         // Only the name is truly required. Price and category are both optional
         // so a store can record a product the moment it hears of it — a supplier
@@ -396,21 +371,7 @@ export const createProduct = async (req: express.Request, res: express.Response)
             client.release();
         }
     } catch (error) {
-        // If database operation fails, clean up uploaded files
-        const files = req.files as Express.Multer.File[];
-        // Since we don't have the URLs here easily if they were just uploaded, 
-        // and processImageUrls is what uploads them, we might have stranded files in storage if the DB insert fails.
-        // To fix this properly, we would need to track the uploaded URLs.
-        // For now, let's just log it or we'd need to refactor to upload AFTER DB check, but we need URLs for DB.
-        // A better approach is to not do anything here or catch specific upload errors.
-        // However, if we migrated to storageService, we can't easily "undo" without the URLs. 
-        // Effectively, we can't delete them here easily without the URLs returned by processImageUrls.
-        // So we will remove this cleanup block or update it if we had the URLs.
-        // For this implementation, we will skip cleanup on error to keep it simple, or we'd need to move upload logic.
-        // Let's comment out the old cleanup logic as it's for local files.
-        // if (files && files.length > 0) {
-        //    deleteImageFiles(files.map(file => `/uploads/products/${file.filename}`));
-        // }
+        // Pictures already uploaded for this product stay in storage: their URLs are not known here.
 
         // Handle known DB errors more gracefully
         const pgErr = error as any;
@@ -484,19 +445,18 @@ export const updateProduct = async (req: express.Request, res: express.Response)
     const description = body.description;
     const sku = body.sku;
     const barcode = body.barcode;
-    const category_id = body.category_id || body.categoryId;
-    const supplier_id = body.supplier_id || body.supplierId;
+    const category_id = body.category_id ?? body.categoryId;
+    const supplier_id = body.supplier_id ?? body.supplierId;
     const price = body.price;
     const cost_price = body.cost_price || body.costPrice;
-    const stock = body.stock;
     const brand = body.brand;
     const status = body.status;
-    const reorder_point = body.reorder_point || body.reorderPoint;
+    const reorder_point = body.reorder_point ?? body.reorderPoint;
     const custom_attributes = body.custom_attributes || body.customAttributes;
     const unit_of_measure = body.unit_of_measure || body.unitOfMeasure;
     const weight = body.weight;
     const dimensions = body.dimensions;
-    const safety_stock = body.safety_stock || body.safetyStock;
+    const safety_stock = body.safety_stock ?? body.safetyStock;
     const variants = body.variants;
     const existing_images = body.existing_images;
     const images_to_delete = body.images_to_delete;
@@ -504,7 +464,6 @@ export const updateProduct = async (req: express.Request, res: express.Response)
     const units_per_carton = body.units_per_carton || body.unitsPerCarton;
     const cartons_received = body.cartons_received || body.cartonsReceived;
     const tax_class = body.tax_class ?? body.taxClass;
-    const track_stock = body.track_stock ?? body.trackStock;
     const sold_out = body.sold_out ?? body.soldOut;
 
     const files = (req.files as Express.Multer.File[]) || [];
@@ -539,7 +498,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
 
         const wholesale = wholesaleFields(body);
         if (wholesale.sellPacks?.length) {
-            const packIssue = await packProblem(storeId, wholesale.sellPacks, barcode || currentRow.barcode, id);
+            const packIssue = await packProblem(storeId, wholesale.sellPacks, barcode ?? currentRow.barcode, id);
             if (packIssue) return res.status(409).json({ message: packIssue });
         }
 
@@ -614,6 +573,17 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             return transform ? transform(bodyVal) : (bodyVal as T);
         };
 
+        // For what may be left blank. An empty string is somebody clearing the
+        // box, and clears it: a wrong barcode could never be taken off. Left
+        // out, or null, still keeps what is there, so a partial update and the
+        // apps already installed cannot wipe a field they never showed.
+        const clearable = <T>(bodyVal: any, dbVal: T, transform: (v: any) => any = (v) => v): T | null => {
+            if (bodyVal === undefined || bodyVal === null) return dbVal;
+            return String(bodyVal).trim() === '' ? null : transform(bodyVal);
+        };
+        // 0 has always meant "use the shop's level", which is what blank means.
+        const wholeOrNone = (v: any) => parseInt(v.toString(), 10) || null;
+
         // Variants comes in as a JSON-encoded string from multipart and as a
         // raw array from JSON requests — normalize either to a string column.
         const variantsValue = variants === undefined || variants === null
@@ -634,11 +604,12 @@ export const updateProduct = async (req: express.Request, res: express.Response)
 
         const values = [
             pick(name, currentRow.name),
-            pick(description, currentRow.description),
+            // Text on every product, as creating one writes it.
+            clearable(description, currentRow.description) ?? '',
             pick(sku, currentRow.sku),
-            pick(barcode, currentRow.barcode),
-            pick(category_id, currentRow.category_id),
-            pick(supplier_id, currentRow.supplier_id),
+            clearable(barcode, currentRow.barcode, (v) => v.toString().trim()),
+            clearable(category_id, currentRow.category_id),
+            clearable(supplier_id, currentRow.supplier_id),
             pick(price, currentRow.price, (v) => parseFloat(v.toString())),
             pick(cost_price, currentRow.cost_price, (v) => parseFloat(v.toString())),
             // Stock is deliberately NOT editable here. Once a product exists, its
@@ -657,13 +628,13 @@ export const updateProduct = async (req: express.Request, res: express.Response)
             (files.length > 0 || images_to_delete || existing_images || body.imageUrls)
                 ? finalImageUrls
                 : currentRow.image_urls,
-            pick(brand, currentRow.brand),
+            clearable(brand, currentRow.brand) ?? '',
             pick(status, currentRow.status || 'active'),
-            pick(reorder_point, currentRow.reorder_point, (v) => parseInt(v.toString(), 10)),
+            clearable(reorder_point, currentRow.reorder_point, wholeOrNone),
             customAttrsValue,
-            pick(weight, currentRow.weight, (v) => parseFloat(v.toString())),
-            pick(dimensions, currentRow.dimensions),
-            pick(safety_stock, currentRow.safety_stock, (v) => parseInt(v.toString(), 10)),
+            clearable(weight, currentRow.weight, (v) => parseFloat(v.toString())),
+            clearable(dimensions, currentRow.dimensions),
+            clearable(safety_stock, currentRow.safety_stock, wholeOrNone),
             variantsValue,
             // Carton / bulk pricing
             pick(carton_price, currentRow.carton_price, (v) => parseFloat(v.toString())),
@@ -776,40 +747,7 @@ export const updateProduct = async (req: express.Request, res: express.Response)
         res.status(500).json({ message: 'Error updating product', error: (error as Error).message });
     }
 };
-// ... rest of your existing controller functions
-// export const updateProduct = async (req: express.Request, res: express.Response) => {
-//     const { id } = req.params;
-//     const {
-//         name, description, sku, barcode, categoryId, supplierId, price, costPrice, stock, imageUrls,
-//         brand, status, reorderPoint, customAttributes
-//     } = req.body;
-//
-//     const queryText = `
-//         UPDATE products
-//         SET name = $1, description = $2, sku = $3, barcode = $4, category_id = $5, supplier_id = $6, price = $7,
-//             cost_price = $8, stock = $9, image_urls = $10, brand = $11, status = $12, reorder_point = $13,
-//             custom_attributes = $14
-//         WHERE id = $15
-//         RETURNING *;
-//     `;
-//     const values = [
-//         name, description, sku, barcode, categoryId, supplierId, price, costPrice, stock, imageUrls,
-//         brand, status, reorderPoint, customAttributes, id
-//     ];
-//
-//     try {
-//         const result = await db.query(queryText, values);
-//         if (result.rowCount === 0) {
-//             return res.status(404).json({ message: 'Product not found' });
-//         }
-//         const updatedProduct = result.rows[0];
-//         await auditService.log(req.user!, 'Product Updated', `Product: "${updatedProduct.name}" (ID: ${updatedProduct.id})`);
-//         res.status(200).json(toCamelCase(updatedProduct));
-//     } catch (error) {
-//         console.error(`Error updating product ${id}:`, error);
-//         res.status(500).json({ message: 'Error updating product' });
-//     }
-// };
+
 
 /**
  * Wholesale prices and packs for many products in one go (the Wholesale screen).

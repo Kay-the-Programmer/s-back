@@ -57,11 +57,12 @@
     "test:item-kinds": "node tests/item-kinds.test.mjs",
     "test:qr-birthday": "npm run build && node tests/qr-birthday.test.mjs",
     "test:scorecard": "node tests/scorecard.test.mjs",
-    "test:profit": "node tests/profit-and-vat.test.mjs",
+    "test:profit": "npm run build && node tests/profit-and-vat.test.mjs",
     "test:wholesale-rules": "npm run build && node tests/wholesale-rules.test.mjs",
     "test:past-costs": "node tests/past-costs.test.mjs",
     "test:wholesale": "node tests/wholesale.test.mjs",
     "test:sales-figures": "node tests/sales-figures.test.mjs",
+    "test:one-source": "node tests/one-source.test.mjs",
     "test:metrics": "node tests/metrics.test.mjs",
     "test:books-health": "node tests/books-health-causes.test.mjs",
     "test:agent": "npm run build && node tests/agent.test.mjs",
@@ -80,6 +81,7 @@
     "test:sale-speed": "node tests/sale-speed.test.mjs",
     "test:list-versions": "npm run build && node tests/list-versions.test.mjs",
     "test:loopholes": "node tests/loopholes.test.mjs",
+    "test:connected-apps": "node tests/connected-apps.test.mjs",
     "test:store-backup": "node tests/store-backup.test.mjs",
     "test:referrals": "npm run build && node tests/referral-pipeline.test.mjs",
     "test:broadcast": "npm run build && node tests/broadcast-delivery.test.mjs",
@@ -89,7 +91,6 @@
     "test:migrations": "npm run build && node tests/migrations.test.mjs"
   },
   "dependencies": {
-    "@google-cloud/storage": "^7.19.0",
     "@google/generative-ai": "^0.24.1",
     "@sentry/node": "^11.26.0",
     "@types/multer": "^2.0.0",
@@ -103,7 +104,6 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "express-rate-limit": "^8.5.2",
-    "firebase": "^13.5.0",
     "firebase-admin": "^13.6.0",
     "fs": "^0.0.1-security",
     "helmet": "^8.2.0",
@@ -114,8 +114,7 @@
     "pg": "^8.16.3",
     "streamifier": "^0.1.1",
     "swagger-jsdoc": "^6.2.8",
-    "swagger-ui-express": "^5.0.1",
-    "web-push": "^3.6.7"
+    "swagger-ui-express": "^5.0.1"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -130,7 +129,6 @@
     "@types/streamifier": "^0.1.2",
     "@types/swagger-jsdoc": "^6.0.4",
     "@types/swagger-ui-express": "^4.1.8",
-    "@types/web-push": "^3.6.4",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.8.3"

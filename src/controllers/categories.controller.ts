@@ -1,6 +1,5 @@
 import express from 'express';
 import db from '../db_client';
-import { Category } from '../types';
 import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 

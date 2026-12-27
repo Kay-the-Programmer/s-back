@@ -3,7 +3,11 @@
  * automation.ts; everything here is store-scoped reads plus a few writes the
  * owner approves (reorder points, prices) and one nightly summary.
  */
-import { BUSINESS_TZ } from '../utils/businessTime';
+import { BUSINESS_TZ, dayEndIso, dayStartIso } from '../utils/businessTime';
+import { getDayStartHour } from '../utils/dayStart';
+import { LINE_QUANTITY, NOT_CANCELLED } from '../utils/revenue';
+import { afterInclusive } from './profit.service';
+import { loadSalesBridge } from './sales-bridge.service';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { isLow, thresholdFor } from './reorder';
@@ -235,44 +239,42 @@ export const findByBarcode = async (storeId: string, code: string) => {
 export const SUMMARY_TZ = BUSINESS_TZ;
 export const SUMMARY_HOUR = Number(process.env.AUTOMATION_SUMMARY_HOUR) || 21;
 
+/**
+ * The shop's trading day in one notification. Sales and profit are the same
+ * Net sales and Gross profit the dashboard shows for that day.
+ */
 export const daySummary = async (storeId: string, localDate: string) => {
-    const [store, sales, items, till] = await Promise.all([
+    const h = await getDayStartHour(storeId);
+    const start = dayStartIso(localDate, h);
+    const end = afterInclusive(dayEndIso(localDate, h));
+    const [store, day, items, till, stockRows, issues] = await Promise.all([
         db.query(`SELECT s.name, ss.currency, ss.low_stock_threshold FROM stores s
                   LEFT JOIN store_settings ss ON ss.store_id = s.id WHERE s.id = $1`, [storeId]),
-        db.query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(total - tax), 0) AS revenue FROM sales
-                  WHERE store_id = $1 AND fulfillment_status <> 'cancelled'
-                    AND ("timestamp" AT TIME ZONE $2)::date = $3::date`, [storeId, SUMMARY_TZ, localDate]),
-        db.query(`SELECT p.name, SUM(si.quantity - COALESCE(si.returned_quantity,0)) AS qty,
-                         SUM((si.price_at_sale - si.cost_at_sale) * (si.quantity - COALESCE(si.returned_quantity,0)))
-                             FILTER (WHERE si.cost_at_sale IS NOT NULL) AS profit
+        loadSalesBridge(storeId, start, end, h),
+        db.query(`SELECT p.name, SUM(${LINE_QUANTITY}) AS qty
                   FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
                   JOIN products p ON p.id = si.product_id
-                  WHERE si.store_id = $1 AND s.fulfillment_status <> 'cancelled'
-                    AND (s."timestamp" AT TIME ZONE $2)::date = $3::date
-                  GROUP BY p.name ORDER BY qty DESC`, [storeId, SUMMARY_TZ, localDate]),
+                  WHERE si.store_id = $1 AND ${NOT_CANCELLED} AND s."timestamp" >= $2 AND s."timestamp" < $3
+                  GROUP BY p.name ORDER BY qty DESC LIMIT 3`, [storeId, start, end]),
         db.query(`SELECT SUM(variance) AS v, COUNT(*)::int AS n FROM cash_sessions
-                  WHERE store_id = $1 AND status = 'closed'
-                    AND (closed_at AT TIME ZONE $2)::date = $3::date`, [storeId, SUMMARY_TZ, localDate]),
+                  WHERE store_id = $1 AND status = 'closed' AND closed_at >= $2 AND closed_at < $3`, [storeId, start, end]),
+        db.query(`SELECT stock, reorder_point FROM products WHERE store_id = $1 AND status = 'active' AND COALESCE(track_stock, TRUE)`, [storeId]),
+        stockHealth(storeId),
     ]);
     const st = store.rows[0] || {};
-    const { rows: stockRows } = await db.query(
-        `SELECT stock, reorder_point FROM products WHERE store_id = $1 AND status = 'active' AND COALESCE(track_stock, TRUE)`, [storeId]);
-    const lowStockCount = stockRows.filter((r: any) => isLow({ stock: r.stock, reorderPoint: r.reorder_point }, st.low_stock_threshold)).length;
-    const issues = await stockHealth(storeId);
-    const profitVals = items.rows.map((r: any) => r.profit).filter((v: any) => v != null);
 
-    return formatDaySummary({
+    return { salesCount: day.orders, ...formatDaySummary({
         storeName: st.name || 'Your shop',
         dateLabel: localDate,
         currency: st.currency?.symbol || 'K',
-        salesCount: sales.rows[0].n,
-        revenue: Number(sales.rows[0].revenue) || 0,
-        profit: profitVals.length ? profitVals.reduce((a: number, v: any) => a + Number(v), 0) : null,
+        salesCount: day.orders,
+        revenue: day.netSales,
+        profit: day.profit.grossProfit,
         cashVariance: till.rows[0].n > 0 ? Number(till.rows[0].v) || 0 : null,
-        topItems: items.rows.slice(0, 3).map((r: any) => ({ name: r.name, quantity: Number(r.qty) || 0 })),
-        lowStockCount,
+        topItems: items.rows.map((r: any) => ({ name: r.name, quantity: Number(r.qty) || 0 })),
+        lowStockCount: stockRows.rows.filter((r: any) => isLow({ stock: r.stock, reorderPoint: r.reorder_point }, st.low_stock_threshold)).length,
         issueCount: issues.filter(i => i.severity !== 'low').length,
-    });
+    }) };
 };
 
 /** Local date and hour in the summary timezone. */
@@ -300,7 +302,9 @@ export const runDaySummaries = async (now = new Date()) => {
     let sent = 0;
     for (const { store_id } of stores) {
         try {
-            const { title, message } = await daySummary(store_id, date);
+            const { salesCount, title, message } = await daySummary(store_id, date);
+            // A bar whose only sales today were before its day began: last night's.
+            if (!salesCount) continue;
             await db.query(
                 `INSERT INTO notifications (id, store_id, title, message, type, is_read, link, reference_id, created_at)
                  VALUES ($1, $2, $3, $4, 'info', false, '/reports', $5, NOW())`,

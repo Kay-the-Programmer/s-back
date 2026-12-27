@@ -6,6 +6,7 @@
  * this wrong does not throw — it tells a shopkeeper their cashier is short, or
  * hides that they are.
  */
+import { cents as round2, num } from '../utils/money';
 
 export interface SessionTotals {
     openingFloat: number;
@@ -37,11 +38,4 @@ export const computeExpectedCash = (t: SessionTotals): number =>
 export const computeVariance = (counted: number, expected: number): number =>
     round2(num(counted) - num(expected));
 
-export const round2 = (n: number): number =>
-    Math.round((num(n) + Number.EPSILON) * 100) / 100;
-
-/** NUMERIC columns arrive parsed, but a null sum must not poison the total. */
-export const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? 0));
-    return Number.isFinite(n) ? n : 0;
-};
+export { num, round2 };

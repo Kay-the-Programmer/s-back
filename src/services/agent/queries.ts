@@ -12,19 +12,24 @@
 
 import db from '../../db_client';
 import { getDayStartHour } from '../../utils/dayStart';
-import { loadProfit } from '../profit.service';
+import { loadSalesBridge } from '../sales-bridge.service';
+import { localDateOf } from '../../utils/businessTime';
+import { CUSTOMERS_OWE_SQL, owedOnSaleSql } from '../receivables';
+import { stockUnitsSql, stockValueSql } from '../reorder';
 import { LINE_REVENUE, NOT_CANCELLED } from '../../utils/revenue';
 import { parsePolicy, type AgentPolicy } from './policy';
 import type {
     CancellationRow, CountRow, InvoiceRow, ProductRow, SaleRow, SessionRow, SuspiciousInput,
 } from './rules';
-import { num } from './rules';
+import { num, round2 } from './rules';
 
 /* ------------------------------ store config ----------------------------- */
 
 export interface StoreConfig {
     policy: AgentPolicy;
     lowStockThreshold: number;
+    /** The shop's tax rate, for the orders the assistant drafts. */
+    taxRatePct: number;
     currency: { symbol: string; code: string };
     /** The store's manager-approval limits, for the unauthorised-discount rule. */
     overrideDiscountPercent: number | null;
@@ -32,7 +37,7 @@ export interface StoreConfig {
 
 export const loadStoreConfig = async (storeId: string): Promise<StoreConfig> => {
     const { rows } = await db.query(
-        `SELECT agent_policy, low_stock_threshold, currency, override_thresholds
+        `SELECT agent_policy, low_stock_threshold, tax_rate, currency, override_thresholds
            FROM store_settings WHERE store_id = $1`,
         [storeId],
     );
@@ -44,6 +49,7 @@ export const loadStoreConfig = async (storeId: string): Promise<StoreConfig> => 
     return {
         policy: parsePolicy(row.agent_policy),
         lowStockThreshold: num(row.low_stock_threshold),
+        taxRatePct: num(row.tax_rate),
         currency: { symbol: String(currency.symbol ?? 'K'), code: String(currency.code ?? 'ZMW') },
         overrideDiscountPercent: pct === null || pct === undefined || pct === '' ? null : num(pct),
     };
@@ -158,6 +164,7 @@ const toSale = (r: any): SaleRow => ({
     subtotal: num(r.subtotal),
     discount: num(r.discount),
     amountPaid: num(r.amount_paid),
+    owed: num(r.owed),
     paymentsTotal: num(r.payments_total),
     paymentStatus: String(r.payment_status ?? ''),
     fulfillmentStatus: String(r.fulfillment_status ?? ''),
@@ -173,7 +180,7 @@ export const loadSales = async (storeId: string, from: Date, to: Date): Promise<
         `SELECT sa.transaction_id, sa."timestamp", sa.customer_id, c.name AS customer_name,
                 sa.total, sa.subtotal, sa.discount, sa.amount_paid, sa.payment_status,
                 sa.fulfillment_status, sa.due_date, sa.attended_by, sa.attended_by_id, sa.channel,
-                COALESCE(pay.total, 0) AS payments_total
+                COALESCE(pay.total, 0) AS payments_total, ${owedOnSaleSql('sa')} AS owed
            FROM sales sa
            LEFT JOIN customers c ON c.id = sa.customer_id
            LEFT JOIN LATERAL (
@@ -192,7 +199,7 @@ export const loadOpenSales = async (storeId: string): Promise<SaleRow[]> => {
         `SELECT sa.transaction_id, sa."timestamp", sa.customer_id, c.name AS customer_name,
                 sa.total, sa.subtotal, sa.discount, sa.amount_paid, sa.payment_status,
                 sa.fulfillment_status, sa.due_date, sa.attended_by, sa.attended_by_id, sa.channel,
-                COALESCE(pay.total, 0) AS payments_total
+                COALESCE(pay.total, 0) AS payments_total, ${owedOnSaleSql('sa')} AS owed
            FROM sales sa
            LEFT JOIN customers c ON c.id = sa.customer_id
            LEFT JOIN LATERAL (
@@ -208,34 +215,29 @@ export const loadOpenSales = async (storeId: string): Promise<SaleRow[]> => {
 };
 
 /**
- * Takings in a window, by the one revenue definition this codebase uses:
- * accrual, net of discount, excluding tax and excluding cancelled sales. Any
- * other arithmetic here would make the agent disagree with the Reports screen,
- * and then one of them is wrong without anybody being able to say which.
+ * Sales and profit in a window: the ledger's figures (services/sales-bridge),
+ * so the agent cannot disagree with Reports, the dashboard or Books. Gross and
+ * discounts are what was rung up; `billed` is what customers were charged,
+ * tax and delivery included, and `owed` is what is still to come on those sales.
  */
 export const loadRevenue = async (storeId: string, from: Date, to: Date) => {
-    const { rows } = await db.query(
-        `SELECT COALESCE(SUM(subtotal - COALESCE(discount, 0)), 0) AS net,
-                COALESCE(SUM(subtotal), 0) AS gross,
-                COALESCE(SUM(COALESCE(discount, 0)), 0) AS discounts,
-                COALESCE(SUM(COALESCE(tax, 0)), 0) AS tax,
-                COUNT(*) AS sales,
-                COALESCE(AVG(subtotal - COALESCE(discount, 0)), 0) AS average
-           FROM sales
-          WHERE store_id = $1 AND "timestamp" >= $2 AND "timestamp" < $3
-            AND fulfillment_status IS DISTINCT FROM 'cancelled'`,
-        [storeId, from.toISOString(), to.toISOString()],
-    );
-    const r = rows[0] ?? {};
+    const window = [storeId, from.toISOString(), to.toISOString()];
+    const [bridge, { rows: [rung] }] = await Promise.all([
+        loadSalesBridge(storeId, window[1], window[2], await getDayStartHour(storeId)),
+        db.query(
+            `SELECT COALESCE(SUM(s.subtotal), 0) AS gross,
+                    COALESCE(SUM(s.discount), 0) AS discounts,
+                    COALESCE(SUM(s.total), 0) AS billed,
+                    COALESCE(SUM(${owedOnSaleSql('s')}), 0) AS owed
+               FROM sales s
+              WHERE s.store_id = $1 AND s."timestamp" >= $2 AND s."timestamp" < $3 AND ${NOT_CANCELLED}`, window),
+    ]);
     return {
-        net: num(r.net), gross: num(r.gross), discounts: num(r.discounts),
-        tax: num(r.tax), sales: Math.round(num(r.sales)), average: num(r.average),
+        net: bridge.netSales, gross: num(rung.gross), discounts: num(rung.discounts), refunds: bridge.refunds,
+        tax: bridge.tax, billed: num(rung.billed), owed: num(rung.owed), sales: bridge.orders, average: bridge.averageSale,
+        profit: bridge.profit,
     };
 };
-
-/** Profit for the window, from the ledger: the same figure as Reports and Books. */
-export const loadProfitWindow = async (storeId: string, from: Date, to: Date) =>
-    loadProfit(storeId, from.toISOString(), to.toISOString(), await getDayStartHour(storeId));
 
 /** What was taken, by tender. Cash, card and mobile money reconcile separately. */
 export const loadTenders = async (storeId: string, from: Date, to: Date) => {
@@ -349,24 +351,24 @@ export const loadInvoices = async (storeId: string): Promise<InvoiceRow[]> => {
  * They should agree, and where they do not that is itself worth reporting
  * rather than averaging away.
  */
-export const loadCustomerBalances = async (storeId: string, limit: number) => {
+export const loadCustomerBalances = async (storeId: string) => {
     const { rows } = await db.query(
         `SELECT c.id, c.name, c.phone, c.account_balance, c.store_credit, c.credit_limit,
                 COALESCE(owing.amount, 0) AS owing_on_sales,
                 COALESCE(owing.count, 0) AS open_sales
            FROM customers c
            LEFT JOIN LATERAL (
-                SELECT SUM(sa.total - sa.amount_paid) AS amount, COUNT(*) AS count
-                  FROM sales sa
-                 WHERE sa.customer_id = c.id AND sa.store_id = $1
-                   AND sa.fulfillment_status IS DISTINCT FROM 'cancelled'
-                   AND sa.total > sa.amount_paid
+                SELECT SUM(o.owed) AS amount, COUNT(*) AS count
+                  FROM (SELECT ${owedOnSaleSql('s')} AS owed
+                          FROM sales s
+                         WHERE s.customer_id = c.id AND s.store_id = $1 AND ${NOT_CANCELLED}
+                           AND s.total > s.amount_paid) o
+                 WHERE o.owed > 0
            ) owing ON TRUE
           WHERE c.store_id = $1
             AND (c.account_balance <> 0 OR COALESCE(owing.amount, 0) <> 0)
-          ORDER BY COALESCE(owing.amount, 0) DESC, c.id
-          LIMIT $2`,
-        [storeId, limit],
+          ORDER BY COALESCE(owing.amount, 0) DESC, c.id`,
+        [storeId],
     );
     return rows.map((r: any) => ({
         id: String(r.id), name: String(r.name ?? ''), phone: r.phone ?? null,
@@ -376,17 +378,29 @@ export const loadCustomerBalances = async (storeId: string, limit: number) => {
     }));
 };
 
+/** What customers owe in all, and how many owe: the dashboard's figure and the books check's. */
+export const loadCustomersOwe = async (storeId: string) => {
+    const { rows: [r] } = await db.query(CUSTOMERS_OWE_SQL, [storeId]);
+    return { owed: round2(num(r.owed)), customers: num(r.customers) };
+};
+
+/** The stock on hand: units, and what it is worth at cost, by the rule the books keep to. */
+export const loadStockWorth = async (storeId: string) => {
+    const { rows: [r] } = await db.query(
+        `SELECT ${stockUnitsSql()} AS units, ${stockValueSql()} AS value FROM products WHERE store_id = $1`, [storeId]);
+    return { units: num(r.units), value: round2(num(r.value)) };
+};
+
 /* -------------------------------- expenses ------------------------------- */
 
-export const loadExpenses = async (storeId: string, from: Date, to: Date, limit: number) => {
+export const loadExpenses = async (storeId: string, from: Date, to: Date) => {
     const { rows } = await db.query(
         `SELECT expense_account_name AS account, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
            FROM expenses
           WHERE store_id = $1 AND date >= $2::date AND date < $3::date
           GROUP BY expense_account_name
-          ORDER BY total DESC, account
-          LIMIT $4`,
-        [storeId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), limit],
+          ORDER BY total DESC, account`,
+        [storeId, localDateOf(from), localDateOf(to)],
     );
     return rows.map((r: any) => ({ account: String(r.account ?? ''), total: num(r.total), count: Math.round(num(r.count)) }));
 };

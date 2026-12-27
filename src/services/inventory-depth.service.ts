@@ -20,12 +20,12 @@
  * apps all show the date with no change of their own.
  */
 import db from '../db_client';
+import { round2 as r2 } from '../utils/money';
 import { generateId } from '../utils/helpers';
 
 type Q = { query: (text: string, params?: any[]) => Promise<any> };
 
 const n = (v: any) => Number(v) || 0;
-const r2 = (v: number) => Math.round(v * 100) / 100;
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
 /** Refresh products.expiry_date from the open batches. */

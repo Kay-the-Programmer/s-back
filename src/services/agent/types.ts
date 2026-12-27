@@ -50,13 +50,6 @@ export type AgentDomain = 'inventory' | 'sales' | 'finance';
  */
 export type AgentEffect = 'observe' | 'change' | 'authorized' | 'handoff';
 
-export const EFFECT_ORDER: Record<AgentEffect, number> = {
-    observe: 0,
-    change: 1,
-    authorized: 2,
-    handoff: 3,
-};
-
 /** How loud a finding is. Ordered, and used to sort — never cosmetic. */
 export type Severity = 'critical' | 'warning' | 'info';
 
@@ -167,6 +160,8 @@ export interface AgentContext {
     policy: AgentPolicy;
     /** The instant the run is anchored to. Recorded, so a replay is exact. */
     asOf: Date;
+    /** Hour the shop's trading day starts (utils/dayStart). */
+    dayStartHour: number;
     currency: { symbol: string; code: string };
     /** A manager authorisation id, when one was supplied with a confirmation. */
     overrideId?: string | null;

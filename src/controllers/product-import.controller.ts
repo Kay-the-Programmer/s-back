@@ -43,14 +43,6 @@ interface RowOutcome {
     message?: string;
 }
 
-const num = (v: unknown): number | null => {
-    if (v === undefined || v === null) return null;
-    const s = String(v).trim().replace(/,/g, '');
-    if (s === '') return null;
-    const n = Number(s);
-    return Number.isFinite(n) ? n : null;
-};
-
 /**
  * A number out of a spreadsheet cell, with three outcomes rather than two.
  *

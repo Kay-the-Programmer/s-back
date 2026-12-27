@@ -66,6 +66,7 @@
  * until the pricing engine can charge both.
  */
 
+import { num } from '../../utils/money';
 import {
     BUCKET_BY_CODE, BUCKET_FOR_TAX_CLASS, CURRENCY, DEFAULT_PACKAGING,
     DEFAULT_TAX_TYPE, DEFAULT_UNIT, PAYMENT_TYPES, RECEIPT_TYPES, SALE_STATUS,
@@ -130,11 +131,6 @@ export type TaxRates = Record<string, number>;
 
 /** One unit = one ngwee. Every declared amount is a whole number of them. */
 const SCALE = 100;
-
-const num = (v: unknown): number => {
-    const n = typeof v === 'number' ? v : parseFloat(String(v ?? 0));
-    return Number.isFinite(n) ? n : 0;
-};
 
 /** Ngwee back to kwacha. Exact: these are whole ngwee by construction. */
 const money = (ngwee: number): number => Math.round(ngwee) / SCALE;

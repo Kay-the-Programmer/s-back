@@ -1,3 +1,4 @@
+import { round2 } from '../utils/money';
 import { toCamelCase } from '../utils/helpers';
 import { accountingService } from './accounting.service';
 import { voidPointsForSale } from './loyalty.service';
@@ -72,7 +73,7 @@ export const cancelSaleInTx = async (
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
             transactionId, storeId, by.cashSessionId ?? null, undone.money, undone.storeCredit, undone.ar,
-            Math.round((undone.money + undone.storeCredit + undone.ar) * 100) / 100, undone.tax,
+            round2(undone.money + undone.storeCredit + undone.ar), undone.tax,
             JSON.stringify(undone.lines.filter((l: any) => l.quantity > 0).map((l: any) => ({ saleItemId: l.saleItemId, quantity: l.quantity }))),
             by.userId ?? null,
         ],

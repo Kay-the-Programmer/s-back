@@ -1,6 +1,8 @@
 import db from '../db_client';
+import { cents as r2 } from '../utils/money';
 import { sqlTradingDay } from '../utils/businessTime';
 import { getDayStartHour } from '../utils/dayStart';
+import { LINE_REVENUE, NOT_CANCELLED } from '../utils/revenue';
 import { accountingService, accountForCategory, booksLockedUntil } from './accounting.service';
 import { sqlEntryTime } from './profit.service';
 import { kindOf, rulesFor } from './itemKind';
@@ -20,8 +22,6 @@ import { kindOf, rulesFor } from './itemKind';
 
 type Client = { query: (sql: string, params?: any[]) => Promise<any> };
 
-const r2 = (n: number) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
-
 export class PastCostError extends Error {
     constructor(public status: number, message: string) { super(message); }
 }
@@ -31,7 +31,7 @@ export interface PastCostGroup {
     cost: number;
     units: number;
     sales: number;
-    /** What the units sold for, after discounts. */
+    /** What the units sold for: after discounts, without tax, as every report counts it. */
     revenue: number;
     from: string;
     to: string;
@@ -42,7 +42,7 @@ const OPEN_LINES = `
       FROM sale_items si
       JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
      WHERE si.store_id = $1 AND si.product_id = $2
-       AND s.fulfillment_status IS DISTINCT FROM 'cancelled'
+       AND ${NOT_CANCELLED}
        AND ($3::date IS NULL OR (s.timestamp AT TIME ZONE 'UTC')::date > $3::date)`;
 
 export const loadPastCosts = async (productId: string, storeId: string) => {
@@ -61,7 +61,7 @@ export const loadPastCosts = async (productId: string, storeId: string) => {
     const lock = await booksLockedUntil(storeId);
     const rows = (await db.query(
         `SELECT COALESCE(si.cost_at_sale, 0) AS cost, SUM(si.quantity) AS units, COUNT(DISTINCT si.sale_id)::int AS sales,
-                SUM(si.price_at_sale * si.quantity * COALESCE(1 - COALESCE(s.discount, 0) / NULLIF(s.subtotal, 0), 1)) AS revenue,
+                SUM(${LINE_REVENUE}) AS revenue,
                 MIN(s.timestamp) AS first, MAX(s.timestamp) AS last
          ${OPEN_LINES} AND COALESCE(si.cost_at_sale, 0) <> $4::numeric
          GROUP BY 1 ORDER BY SUM(si.quantity) DESC`,
@@ -75,7 +75,7 @@ export const loadPastCosts = async (productId: string, storeId: string) => {
         base.closedSales = (await db.query(
             `SELECT COUNT(DISTINCT si.sale_id)::int AS c
                FROM sale_items si JOIN sales s ON s.transaction_id = si.sale_id AND s.store_id = si.store_id
-              WHERE si.store_id = $1 AND si.product_id = $2 AND s.fulfillment_status IS DISTINCT FROM 'cancelled'
+              WHERE si.store_id = $1 AND si.product_id = $2 AND ${NOT_CANCELLED}
                 AND (s.timestamp AT TIME ZONE 'UTC')::date <= $3::date AND COALESCE(si.cost_at_sale, 0) <> $4::numeric`,
             [storeId, productId, lock, currentCost],
         )).rows[0].c;

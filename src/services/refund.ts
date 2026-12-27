@@ -17,6 +17,7 @@
  * The last return on a sale takes exactly what is left, so cents of rounding
  * never strand on, or overrun, a sale.
  */
+import { num, round2 } from '../utils/money';
 import { computeTax, toTaxClass, TaxClass } from './tax';
 
 export interface SoldLine {
@@ -91,8 +92,6 @@ export interface RefundResult {
     net: number;
 }
 
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
-const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 
 /** The standard rate the sale was charged at, else the store's current one. */
 export const rateOfSale = (sale: SaleFigures, storeRatePct: number): number => {
@@ -155,4 +154,16 @@ export const computeRefund = (
         amount = refundable;
     }
     return { amount, tax, net: round2(amount - tax) };
+};
+
+/**
+ * How a refund goes back. A sale partly paid with store credit returns that
+ * share to store credit; the rest is what is handed over, taken off what they
+ * owe, or spent on an exchange. `creditBack` is what earlier returns on the
+ * sale already put back.
+ */
+export const splitRefund = (amount: number, saleTotal: number, storeCreditUsed: number, creditBack: number) => {
+    const left = Math.max(0, round2(storeCreditUsed - creditBack));
+    const storeCredit = Math.min(left, saleTotal > 0 ? round2(amount * storeCreditUsed / saleTotal) : 0);
+    return { storeCredit, handBack: round2(amount - storeCredit) };
 };

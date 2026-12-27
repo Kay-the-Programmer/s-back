@@ -25,6 +25,7 @@
  * two tills that both tap Pay on Table 4 cannot both charge it: the second gets
  * a 409 instead of a duplicate sale.
  */
+import { round2 } from '../utils/money';
 import express from 'express';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
@@ -80,7 +81,7 @@ const presentTab = (row: any) => {
         ...toCamelCase({ ...row, items: undefined }),
         items,
         itemCount: Math.round(itemCount * 1000) / 1000,
-        subtotal: Math.round(subtotal * 100) / 100,
+        subtotal: round2(subtotal),
     };
 };
 
@@ -356,11 +357,11 @@ export const updateTabItem = async (req: express.Request, res: express.Response)
             // always written down, and past the shop's refund limit, added up
             // over the bill, it takes a manager. A slip corrected straight away
             // by the person who made it is only written down.
-            const value = Math.round(fewer * Number(line.price) * 100) / 100;
+            const value = round2(fewer * Number(line.price));
             const slip = line.just_added && line.added_by === req.user?.id;
             let approvedBy: string | null = null;
             if (!canSelfAuthorize(req.user?.role) && !slip) {
-                const total = Math.round((Number(bill.removed_unapproved) + value) * 100) / 100;
+                const total = round2(Number(bill.removed_unapproved) + value);
                 if (value > 0 && requiresOverride('refund', total, await loadThresholds(storeId))) {
                     try {
                         approvedBy = (await consumeOverride({ overrideId: req.body?.overrideId, storeId, action: 'refund', amount: value })).authorizedBy;
