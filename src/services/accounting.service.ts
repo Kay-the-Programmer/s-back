@@ -355,7 +355,9 @@ const addJournalEntry = async (entry: Omit<JournalEntry, 'id'>, storeId: string,
     // Balances move by what the lines store (whole cents). The accounts are
     // locked first, in id order: two postings that touch the same accounts in
     // a different order would otherwise each hold what the other needs.
-    await dbClient.query('SELECT id FROM accounts WHERE store_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE', [storeId, accountIds]);
+    // NO KEY, because the lines just saved hold a share of these same rows:
+    // a full FOR UPDATE waits on every other sale doing the same, and deadlocks.
+    await dbClient.query('SELECT id FROM accounts WHERE store_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR NO KEY UPDATE', [storeId, accountIds]);
     await dbClient.query(
         `UPDATE accounts a SET balance = a.balance + CASE WHEN a.is_debit_normal THEN v.net ELSE -v.net END
            FROM (SELECT account_id, SUM(CASE WHEN type = 'debit' THEN ROUND(amount, 2) ELSE -ROUND(amount, 2) END) AS net
