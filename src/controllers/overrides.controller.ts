@@ -1,6 +1,6 @@
 import { round2 } from '../utils/money';
 import express from 'express';
-import bcrypt from 'bcryptjs';
+import { hashPassword, passwordMatches } from '../utils/passwordHash';
 import db from '../db_client';
 import { auditService } from '../services/audit.service';
 import { roleHasPermission, Role } from '../auth/rbac';
@@ -106,7 +106,7 @@ export const setManagerPin = async (req: express.Request, res: express.Response)
         if (!password) return res.status(400).json({ message: 'Confirm your password.' });
 
         const { rows } = await db.query('SELECT password_hash FROM users WHERE id = $1', [req.user?.id]);
-        if (!rows.length || !bcrypt.compareSync(password, rows[0].password_hash)) {
+        if (!rows.length || !rows[0].password_hash || !(await passwordMatches(password, rows[0].password_hash))) {
             return res.status(403).json({ message: 'That password is not right.' });
         }
 
@@ -131,7 +131,7 @@ export const setManagerPin = async (req: express.Request, res: express.Response)
 
         await db.query(
             'UPDATE users SET manager_pin_hash = $1 WHERE id = $2',
-            [bcrypt.hashSync(pin, 10), req.user?.id],
+            [await hashPassword(pin), req.user?.id],
         );
         await auditService.log(req.user!, 'Manager PIN Set', 'Approval PIN was set or changed.');
         return res.json({ hasPin: true });

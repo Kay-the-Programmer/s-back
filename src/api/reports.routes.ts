@@ -2,6 +2,7 @@ import express from 'express';
 import { getDashboardData, getDailySalesWithProducts, getProductSales, getPersonalUseAdjustments } from '../controllers/reports.controller';
 import { protect, canManageInventory, canPerformSales } from '../middleware/auth.middleware';
 import { requirePermission, requireAnyPermission } from '../auth/rbac';
+import { heavyReport } from '../db_client';
 import { getScorecard, getByCashier } from '../controllers/scorecard.controller';
 // No entitlement gate here on purpose. Product sales and personal-use
 // adjustments used to sit behind the `advanced_reports` add-on; they are how a
@@ -31,7 +32,7 @@ const router = express.Router();
  *       200:
  *         description: Dashboard data including sales, revenue, and inventory stats
  */
-router.get('/dashboard', protect, canManageInventory, getDashboardData);
+router.get('/dashboard', protect, canManageInventory, heavyReport, getDashboardData);
 
 /**
  * @openapi
@@ -51,7 +52,7 @@ router.get('/dashboard', protect, canManageInventory, getDashboardData);
  *       200:
  *         description: Daily sales data
  */
-router.get('/daily-sales', protect, canPerformSales, getDailySalesWithProducts);
+router.get('/daily-sales', protect, canPerformSales, heavyReport, getDailySalesWithProducts);
 
 /**
  * @openapi
@@ -86,7 +87,7 @@ router.get('/daily-sales', protect, canPerformSales, getDailySalesWithProducts);
  *       200:
  *         description: Per-product units sold, revenue, cost and profit
  */
-router.get('/product-sales', protect, canPerformSales, getProductSales);
+router.get('/product-sales', protect, canPerformSales, heavyReport, getProductSales);
 
 /**
  * @openapi
@@ -100,7 +101,7 @@ router.get('/product-sales', protect, canPerformSales, getProductSales);
  *       200:
  *         description: Personal use adjustment records
  */
-router.get('/personal-use', protect, canManageInventory, getPersonalUseAdjustments);
+router.get('/personal-use', protect, canManageInventory, heavyReport, getPersonalUseAdjustments);
 
 /**
  * @openapi
@@ -134,6 +135,7 @@ router.get(
     '/scorecard',
     protect,
     requireAnyPermission('reports:sales', 'reports:dashboard'),
+    heavyReport,
     getScorecard,
 );
 
@@ -166,6 +168,7 @@ router.get(
     '/by-cashier',
     protect,
     requirePermission('reports:dashboard'),
+    heavyReport,
     getByCashier,
 );
 

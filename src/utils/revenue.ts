@@ -55,10 +55,11 @@ export const SALE_NET_OF_REFUNDS = (refundedNetExpr: string) =>
  * `price_at_sale` is the shelf price (K116) while `subtotal` is ex-tax (K100),
  * so taking only the discount off reported the VAT as income. The ledger
  * shares revenue out the same way (accounting.service, discountRatio).
+ *
+ * `sales.cart_value` is what the lines add up to, kept by a trigger on
+ * sale_items (migration 0018).
  */
-export const LINE_SHARE = `COALESCE((s.subtotal - COALESCE(s.discount, 0)) / NULLIF((
-    SELECT SUM(cart.price_at_sale * cart.quantity) FROM sale_items cart
-     WHERE cart.store_id = s.store_id AND cart.sale_id = s.transaction_id), 0), 1)`;
+export const LINE_SHARE = `COALESCE((s.subtotal - COALESCE(s.discount, 0)) / NULLIF(s.cart_value, 0), 1)`;
 
 /**
  * Line-level revenue — the per-product and per-category figure. Carries the

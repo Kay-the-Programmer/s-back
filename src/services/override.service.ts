@@ -1,4 +1,4 @@
-import bcrypt from 'bcryptjs';
+import { matchesEach } from '../utils/passwordHash';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
 import { roleHasPermission, Role } from '../auth/rbac';
@@ -61,15 +61,11 @@ export const managerForPin = async (
                  OR u.id = (SELECT owner_id FROM stores WHERE id = $1))`,
         [storeId],
     );
-    for (const row of rows) {
-        if (!roleHasPermission(row.role as Role, 'override:authorize')) continue;
-        // Every candidate is compared even after a match would have been found,
-        // so the time taken does not reveal how many managers a store has.
-        if (bcrypt.compareSync(pin, row.manager_pin_hash)) {
-            return { id: String(row.id), name: String(row.name) };
-        }
-    }
-    return null;
+    const managers = rows.filter((row: any) => roleHasPermission(row.role as Role, 'override:authorize'));
+    // Every manager is compared, so the time taken does not say which one matched.
+    const matched = await matchesEach(pin, managers.map((row: any) => row.manager_pin_hash));
+    const manager = managers[matched.indexOf(true)];
+    return manager ? { id: String(manager.id), name: String(manager.name) } : null;
 };
 
 /** Whether anybody could approve anything here. A new shop starts with limits but no PIN. */

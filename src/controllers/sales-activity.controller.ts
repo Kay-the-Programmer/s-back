@@ -4,6 +4,7 @@ import db from '../db_client';
 import { roleHasPermission, Role } from '../auth/rbac';
 import { afterInclusive } from '../services/profit.service';
 import { REFUNDS_OF_SALE, SALE_AMOUNTS } from '../services/receivables';
+import { matchingRefunds, matchingSales } from '../services/sale-search';
 import { loadSalesBridge } from '../services/sales-bridge.service';
 import { getDayStartHour } from '../utils/dayStart';
 import { toCamelCase } from '../utils/helpers';
@@ -46,14 +47,8 @@ export const getSalesActivity = async (req: express.Request, res: express.Respon
         let matchRefund = '';
         if (search) {
             params.push(`%${search}%`);
-            const who = `s.transaction_id ILIKE $4 OR s.customer_details->>'name' ILIKE $4
-                OR EXISTS (SELECT 1 FROM customers c WHERE c.id = s.customer_id AND c.store_id = s.store_id AND c.name ILIKE $4)`;
-            match = `AND (${who} OR EXISTS (
-                SELECT 1 FROM sale_items i JOIN products p ON p.id = i.product_id AND p.store_id = i.store_id
-                 WHERE i.sale_id = s.transaction_id AND i.store_id = s.store_id
-                   AND (p.name ILIKE $4 OR p.sku ILIKE $4 OR p.barcode ILIKE $4)))`;
-            matchRefund = `AND (${who} OR r.id ILIKE $4 OR EXISTS (
-                SELECT 1 FROM return_items i WHERE i.return_id = r.id AND i.store_id = r.store_id AND i.product_name ILIKE $4))`;
+            match = `AND s.transaction_id IN (${matchingSales('$4')})`;
+            matchRefund = `AND r.id IN (${matchingRefunds('$4')})`;
         }
         const parts = [
             show !== 'refunds' && `SELECT 'sale' AS kind, s.transaction_id AS id, s.transaction_id AS sale_id, s.timestamp AS at

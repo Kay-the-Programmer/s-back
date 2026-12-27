@@ -1,4 +1,5 @@
 import express from 'express';
+import { heavyReport } from '../db_client';
 import { revalidate } from '../services/list-versions.service';
 import {
     getAccounts, createAccount, updateAccount, deleteAccount, adjustAccountBalance,
@@ -34,11 +35,11 @@ router.use(protect, adminOnly);
 const books = requireModule(MODULES.BOOKS);
 
 // Reports from the whole ledger (books.controller).
-router.get('/statements', books, getStatements);
-router.get('/tax-report', books, getTaxReport);
+router.get('/statements', books, heavyReport, getStatements);
+router.get('/tax-report', books, heavyReport, getTaxReport);
 router.get('/journal', books, getJournalPage);
-router.get('/takings', books, getTakings);
-router.get('/health', books, getBooksHealth);
+router.get('/takings', books, heavyReport, getTakings);
+router.get('/health', books, heavyReport, getBooksHealth);
 router.get('/lock', books, getBooksLock);
 router.put('/lock', books, setBooksLock);
 
@@ -54,7 +55,7 @@ router.put('/lock', books, setBooksLock);
  *       200:
  *         description: Financial summary
  */
-router.get('/summary', getFinancialOverview);
+router.get('/summary', heavyReport, getFinancialOverview);
 
 /**
  * @openapi
@@ -143,7 +144,7 @@ router.post('/accounts/:id/adjust', books, adjustAccountBalance);
  *       - bearerAuth: []
  */
 router.route('/journal-entries')
-    .get(revalidate('journalEntries'), getJournalEntries)
+    .get(revalidate('journalEntries'), heavyReport, getJournalEntries)
     .post(books, createManualJournalEntry);
 
 /**

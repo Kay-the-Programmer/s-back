@@ -194,6 +194,30 @@ const payableCauses = async (storeId: string, money: Money): Promise<HealthCause
 };
 
 /**
+ * Which of these products no entry in the books names either, dearest first and
+ * no more than the list shows.
+ *
+ * Stock adjustments posted before entries carried the product's id only name it
+ * in their description. Comparing every product with every entry took 8 s on
+ * 10,000 sales, so sales (which name the customer, never the goods) are left
+ * out, and the search stops once the list is full.
+ */
+const neverPosted = async (storeId: string, products: { id: string; name: string; value: number }[]): Promise<Set<string>> => {
+    if (!products.length) return new Set();
+    const { rows } = await db.query(
+        `WITH said AS MATERIALIZED (
+            SELECT DISTINCT lower(description) AS words FROM journal_entries WHERE store_id = $1 AND source_type <> 'sale'
+         )
+         SELECT p.id FROM unnest($2::text[], $3::text[], $4::numeric[]) AS p(id, name, value)
+          WHERE NOT EXISTS (SELECT 1 FROM said WHERE position(lower(p.name) IN said.words) > 0)
+          ORDER BY p.value DESC, p.id
+          LIMIT ${LIMIT}`,
+        [storeId, products.map(p => p.id), products.map(p => p.name), products.map(p => p.value)],
+    );
+    return new Set(rows.map((r: any) => r.id));
+};
+
+/**
  * Stock: the ways the books and the shelf drift apart, each found in the data.
  *   - stock that never went through the books (added before costs were set,
  *     typed in, or imported without opening stock being posted);
@@ -208,7 +232,7 @@ const stockCauses = async (storeId: string, fmt: Money): Promise<HealthCause[]> 
         `SELECT p.id, p.name, p.stock, p.cost_price,
                 ROUND((p.stock * COALESCE(p.cost_price, 0))::numeric, 2) AS value,
                 EXISTS (SELECT 1 FROM purchase_order_items pi WHERE pi.product_id = p.id AND pi.store_id = $1 AND COALESCE(pi.received_quantity, 0) > 0) AS received,
-                EXISTS (SELECT 1 FROM journal_entries je WHERE je.store_id = $1 AND (je.source_id = p.id OR je.description ILIKE '%' || p.name || '%')) AS posted,
+                p.id IN (SELECT je.source_id FROM journal_entries je WHERE je.store_id = $1 AND je.source_id IS NOT NULL) AS posted,
                 (SELECT pi.cost_price FROM purchase_order_items pi JOIN purchase_orders po ON po.id = pi.po_id
                   WHERE pi.product_id = p.id AND pi.store_id = $1 AND COALESCE(pi.received_quantity, 0) > 0
                   ORDER BY po.created_at DESC NULLS LAST LIMIT 1) AS last_cost
@@ -217,6 +241,8 @@ const stockCauses = async (storeId: string, fmt: Money): Promise<HealthCause[]> 
         [storeId],
     )).rows;
     const money = (n: unknown) => fmt(r2(n));
+    const unposted = await neverPosted(storeId, rows.filter((p: any) =>
+        Number(p.stock) > 0 && Number(p.cost_price) > 0 && !p.received && !p.posted));
     const found: (HealthCause & { weight: number })[] = [];
     for (const p of rows) {
         const stock = Number(p.stock);
@@ -225,7 +251,7 @@ const stockCauses = async (storeId: string, fmt: Money): Promise<HealthCause[]> 
             found.push({ title: p.name, detail: `Stock is ${stock}: more was sold than was ever recorded coming in, so the records subtract ${money(-p.value)}. Count it and correct the stock.`, amount: r2(p.value), href: productHref(p.id), weight: Math.abs(Number(p.value)) });
         } else if (cost <= 0) {
             found.push({ title: p.name, detail: `${stock} on hand with no cost price, so it is valued at nothing. Set its cost.`, amount: null, href: productHref(p.id), weight: 0 });
-        } else if (!p.received && !p.posted) {
+        } else if (unposted.has(p.id)) {
             found.push({ title: p.name, detail: `${stock} on hand worth ${money(p.value)}, but no delivery or stock adjustment for it ever reached the books (typed in, imported, or added before its cost was set). Post it as opening stock or do a stock take.`, amount: -r2(p.value), href: productHref(p.id), weight: Number(p.value) });
         } else if (p.last_cost != null && Math.abs(Number(p.last_cost) - cost) >= 0.01) {
             const diff = r2((cost - Number(p.last_cost)) * stock);

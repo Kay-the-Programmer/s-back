@@ -356,7 +356,7 @@ const shutdown = (signal: string) => {
   shuttingDown = true;
   console.log(`[server] ${signal} received — draining connections…`);
   httpServer.close(() => {
-    db._pool.end()
+    Promise.all([db._pool.end(), db._reportPool.end()])
       .catch((err: unknown) => console.error('[server] pool close error:', err))
       .finally(() => {
         console.log('[server] shutdown complete');

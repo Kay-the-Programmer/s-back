@@ -272,13 +272,15 @@ export const getJournalEntries = async (req: express.Request, res: express.Respo
         const storeId = (req as any).tenant?.storeId;
         if (!storeId) return res.status(400).json({ message: 'No active store selected.' });
         const result = await db.query(`
-            SELECT je.*, COALESCE(json_agg(jel.*) FILTER (WHERE jel.id IS NOT NULL), '[]') as lines
-            FROM journal_entries je
-            LEFT JOIN journal_entry_lines jel ON je.id = jel.journal_entry_id AND jel.store_id = $1
-            WHERE je.store_id = $1
-            GROUP BY je.id, je.date
-            ORDER BY je.date DESC
-            LIMIT 1000
+            -- The newest entries first, then their lines alone. Gathering lines
+            -- before the LIMIT read the shop's whole ledger to show its top.
+            WITH newest AS MATERIALIZED (
+                SELECT * FROM journal_entries WHERE store_id = $1 ORDER BY date DESC, id DESC LIMIT 1000
+            )
+            SELECT je.*, (SELECT COALESCE(json_agg(jel.* ORDER BY jel.id), '[]') FROM journal_entry_lines jel
+                           WHERE jel.store_id = $1 AND jel.journal_entry_id = je.id) AS lines
+              FROM newest je
+             ORDER BY je.date DESC, je.id DESC
         `, [storeId]);
         res.status(200).json(toCamelCase(result.rows));
     } catch (error) {

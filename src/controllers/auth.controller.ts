@@ -1,6 +1,6 @@
 import { soldByToken } from '../services/sold-by';
 import jwt from 'jsonwebtoken';
-import bcrypt from 'bcryptjs';
+import { hashPassword, passwordMatches } from '../utils/passwordHash';
 import db from '../db_client';
 import { generateId, toCamelCase } from '../utils/helpers';
 import express from 'express';
@@ -68,7 +68,7 @@ export const loginUser = async (req: express.Request, res: express.Response) => 
         `, [normEmail]);
         const user = result.rows[0];
 
-        if (user && user.password_hash && (await bcrypt.compare(String(password), user.password_hash))) {
+        if (user && user.password_hash && (await passwordMatches(String(password), user.password_hash))) {
             // Hard gate: an unverified account cannot obtain a session. We issue no
             // token and instead re-send a fresh OTP so the user can verify. The
             // seeded superadmin is exempt (see the protect-middleware rationale).
@@ -143,8 +143,7 @@ export const registerUser = async (req: express.Request, res: express.Response) 
             return res.status(409).json({ message: 'User already exists' });
         }
 
-        const salt = await bcrypt.genSalt(10);
-        const password_hash = await bcrypt.hash(String(password), salt);
+        const password_hash = await hashPassword(String(password));
         const id = generateId('user');
         const role = 'staff'; // Default role
 
@@ -207,8 +206,7 @@ export const registerCustomer = async (req: express.Request, res: express.Respon
             return res.status(409).json({ message: 'User already exists' });
         }
 
-        const salt = await bcrypt.genSalt(10);
-        const password_hash = await bcrypt.hash(String(password), salt);
+        const password_hash = await hashPassword(String(password));
         const id = generateId('user');
         const role = 'customer'; // Set role to customer
 
@@ -265,8 +263,7 @@ export const registerSupplier = async (req: express.Request, res: express.Respon
             return res.status(409).json({ message: 'User already exists' });
         }
 
-        const salt = await bcrypt.genSalt(10);
-        const password_hash = await bcrypt.hash(String(password), salt);
+        const password_hash = await hashPassword(String(password));
         const id = generateId('user');
         const role = 'supplier';
 
@@ -466,8 +463,7 @@ export const resetPassword = async (req: express.Request, res: express.Response)
         }
 
         const user = result.rows[0];
-        const salt = await bcrypt.genSalt(10);
-        const password_hash = await bcrypt.hash(newPassword, salt);
+        const password_hash = await hashPassword(newPassword);
 
         // A reset is the recovery path for an account the owner may have lost
         // control of, so every session already out there has to die with the
@@ -506,12 +502,11 @@ export const changePassword = async (req: express.Request, res: express.Response
         const result = await db.query('SELECT password_hash FROM users WHERE id = $1', [userId]);
         const user = result.rows[0];
 
-        if (!user || !(await bcrypt.compare(currentPassword, user.password_hash))) {
+        if (!user || !(await passwordMatches(currentPassword, user.password_hash))) {
             return res.status(401).json({ message: 'Invalid current password.' });
         }
 
-        const salt = await bcrypt.genSalt(10);
-        const new_password_hash = await bcrypt.hash(newPassword, salt);
+        const new_password_hash = await hashPassword(newPassword);
 
         // Changing a password signs out everywhere else — the point of the
         // change is usually that somebody else may have had it. The caller is
@@ -613,8 +608,7 @@ export const googleLogin = async (req: express.Request, res: express.Response) =
             // can sign in with password auth as this user. Math.random() gave
             // ~41 bits from a recoverable PRNG stream; this gives 256 bits.
             const randomPassword = crypto.randomBytes(32).toString('hex');
-            const salt = await bcrypt.genSalt(10);
-            const password_hash = await bcrypt.hash(randomPassword, salt);
+            const password_hash = await hashPassword(randomPassword);
 
             let role = 'customer';
             if (requestedRole === 'business') {

@@ -1,4 +1,5 @@
 import express from 'express';
+import { heavyReport } from '../db_client';
 import {
     getReorderPoints, applyReorderPoints, getStockHealth, getPriceSuggestions, applyPrices,
     lookupBarcode, getDaySummary, getPriceForCost,
@@ -12,10 +13,10 @@ import { protect, canManageInventory, adminOnly } from '../middleware/auth.middl
 const router = express.Router();
 router.use(protect);
 
-router.get('/reorder-points', canManageInventory, getReorderPoints);
+router.get('/reorder-points', canManageInventory, heavyReport, getReorderPoints);
 router.post('/reorder-points/apply', canManageInventory, applyReorderPoints);
-router.get('/stock-health', canManageInventory, getStockHealth);
-router.get('/prices', canManageInventory, getPriceSuggestions);
+router.get('/stock-health', canManageInventory, heavyReport, getStockHealth);
+router.get('/prices', canManageInventory, heavyReport, getPriceSuggestions);
 router.post('/prices/apply', canManageInventory, applyPrices);
 router.get('/barcode/:code', canManageInventory, lookupBarcode);
 router.get('/price-for-cost', canManageInventory, getPriceForCost);

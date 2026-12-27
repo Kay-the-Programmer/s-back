@@ -1,6 +1,6 @@
 import { soldByToken } from '../services/sold-by';
 import express from 'express';
-import bcrypt from 'bcryptjs';
+import { hashPassword, matchesEach, passwordMatches } from '../utils/passwordHash';
 import db from '../db_client';
 import { toCamelCase } from '../utils/helpers';
 import { generateToken } from './auth.controller';
@@ -53,12 +53,11 @@ export const setTillPin = async (req: express.Request, res: express.Response) =>
         return res.status(400).json({ message: 'Choose a PIN that is not a run or a repeat, like 1234 or 0000.' });
     }
     // Two people with one PIN would make the switch ambiguous.
-    for (const row of await staffOf(storeId)) {
-        if (row.id !== userId && bcrypt.compareSync(pin, row.till_pin_hash)) {
-            return res.status(409).json({ message: 'Someone in this shop already uses that PIN. Pick another.' });
-        }
+    const others = (await staffOf(storeId)).filter(row => row.id !== userId);
+    if ((await matchesEach(pin, others.map(row => row.till_pin_hash))).includes(true)) {
+        return res.status(409).json({ message: 'Someone in this shop already uses that PIN. Pick another.' });
     }
-    await db.query('UPDATE users SET till_pin_hash = $1 WHERE id = $2', [bcrypt.hashSync(pin, 10), userId]);
+    await db.query('UPDATE users SET till_pin_hash = $1 WHERE id = $2', [await hashPassword(pin), userId]);
     invalidateUserCache(userId);
     return res.json({ hasTillPin: true });
 };
@@ -92,6 +91,7 @@ const miss = ({ key, window }: Limit) => {
     if (!t || t.until < now) tries.set(key, { n: 1, until: now + window });
     else t.n += 1;
 };
+const takeBack = ({ key }: Limit) => { const t = tries.get(key); if (t && t.n > 0) t.n -= 1; };
 
 /** POST /auth/till-switch { pin } — hand this till to the staff member with that PIN. */
 export const switchCashier = async (req: express.Request, res: express.Response) => {
@@ -104,26 +104,28 @@ export const switchCashier = async (req: express.Request, res: express.Response)
     const pin = String(req.body?.pin ?? '');
     if (!PIN_RE.test(pin)) return res.status(400).json({ message: 'Enter a 4 to 6 digit PIN.' });
 
-    let match: any = null;
-    for (const row of await staffOf(storeId)) {
-        // Compare every candidate so timing doesn't reveal the staff count.
-        if (bcrypt.compareSync(pin, row.till_pin_hash) && !match) match = row;
-    }
+    // Counted as wrong before it is checked, and taken back if it was right:
+    // guesses sent all at once would otherwise all pass the limit above
+    // before the first of them had been counted.
+    limits.forEach(miss);
+    const staff = await staffOf(storeId);
+    const matched = await matchesEach(pin, staff.map(row => row.till_pin_hash));
+    const match: any = staff[matched.indexOf(true)];
     if (!match || !STAFF_ROLES.includes(String(match.role))) {
-        limits.forEach(miss);
         return res.status(401).json({ message: 'That PIN doesn’t match anyone in this shop.' });
     }
     if (match.role === 'admin' && !['admin', 'superadmin'].includes(String(req.user.role))) {
         const password = String(req.body?.password ?? '');
         if (!password) {
+            limits.forEach(takeBack);
             return res.status(403).json({ message: `${match.name} is an admin. Enter their password as well.`, code: 'PASSWORD_REQUIRED' });
         }
-        if (!match.password_hash || !bcrypt.compareSync(password, match.password_hash)) {
-            limits.forEach(miss);
+        if (!match.password_hash || !(await passwordMatches(password, match.password_hash))) {
             return res.status(403).json({ message: 'That password is not right.', code: 'PASSWORD_REQUIRED' });
         }
     }
 
+    limits.forEach(takeBack);
     const token = generateToken(match.id, match.token_version);
     setSessionCookies(res, token);
     auditService.log(req.user as any, 'Till handed over', `${req.user.name || req.user.id} → ${match.name}`);

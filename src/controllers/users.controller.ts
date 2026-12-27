@@ -7,7 +7,7 @@ import { revokeUserSessions } from '../services/session.service';
 import SocketService from '../services/socket.service';
 import { sendEmail } from '../services/email.service';
 import { limitsForStore, withinLimit, describeLimit } from '../services/plan-limits';
-import bcrypt from 'bcryptjs';
+import { hashPassword } from '../utils/passwordHash';
 
 // Helper: determine if requester is superadmin
 function isSuperAdmin(req: express.Request): boolean {
@@ -178,8 +178,7 @@ export const createUser = async (req: express.Request, res: express.Response) =>
             }
         }
 
-        const salt = await bcrypt.genSalt(10);
-        const password_hash = await bcrypt.hash(String(password), salt);
+        const password_hash = await hashPassword(String(password));
         const id = generateId('user');
         // For staff, verification is not needed, so set is_verified to true and no token
         const verificationToken = null;

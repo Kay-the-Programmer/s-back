@@ -12,6 +12,7 @@
  * answered with a 403 that would blank a whole strip.
  */
 import express from 'express';
+import { asReport } from '../db_client';
 import { protect } from '../middleware/auth.middleware';
 import { computeMetrics, METRICS, MetricScope } from '../services/metrics.service';
 import { Role } from '../auth/rbac';
@@ -30,7 +31,10 @@ router.get('/', protect, async (req, res) => {
         : undefined;
 
     try {
-        const result = await computeMetrics({
+        // Figures over a long stretch read as much as a report does.
+        const long = ['quarter', 'year', 'all'].includes(String(req.query.period))
+            || Date.parse(String(req.query.endDate)) - Date.parse(String(req.query.startDate)) > 45 * 86400_000;
+        const ask = () => computeMetrics({
             storeId,
             role: req.user?.role as Role,
             scope,
@@ -40,7 +44,7 @@ router.get('/', protect, async (req, res) => {
             endDate: req.query.endDate,
             withAttention: req.query.attention === '1' || req.query.attention === 'true',
         });
-        res.json(result);
+        res.json(await (long ? asReport(ask) : ask()));
     } catch (e: any) {
         console.error('[metrics] request failed:', e?.message);
         res.status(500).json({ message: 'Could not work out your figures. Try again in a moment.' });

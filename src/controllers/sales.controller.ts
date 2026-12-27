@@ -33,6 +33,7 @@ import { tellRanLow } from '../services/restock.service';
 import SocketService from '../services/socket.service';
 import { notCancelledFor, periodBounds } from '../utils/revenue';
 import { cancelSaleInTx, CancelRefusedError } from '../services/sale-cancel.service';
+import { matchingSales } from '../services/sale-search';
 import { addDays, dueDateFrom, owedOnSale, REFUNDS_OF_SALE, returnedOnAccount, SALE_AMOUNTS } from '../services/receivables';
 import { getSettings as getReminderSettings } from '../services/debt-reminder.service';
 import { localDateOf } from '../utils/businessTime';
@@ -48,12 +49,13 @@ export const getSales = async (req: express.Request, res: express.Response) => {
         return res.status(400).json({ message: 'No shop is selected. Pick one from My Shops and try again.' });
     }
 
-    let baseQuery = `
+    // `picked` is the page of sales being sent (see selectQuery).
+    const baseQuery = `
         FROM sales s
                  LEFT JOIN (
                      SELECT original_sale_id, ${REFUNDS_OF_SALE}
                      FROM returns 
-                     WHERE store_id = $1 
+                     WHERE store_id = $1 AND original_sale_id IN (SELECT transaction_id FROM picked)
                      GROUP BY original_sale_id
                  ) ret ON s.transaction_id = ret.original_sale_id
                  LEFT JOIN sale_items si ON s.transaction_id = si.sale_id AND si.store_id = s.store_id
@@ -91,28 +93,11 @@ export const getSales = async (req: express.Request, res: express.Response) => {
         params.push(paymentStatus);
         whereClauses.push(`s.payment_status = $${params.length}`);
     }
-    // Free-text search across the transaction id, the customer (linked record or
-    // the snapshot on the sale) and the PRODUCTS sold. Product/customer matching
-    // uses EXISTS rather than the joined aliases so the same clause is valid in
-    // the count query, which only selects FROM sales.
+    // Free-text search: receipt number, customer, or a product sold.
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
     if (search) {
         params.push(`%${search}%`);
-        const term = `$${params.length}`;
-        whereClauses.push(`(
-            s.transaction_id ILIKE ${term}
-            OR s.customer_details->>'name' ILIKE ${term}
-            OR EXISTS (
-                SELECT 1 FROM customers c2
-                WHERE c2.id = s.customer_id AND c2.store_id = s.store_id AND c2.name ILIKE ${term}
-            )
-            OR EXISTS (
-                SELECT 1 FROM sale_items si2
-                JOIN products p2 ON p2.id = si2.product_id AND p2.store_id = si2.store_id
-                WHERE si2.sale_id = s.transaction_id AND si2.store_id = s.store_id
-                  AND (p2.name ILIKE ${term} OR p2.sku ILIKE ${term} OR p2.barcode ILIKE ${term})
-            )
-        )`);
+        whereClauses.push(`s.transaction_id IN (${matchingSales(`$${params.length}`)})`);
     }
 
     const { fulfillmentStatus, channel } = req.query as { [key: string]: string };
@@ -125,11 +110,26 @@ export const getSales = async (req: express.Request, res: express.Response) => {
         whereClauses.push(`s.channel = $${params.length}`);
     }
 
-    if (whereClauses.length > 0) {
-        baseQuery += ' WHERE ' + whereClauses.join(' AND ');
-    }
+    const usePagination = !!limitNum && limitNum! > 0;
+    // Safety ceiling: without it this endpoint returned EVERY sale (with
+    // carts and payments) — an unbounded payload that grows forever. The
+    // newest 1000 sales cover all UI needs; period totals come from the
+    // aggregate endpoints (/reports/dashboard, /accounting/summary).
+    const rowLimit = usePagination
+        ? `LIMIT ${limitNum} OFFSET ${(Math.max(1, pageNum || 1) - 1) * limitNum!}`
+        : 'LIMIT 1000';
 
-    let selectQuery = `
+    // Choose the sales first, then gather items and payments for those alone.
+    // With the LIMIT on the outer query, a page of 50 built the cart of every
+    // sale the shop ever made and threw the rest away.
+    const selectQuery = `
+        WITH picked AS (
+            SELECT s.transaction_id
+              FROM sales s
+             WHERE ${whereClauses.join(' AND ')}
+             ORDER BY s.timestamp DESC, s.transaction_id
+             ${rowLimit}
+        )
         SELECT s.*,
                -- Who the sale is billed to. A POS sale stores only customer_id
                -- (the customer_details snapshot is written by the online shop),
@@ -140,11 +140,10 @@ export const getSales = async (req: express.Request, res: express.Response) => {
                COALESCE(json_agg(DISTINCT jsonb_build_object('productId', si.product_id, 'name', p.name, 'price', si.price_at_sale, 'quantity', si.quantity, 'stock', p.stock, 'costPrice', si.cost_at_sale, 'returnedQuantity', si.returned_quantity, 'taxClass', si.tax_class, 'soldAs', si.sold_as)) FILTER (WHERE si.id IS NOT NULL), '[]') as cart,
                COALESCE(json_agg(DISTINCT pay.*) FILTER (WHERE pay.id IS NOT NULL), '[]') as payments
         ${baseQuery}
-        GROUP BY s.transaction_id, ret.total_refunded, ret.on_account, cust.name
-        ORDER BY s.timestamp DESC, s.transaction_id
+         WHERE s.store_id = $1 AND s.transaction_id IN (SELECT transaction_id FROM picked)
+         GROUP BY s.transaction_id, ret.total_refunded, ret.on_account, cust.name
+         ORDER BY s.timestamp DESC, s.transaction_id
     `;
-
-    const usePagination = !!limitNum && limitNum! > 0;
 
     try {
         let total = 0;
@@ -152,16 +151,6 @@ export const getSales = async (req: express.Request, res: express.Response) => {
             const countQuery = `SELECT COUNT(*) as count FROM sales s WHERE s.store_id = $1${whereClauses.length > 1 ? ' AND ' + whereClauses.slice(1).join(' AND ') : ''}`;
             const countResult = await db.query(countQuery, params);
             total = parseInt(countResult.rows[0].count, 10) || 0;
-            const page = Math.max(1, pageNum || 1);
-            const limit = limitNum!;
-            const offset = (page - 1) * limit;
-            selectQuery += ` LIMIT ${limit} OFFSET ${offset}`;
-        } else {
-            // Safety ceiling: without it this endpoint returned EVERY sale (with
-            // carts and payments) — an unbounded payload that grows forever. The
-            // newest 1000 sales cover all UI needs; period totals come from the
-            // aggregate endpoints (/reports/dashboard, /accounting/summary).
-            selectQuery += ' LIMIT 1000';
         }
 
         // `?summary=1`: what ALL the matching sales come to, for a device that

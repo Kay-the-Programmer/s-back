@@ -205,7 +205,10 @@ export const protect = async (req: express.Request, res: express.Response, next:
                 || /^\/api\/push\/(un)?subscribe(\/|$|\?)/.test(enforcePath);
             try {
                 if (!storeAgnostic && !isNotificationRead && user.currentStoreId && user.role !== 'superadmin' && user.role !== 'customer') {
-                    const storeRes = await db.query('SELECT status, subscription_status, subscription_ends_at, status_reason FROM stores WHERE id = $1', [user.currentStoreId]);
+                    const storeRes = await db.query(
+                        `SELECT s.status, s.status_reason, s.subscription_status, s.subscription_plan, s.subscription_ends_at, ss.enabled_modules
+                           FROM stores s LEFT JOIN store_settings ss ON ss.store_id = s.id WHERE s.id = $1`,
+                        [user.currentStoreId]);
                     const store = storeRes.rows[0];
                     if (!store) {
                         return res.status(403).json({ message: 'Store not found or not accessible' });
@@ -213,6 +216,8 @@ export const protect = async (req: express.Request, res: express.Response, next:
                     // The rules live in services/store-standing, shared with /api/v1.
                     const problem = storeProblem(store);
                     if (problem) return res.status(problem.status).json(problem.body);
+                    // The plan checks further on read the same shop.
+                    req.planFacts = store;
                 }
             } catch (e) {
                 console.error('Store enforcement error', e);

@@ -9,7 +9,8 @@ import { moneySubTypeFor } from './payment-methods';
 type DBClient = { query: (text: string, params?: any[]) => Promise<any> };
 
 // Ensures core system accounts exist for the given store. Idempotent.
-const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
+/** Make sure a shop has the standard accounts. Returns all it has, so a posting need not look each one up. */
+const ensureCoreAccounts = async (storeId: string, client?: DBClient): Promise<Account[]> => {
     const dbClient = client || db;
     // Define the standard chart of accounts we rely on
     const accounts: Array<{ number: string; name: string; type: Account['type']; sub: Account['subType']; debit: boolean; desc: string }> = [
@@ -66,7 +67,8 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
     // one (and only the unique index stopped it from being used). Renumbering a
     // system account is now refused at the controller, and this guard keeps an
     // already-renumbered store from being given a duplicate.
-    const existing = (await dbClient.query('SELECT number, sub_type FROM accounts WHERE store_id = $1', [storeId])).rows;
+    const readAll = async () => (await dbClient.query('SELECT * FROM accounts WHERE store_id = $1', [storeId])).rows;
+    const existing = await readAll();
     const numbers = new Set(existing.map((r: any) => String(r.number)));
     const subTypes = new Set(existing.map((r: any) => r.sub_type).filter(Boolean).map(String));
     const missing = accounts.filter(a => !(a.sub && subTypes.has(a.sub)) && !numbers.has(a.number));
@@ -90,12 +92,14 @@ const ensureCoreAccounts = async (storeId: string, client?: DBClient) => {
 
     // Backfill: stores created before Owner's Equity carried a sub_type need it
     // tagged so 'Initial Stock' capitalisation can find the account by sub_type.
-    if (existing.some((r: any) => String(r.number) === '3010' && !r.sub_type)) {
+    const untagged = existing.some((r: any) => String(r.number) === '3010' && !r.sub_type);
+    if (untagged) {
         await dbClient.query(
             "UPDATE accounts SET sub_type = 'owner_equity' WHERE store_id = $1 AND number = '3010' AND sub_type IS NULL",
             [storeId]
         );
     }
+    return missing.length || untagged ? readAll() : existing;
 };
 
 export const findAccount = async (subType: Account['subType'], storeId: string, client?: DBClient) => {
@@ -239,7 +243,10 @@ const moneyAccountFor = async (method: string | null | undefined, storeId: strin
  * payments table. Totals are scaled to `amountPaid` so the entry always
  * balances; with no payment rows the whole amount is cash.
  */
-const moneyLinesForSale = async (sale: any, amountPaid: number, storeId: string, dbClient: DBClient) => {
+const moneyLinesForSale = async (
+    sale: any, amountPaid: number, storeId: string, dbClient: DBClient,
+    find: (sub: any) => Promise<Account | null> | Account | null = sub => findAccount(sub, storeId, dbClient),
+) => {
     let pays: { amount: number; method: string }[] = Array.isArray(sale.payments) ? sale.payments : [];
     if (pays.length === 0 && sale.transactionId) {
         const r = await dbClient.query('SELECT amount, method FROM payments WHERE sale_id = $1 AND store_id = $2', [sale.transactionId, storeId]);
@@ -257,7 +264,7 @@ const moneyLinesForSale = async (sale: any, amountPaid: number, storeId: string,
     }
     const out: { account: Account; amount: number; sub: string }[] = [];
     for (const [sub, amount] of groups) {
-        const account = (await findAccount(sub as any, storeId, dbClient)) || (await findAccount('cash', storeId, dbClient));
+        const account = (await find(sub)) || (await find('cash'));
         if (account && amount > 0.001) out.push({ account, amount: round2(amount), sub });
     }
     // Rounding: make the lines add up to amountPaid exactly.
@@ -334,24 +341,27 @@ const addJournalEntry = async (entry: Omit<JournalEntry, 'id'>, storeId: string,
         [entryId, entry.date, entry.description, entry.source.type, entry.source.id, storeId, entry.source.lineId ?? null]
     );
 
-    for (const line of entry.lines) {
-        await dbClient.query('INSERT INTO journal_entry_lines (journal_entry_id, account_id, type, amount, account_name, store_id) VALUES ($1, $2, $3, $4, $5, $6)',
-            [entryId, line.accountId, line.type, line.amount, line.accountName, storeId]
-        );
-    }
+    // Three statements however many lines: each line used to cost three.
+    const accountIds = entry.lines.map(l => l.accountId);
+    const types = entry.lines.map(l => l.type);
+    const amounts = entry.lines.map(l => Number(l.amount));
+    await dbClient.query(
+        `INSERT INTO journal_entry_lines (journal_entry_id, account_id, type, amount, account_name, store_id)
+         SELECT $1, v.account_id, v.type, v.amount, v.account_name, $2
+           FROM unnest($3::text[], $4::text[], $5::numeric[], $6::text[]) WITH ORDINALITY AS v(account_id, type, amount, account_name, place)
+          ORDER BY v.place`,
+        [entryId, storeId, accountIds, types, amounts, entry.lines.map(l => l.accountName)]);
 
-    // Update account balances
-    for (const line of entry.lines) {
-        const accResult = await dbClient.query('SELECT is_debit_normal FROM accounts WHERE id = $1 AND store_id = $2', [line.accountId, storeId]);
-        if (accResult.rowCount > 0) {
-            const acc = accResult.rows[0];
-            let change = line.amount;
-            if ((acc.is_debit_normal && line.type === 'credit') || (!acc.is_debit_normal && line.type === 'debit')) {
-                change = -change;
-            }
-            await dbClient.query('UPDATE accounts SET balance = balance + $1 WHERE id = $2 AND store_id = $3', [change, line.accountId, storeId]);
-        }
-    }
+    // Balances move by what the lines store (whole cents). The accounts are
+    // locked first, in id order: two postings that touch the same accounts in
+    // a different order would otherwise each hold what the other needs.
+    await dbClient.query('SELECT id FROM accounts WHERE store_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE', [storeId, accountIds]);
+    await dbClient.query(
+        `UPDATE accounts a SET balance = a.balance + CASE WHEN a.is_debit_normal THEN v.net ELSE -v.net END
+           FROM (SELECT account_id, SUM(CASE WHEN type = 'debit' THEN ROUND(amount, 2) ELSE -ROUND(amount, 2) END) AS net
+                   FROM unnest($2::text[], $3::text[], $4::numeric[]) AS l(account_id, type, amount) GROUP BY account_id) v
+          WHERE a.id = v.account_id AND a.store_id = $1`,
+        [storeId, accountIds, types, amounts]);
 
     return entryId;
 };
@@ -364,11 +374,12 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
         return;
     }
 
-    // Ensure system accounts exist for this store
-    await ensureCoreAccounts(storeId, dbClient);
-
     const productIds = sale.cart.map(i => i.productId);
     if (productIds.length === 0) return;
+
+    // Every account this sale can touch, read once.
+    const accounts = await ensureCoreAccounts(storeId, dbClient);
+    const find = (sub: string) => accounts.find((a: any) => a.sub_type === sub) ?? null;
 
     const allProductsResult = await dbClient.query('SELECT * FROM products WHERE id = ANY($1::text[]) AND store_id = $2', [productIds, storeId]);
     const allProducts: Product[] = allProductsResult.rows;
@@ -379,13 +390,13 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
     const revenueByAccount = new Map<string, { account: Account, amount: number }>();
     const cogsByAccount = new Map<string, { account: Account, amount: number }>();
 
-    const defaultRevenueAccount = await findAccount('sales_revenue', storeId, dbClient);
-    const defaultCogsAccount = await findAccount('cogs', storeId, dbClient);
-    const inventoryAccount = await findAccount('inventory', storeId, dbClient);
-    const taxAccount = await findAccount('sales_tax_payable', storeId, dbClient);
-    const cashAccount = await findAccount('cash', storeId, dbClient);
-    const arAccount = await findAccount('accounts_receivable', storeId, dbClient);
-    const storeCreditAccount = await findAccount('store_credit_payable', storeId, dbClient);
+    const defaultRevenueAccount = find('sales_revenue');
+    const defaultCogsAccount = find('cogs');
+    const inventoryAccount = find('inventory');
+    const taxAccount = find('sales_tax_payable');
+    const cashAccount = find('cash');
+    const arAccount = find('accounts_receivable');
+    const storeCreditAccount = find('store_credit_payable');
 
     if (!inventoryAccount || !taxAccount || !cashAccount || !defaultRevenueAccount || !defaultCogsAccount || !arAccount) {
         // Throw, never return quietly: a sale that cannot be posted must not
@@ -398,7 +409,8 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
     const productMap = new Map(allProducts.map(p => [p.id, p]));
     const categoryMap = new Map(allCategories.map(c => [c.id, c]));
 
-    const accountsMap = new Map<string, Account>();
+    const accountsMap = new Map<string, Account>(accounts.map(a => [a.id, a]));
+    for (const a of accounts) if (a.type === 'revenue') accountsMap.set(`#${a.number}`, a);
 
     // Revenue is recognised NET of order-level discounts (sales.subtotal is the
     // pre-discount cart value). Prorating (subtotal − discount) across the lines
@@ -461,7 +473,7 @@ const recordSale = async (sale: Sale, client?: DBClient, storeIdParam?: string) 
 
     if (amountPaid > 0) {
         // Each payment method to its own money account (cash / mobile money / bank).
-        const moneyLines = await moneyLinesForSale(sale, amountPaid, storeId, dbClient);
+        const moneyLines = await moneyLinesForSale(sale, amountPaid, storeId, dbClient, find);
         for (const ml of moneyLines) {
             if (ml.sub === 'cash' && moneyLines.length === 1 && sale.cashReceived && sale.changeDue && sale.cashReceived > 0) {
                 // Explicitly record gross cash in and change out for better audit trail

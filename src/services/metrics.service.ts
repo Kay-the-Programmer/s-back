@@ -39,6 +39,7 @@ import { BUSINESS_TZ } from '../utils/businessTime';
 import { DEAD_STOCK_DAYS } from './automation';
 import { loadProfitTrend, sqlEntryTime } from './profit.service';
 import { isRealGap, loadSalesBridge, SalesBridge } from './sales-bridge.service';
+import { shopVersionSql, standingAnswer } from './shop-answers';
 
 export type MetricScope = 'home' | 'sales' | 'inventory' | 'procure' | 'crm' | 'lodge' | 'bar' | 'books' | 'orders';
 export type MetricFormat = 'money' | 'count' | 'pct' | 'number';
@@ -78,6 +79,8 @@ export interface MetricContext {
     period: ResolvedPeriod;
     dayStartHour: number;
     settings: { lowStockThreshold: number; businessMode: string; lodgeEnabled: boolean };
+    /** Whether the shop's plan includes a capability. */
+    hasModule: (moduleId: string) => Promise<boolean>;
     /** An amount in the shop's own currency, for notes and attention messages ("K50.00"). */
     money: (v: number) => string;
     memo: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
@@ -393,8 +396,7 @@ export const METRICS: MetricDef[] = [
                      WHERE store_id = $1 AND status = 'closed' AND closed_at >= $2 AND closed_at < $3`,
                     [ctx.storeId, ctx.period.start, ctx.period.end]),
                 current(ctx),
-                roleHasPermission(ctx.role, 'accounting:manage')
-                    ? (ctx.role === 'superadmin' ? true : isModuleEnabled(ctx.storeId, MODULES.BOOKS)) : false,
+                roleHasPermission(ctx.role, 'accounting:manage') && ctx.hasModule(MODULES.BOOKS),
             ]);
             const items: NonNullable<MetricValue['items']> = [];
             // There is no screen of past closings, so the line says whose it was.
@@ -857,14 +859,43 @@ const SEVERITY_ORDER = { danger: 0, warn: 1, info: 2 } as const;
 
 export const computeMetrics = async (req: MetricsRequest): Promise<MetricsResponse> => {
     const settingsRow = (await db.query(
-        `SELECT low_stock_threshold, business_mode, lodge_enabled, currency FROM store_settings WHERE store_id = $1`,
+        `SELECT ss.low_stock_threshold, ss.business_mode, ss.lodge_enabled, ss.currency, ss.enabled_modules,
+                s.subscription_status, s.subscription_plan, s.subscription_ends_at, ${shopVersionSql('s.id')} AS version
+           FROM stores s LEFT JOIN store_settings ss ON ss.store_id = s.id WHERE s.id = $1`,
         [req.storeId],
     )).rows[0] || {};
     const dayStartHour = await getDayStartHour(req.storeId);
     const period = resolvePeriod({ preset: req.preset, startDate: req.startDate, endDate: req.endDate }, dayStartHour, req.now);
 
+    const isSuper = req.role === 'superadmin';
+    const moduleOn = new Map<string, boolean>();
+    const hasModule = async (m: string) => {
+        if (isSuper) return true;
+        if (!moduleOn.has(m)) moduleOn.set(m, await isModuleEnabled(req.storeId, m, settingsRow));
+        return moduleOn.get(m)!;
+    };
+    const books = await hasModule(MODULES.BOOKS);
+    const lodge = await hasModule(MODULES.LODGE);
+
+    // Everything the answer depends on that is not a row in the shop's own
+    // tables. `end` moves with the clock for a period still running, so its
+    // days stand for it.
+    const asked = JSON.stringify([
+        req.role, req.scope, req.keys, req.withAttention, period.preset, period.startDay, period.endDay, dayStartHour, books, lodge,
+    ]);
+    const work = () => workOut(req, settingsRow, dayStartHour, period, hasModule);
+    if (req.now !== undefined || settingsRow.version === undefined) return work();
+    return standingAnswer(req.storeId, `metrics:${asked}`, settingsRow.version, work,
+        answer => !answer.withheld.some(w => w.reason === 'error'));
+};
+
+const workOut = async (
+    req: MetricsRequest, settingsRow: any, dayStartHour: number, period: ResolvedPeriod,
+    hasModule: (moduleId: string) => Promise<boolean>,
+): Promise<MetricsResponse> => {
     const cache = new Map<string, Promise<unknown>>();
     const ctx: MetricContext = {
+        hasModule,
         storeId: req.storeId,
         role: req.role,
         period,
@@ -881,13 +912,6 @@ export const computeMetrics = async (req: MetricsRequest): Promise<MetricsRespon
         },
     };
 
-    const isSuper = req.role === 'superadmin';
-    const moduleOn = new Map<string, boolean>();
-    const hasModule = async (m: string) => {
-        if (isSuper) return true;
-        if (!moduleOn.has(m)) moduleOn.set(m, await isModuleEnabled(req.storeId, m));
-        return moduleOn.get(m)!;
-    };
     const apps = {
         lodge: ctx.settings.lodgeEnabled && await hasModule(MODULES.LODGE),
         hospitality: ctx.settings.businessMode === 'hospitality',

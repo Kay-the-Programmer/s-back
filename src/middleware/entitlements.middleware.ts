@@ -43,7 +43,7 @@ export const requireModule = (moduleId: string) =>
         if (req.user?.role === 'superadmin') return next();
 
         const storeId = req.user?.currentStoreId;
-        if (await isModuleEnabled(storeId, moduleId)) return next();
+        if (await isModuleEnabled(storeId, moduleId, req.planFacts)) return next();
 
         return res.status(402).json(await refusal(moduleId));
     };
@@ -59,7 +59,7 @@ export const ensureModule = async (
     moduleId: string,
 ): Promise<boolean> => {
     if (req.user?.role === 'superadmin') return true;
-    if (await isModuleEnabled(req.user?.currentStoreId, moduleId)) return true;
+    if (await isModuleEnabled(req.user?.currentStoreId, moduleId, req.planFacts)) return true;
     res.status(402).json(await refusal(moduleId));
     return false;
 };

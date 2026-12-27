@@ -86,21 +86,28 @@ interface StoreSubscription {
     endsAt: Date | null;
 }
 
-const readSubscription = async (storeId: string): Promise<StoreSubscription | null> => {
+/**
+ * What the database says about a shop's plan. Whoever has already read these
+ * columns (`protect` does, on every request) passes them on instead of having
+ * them read again.
+ */
+export interface PlanFacts {
+    enabled_modules?: unknown;
+    subscription_status?: string | null;
+    subscription_plan?: string | null;
+    subscription_ends_at?: string | Date | null;
+}
+
+const readPlanFacts = async (storeId: string): Promise<PlanFacts | null> => {
     try {
         const res = await db.query(
-            'SELECT subscription_status, subscription_plan, subscription_ends_at FROM stores WHERE id = $1',
+            `SELECT s.subscription_status, s.subscription_plan, s.subscription_ends_at, ss.enabled_modules
+               FROM stores s LEFT JOIN store_settings ss ON ss.store_id = s.id WHERE s.id = $1`,
             [storeId],
         );
-        const row = res.rows[0];
-        if (!row) return null;
-        return {
-            status: row.subscription_status ?? null,
-            plan: row.subscription_plan ?? null,
-            endsAt: row.subscription_ends_at ? new Date(row.subscription_ends_at) : null,
-        };
+        return res.rows[0] ?? null;
     } catch (e: any) {
-        console.warn('[entitlements] could not read subscription (treating as unsubscribed):', e.message);
+        console.warn('[entitlements] could not read the plan (treating as unsubscribed):', e.message);
         return null;
     }
 };
@@ -129,14 +136,20 @@ const isCurrent = async (sub: StoreSubscription): Promise<boolean> => {
  * `enabled_modules` is only written at checkout and cleared on a lapse, so a
  * store that has paid must never go half-working because that column drifted.
  */
-export const isModuleEnabled = async (storeId: string | null | undefined, moduleId: string): Promise<boolean> => {
+export const isModuleEnabled = async (
+    storeId: string | null | undefined, moduleId: string, known?: PlanFacts | null,
+): Promise<boolean> => {
     if (!storeId) return false;
 
-    const granted = await getEnabledModules(storeId);
-    if (granted.includes(moduleId)) return true;
+    const facts = known ?? await readPlanFacts(storeId);
+    if (!facts) return false;
+    if (Array.isArray(facts.enabled_modules) && facts.enabled_modules.includes(moduleId)) return true;
 
-    const sub = await readSubscription(storeId);
-    if (!sub) return false;
+    const sub: StoreSubscription = {
+        status: facts.subscription_status ?? null,
+        plan: facts.subscription_plan ?? null,
+        endsAt: facts.subscription_ends_at ? new Date(facts.subscription_ends_at) : null,
+    };
     if (!(await isCurrent(sub))) return false;
 
     // Included on every tier — nothing to check against the plan.

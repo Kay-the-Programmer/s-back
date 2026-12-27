@@ -8,10 +8,34 @@
 #   ~/salepilot/.env.production   the backend's environment (DATABASE_URL etc.)
 # Both are chmod 600 and exist only on the VM.
 
+# Each container has a ceiling (mem_limit), so one that runs away is restarted
+# by itself. Without one, Linux picks what to kill on this 1 GB server, and it
+# may pick the database. Normal use is about 60, 40 and 30 MB.
 services:
   postgres:
     image: postgres:16-alpine
     container_name: salepilot-postgres
+    mem_limit: 400m
+    # Slow queries go to `docker logs salepilot-postgres`. Values are left out
+    # (log_parameter_max_length=0): they hold customer names and phone numbers.
+    # effective_cache_size is what this 1 GB server can really cache; Postgres
+    # assumes 4 GB. Raise it with the server (about a third of its memory).
+    # deploy.ps1 only recreates the backend, so a change here waits for:
+    #   sudo docker compose -f docker-compose.prod.yml up -d --no-deps postgres
+    # Shops are offline for a few seconds while it restarts.
+    command:
+      - postgres
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - log_parameter_max_length=0
+      - -c
+      - effective_cache_size=384MB
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_USER: postgres
       # Only used when the volume is first created; after that the password
@@ -35,8 +59,17 @@ services:
       dockerfile: Dockerfile
     image: salepilot-backend:latest
     container_name: salepilot-backend
+    mem_limit: 450m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - ./.env.production
+    environment:
+      # Tidy up memory before the ceiling above is reached, not at it.
+      NODE_OPTIONS: --max-old-space-size=300
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,6 +86,12 @@ services:
   caddy:
     image: caddy:2-alpine
     container_name: salepilot-caddy
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "80:80"
       - "443:443"

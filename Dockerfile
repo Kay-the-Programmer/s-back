@@ -43,5 +43,6 @@ RUN mkdir -p uploads public/images archives
 # Expose the application port
 EXPOSE 5000
 
-# Start the application
-CMD ["npm", "start"]
+# Node itself, not `npm start`: npm would sit beside it holding about 40 MB
+# for nothing, and Docker's stop signal would reach npm, not the shutdown code.
+CMD ["node", "dist/index.js"]

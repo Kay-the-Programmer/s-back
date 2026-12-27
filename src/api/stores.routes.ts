@@ -1,4 +1,5 @@
 import express from 'express';
+import { heavyReport } from '../db_client';
 import { registerStore, checkStoreName, verifyStoreRegistration, requestStoreSetupOtp, getMyStores, getMyStoresSummary, switchStore } from '../controllers/stores.controller';
 import { protect } from '../middleware/auth.middleware';
 import { requireModule } from '../middleware/entitlements.middleware';
@@ -18,7 +19,7 @@ const router = express.Router();
 // about it (PRICING.md used to say it did not exist). It does, and it is the
 // one thing the top tier is actually for.
 router.get('/mine', protect, getMyStores);
-router.get('/mine/summary', protect, requireModule(MODULES.MULTI_SHOP), getMyStoresSummary);
+router.get('/mine/summary', protect, requireModule(MODULES.MULTI_SHOP), heavyReport, getMyStoresSummary);
 router.post('/switch', protect, switchStore);
 
 /**

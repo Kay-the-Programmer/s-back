@@ -2,6 +2,9 @@ import express from 'express';
 import db from '../db_client';
 import { toCamelCase } from '../utils/helpers';
 
+/** How many notifications a list carries. Apps poll this, so it cannot grow with the shop's history. */
+const NOTIFICATION_LIMIT = 100;
+
 export const getStoreNotifications = async (req: express.Request, res: express.Response) => {
     const { storeId } = req.params;
     const userId = req.user?.id;
@@ -34,7 +37,12 @@ export const getStoreNotifications = async (req: express.Request, res: express.R
         // rows addressed to one person, and shared rows read before receipts
         // existed. Anything sent before the account was opened is history, not
         // news, so a new cashier is not met by a queue of old broadcasts.
+        //
+        // The newest NOTIFICATION_LIMIT are sent, plus any older SalePilot
+        // broadcast this person has not read: those must be seen, and a shop
+        // with many stock alerts would otherwise push one off the end.
         const result = await db.query(`
+            WITH mine AS (
             SELECT n.id, n.store_id, n.user_id, n.title, n.message, n.type, n.link,
                    n.reference_id, n.created_at, sn.type AS priority,
                    COALESCE(n.is_read, FALSE)
@@ -48,8 +56,15 @@ export const getStoreNotifications = async (req: express.Request, res: express.R
                 (n.user_id = $1 AND (n.store_id = $2 OR n.store_id IS NULL))
                 OR (n.store_id = $2 AND n.user_id IS NULL)
                 OR (n.store_id IS NULL AND n.user_id IS NULL)
-            ORDER BY n.created_at DESC
-        `, [userId, storeId]);
+            ), ranked AS (
+                SELECT mine.*, ROW_NUMBER() OVER (ORDER BY created_at DESC, id) AS place FROM mine
+            )
+            SELECT id, store_id, user_id, title, message, type, link,
+                   reference_id, created_at, priority, is_read
+              FROM ranked
+             WHERE place <= $3 OR (type = 'system_priority' AND NOT is_read)
+             ORDER BY place
+        `, [userId, storeId, NOTIFICATION_LIMIT]);
         res.status(200).json(toCamelCase(result.rows));
     } catch (error) {
         console.error('Error fetching notifications:', error);

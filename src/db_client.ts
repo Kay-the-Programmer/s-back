@@ -1,4 +1,6 @@
-import { Pool, types } from 'pg';
+import { AsyncLocalStorage } from 'async_hooks';
+import express from 'express';
+import { Pool, PoolConfig, types } from 'pg';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -32,7 +34,7 @@ const num = (v: string | undefined, fallback: number) => {
     return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
-const pool = new Pool({
+const settings: PoolConfig = {
     connectionString: process.env.DATABASE_URL,
     ssl: useSsl ? { rejectUnauthorized: false } : undefined,
 
@@ -58,17 +60,48 @@ const pool = new Pool({
     // DATE(s.timestamp), '2026-12-17'::date bounds and NOW()::date all put a
     // sale rung at 00:30 on the day it was actually rung. Instants are
     // unaffected: timestamptz values still round-trip exactly.
-    options: `-c TimeZone=${BUSINESS_TZ}`,
+    //
+    // JIT compiles a query before running it. It pays off on queries that run
+    // for minutes; ours take a second at most, and compiling cost up to half.
+    options: `-c TimeZone=${BUSINESS_TZ} -c jit=off`,
+};
+
+const pool = new Pool(settings);
+
+/**
+ * A lane of its own for heavy reports: two connections, however many are asked
+ * for. A report runs up to eight queries at once, and on a small server one
+ * shop's yearly report made every other shop's sale fourteen times slower. Here
+ * they wait for each other instead, and the tills keep the rest.
+ */
+const reportPool = new Pool({
+    ...settings,
+    max: num(process.env.DB_REPORT_POOL_MAX, 2),
+    statement_timeout: num(process.env.DB_REPORT_TIMEOUT_MS, 20_000),
+    // Waiting for a turn here is normal, so allow longer for it.
+    connectionTimeoutMillis: num(process.env.DB_REPORT_WAIT_MS, 25_000),
+    options: `${settings.options} -c max_parallel_workers_per_gather=0`,
 });
+
+const reporting = new AsyncLocalStorage<boolean>();
+
+/** Every `db.query` made by `work`, however deep, takes the report lane. */
+export const asReport = <T>(work: () => T): T => reporting.run(true, work);
+
+/** Put before a report's handler (and after its permission checks). Reads only. */
+export const heavyReport: express.RequestHandler = (_req, _res, next) => asReport(() => next());
 
 // A dropped/errored idle client emits 'error' on the pool; without a handler
 // Node treats it as an uncaught exception and crashes the whole process.
-pool.on('error', (err) => {
-    console.error('[db] Unexpected error on idle client:', err.message);
-});
+for (const p of [pool, reportPool]) {
+    p.on('error', (err) => {
+        console.error('[db] Unexpected error on idle client:', err.message);
+    });
+}
 
 export default {
-    query: (text: string, params?: any[]) => pool.query(text, params),
+    query: (text: string, params?: any[]) => (reporting.getStore() ? reportPool : pool).query(text, params),
     // Expose the pool for scripts like seeding to manage connection lifecycle
     _pool: pool,
+    _reportPool: reportPool,
 };

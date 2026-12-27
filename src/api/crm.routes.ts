@@ -1,4 +1,5 @@
 import express from 'express';
+import { heavyReport } from '../db_client';
 import {
     getLoyaltyProgram, saveLoyaltyProgram,
     getRedemptions, createRedemption, getPointsEarned, getCustomerFigures,
@@ -61,7 +62,7 @@ router.get('/loyalty/points', protect, requirePermission('customers:read'), getP
  *     responses:
  *       200: { description: Figures over the whole sales history }
  */
-router.get('/customer-figures', protect, requirePermission('customers:read'), getCustomerFigures);
+router.get('/customer-figures', protect, requirePermission('customers:read'), heavyReport, getCustomerFigures);
 
 /**
  * @openapi

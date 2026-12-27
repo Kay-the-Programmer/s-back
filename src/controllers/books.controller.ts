@@ -17,6 +17,7 @@ import db from '../db_client';
 import { accountingService } from '../services/accounting.service';
 import { causesFor, HealthCause } from '../services/booksHealthCauses';
 import { moneyFormatter } from '../utils/storeMoney';
+import { standingAnswer, tablesVersion } from '../services/shop-answers';
 import { getDayStartHour } from '../utils/dayStart';
 import { dayEndIso, dayStartIso, localDateOf } from '../utils/businessTime';
 import { COST_OF_SALES, afterInclusive, sqlEntryTime } from '../services/profit.service';
@@ -387,19 +388,36 @@ export const getTakings = async (req: express.Request, res: express.Response) =>
 };
 
 /**
- * GET /accounting/health
- * Do the books agree with the records behind them? Each control account is
- * compared with its own records; any gap is shown with what to do about it.
+ * What each kind of account holds (debit positive), and how many entries do not
+ * balance. One plain read each: the ledger used to be read four times over for
+ * the first. (Both in one GROUPING SETS read is slower than the two apart.)
  */
+const ledgerTotals = async (storeId: string): Promise<{ balances: Map<string, number>; unbalanced: number }> => {
+    const [held, wrong] = await Promise.all([
+        db.query(
+            `SELECT a.sub_type, SUM(t.net) AS net
+               FROM (SELECT account_id, SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END) AS net
+                       FROM journal_entry_lines WHERE store_id = $1 GROUP BY account_id) t
+               JOIN accounts a ON a.id = t.account_id AND a.store_id = $1
+              WHERE a.sub_type IS NOT NULL
+              GROUP BY a.sub_type`, [storeId]),
+        db.query(
+            `SELECT COUNT(*)::int AS n FROM (SELECT journal_entry_id FROM journal_entry_lines WHERE store_id = $1
+               GROUP BY journal_entry_id HAVING ABS(SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END)) > 0.01) x`, [storeId]),
+    ]);
+    return {
+        balances: new Map(held.rows.map((r: any) => [r.sub_type, Number(r.net) || 0])),
+        unbalanced: wrong.rows[0].n,
+    };
+};
+
 export const computeBooksHealth = async (storeId: string, opts: { withCauses?: boolean } = {}) => {
     await accountingService.ensureCoreAccounts(storeId);
 
-    const gl = async (sub: string, creditNormal = false) => {
-        const r = await db.query(
-            `SELECT COALESCE(SUM(CASE WHEN l.type = 'debit' THEN l.amount ELSE -l.amount END), 0) AS net
-               FROM journal_entry_lines l JOIN accounts a ON a.id = l.account_id AND a.store_id = l.store_id
-              WHERE l.store_id = $1 AND a.sub_type = $2`, [storeId, sub]);
-        const n = Number(r.rows[0].net) || 0;
+    const { balances, unbalanced } = await standingAnswer(storeId, 'ledger-totals',
+        await tablesVersion(storeId, ['journal_entries', 'journal_entry_lines', 'accounts']), () => ledgerTotals(storeId));
+    const gl = (sub: string, creditNormal = false) => {
+        const n = balances.get(sub) || 0;
         return round2(creditNormal ? -n : n);
     };
     const one = async (sql: string) => round2(Number(Object.values((await db.query(sql, [storeId])).rows[0])[0]) || 0);
@@ -407,19 +425,19 @@ export const computeBooksHealth = async (storeId: string, opts: { withCauses?: b
     const checks = [
         {
             key: 'inventory', label: 'Stock value',
-            ledger: await gl('inventory'),
+            ledger: gl('inventory'),
             records: await one(`SELECT ${stockValueSql()} FROM products WHERE store_id = $1`),
             hint: 'Stock was added or valued without a matching entry (for example before costs were set). Do a stock take, or post an opening-stock adjustment.',
         },
         {
             key: 'receivables', label: 'Customers owe you',
-            ledger: await gl('accounts_receivable'),
+            ledger: gl('accounts_receivable'),
             records: await one(CUSTOMERS_OWE_SQL),
             hint: 'A customer balance was changed outside an invoice, payment or refund. Check recent manual entries.',
         },
         {
             key: 'payables', label: 'Bills and expenses to pay',
-            ledger: await gl('accounts_payable', true),
+            ledger: gl('accounts_payable', true),
             // What is really owed: an overpaid bill owes nothing (it does not
             // owe a negative amount), so an overpayment shows as a difference
             // here instead of quietly netting against other bills.
@@ -431,16 +449,11 @@ export const computeBooksHealth = async (storeId: string, opts: { withCauses?: b
         },
         {
             key: 'store_credit', label: 'Store credit held for customers',
-            ledger: await gl('store_credit_payable', true),
+            ledger: gl('store_credit_payable', true),
             records: await one(`SELECT COALESCE(SUM(store_credit), 0) FROM customers WHERE store_id = $1`),
             hint: 'Store credit was changed on a customer without a matching entry.',
         },
     ].map(c => ({ ...c, difference: round2(c.ledger - c.records), ok: Math.abs(c.ledger - c.records) < 0.01 }));
-
-    const unbalanced = Number((await db.query(
-        `SELECT COUNT(*) FROM (SELECT journal_entry_id FROM journal_entry_lines WHERE store_id = $1
-           GROUP BY journal_entry_id HAVING ABS(SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END)) > 0.01) x`,
-        [storeId])).rows[0].count) || 0;
 
     // The records behind each flag, each with a link that opens it, so an
     // owner can see WHY a check is off instead of just by how much.
