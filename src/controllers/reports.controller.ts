@@ -5,7 +5,7 @@ import { getDayStartHour } from '../utils/dayStart';
 import { sqlTradingDay } from '../utils/businessTime';
 import { LINE_REVENUE, LINE_SHARE, LINE_COST, LINE_QUANTITY, SALE_REVENUE, NOT_CANCELLED, periodBounds } from '../utils/revenue';
 import { roleHasPermission, Role } from '../auth/rbac';
-import { afterInclusive, loadProfit, loadProfitTrend } from '../services/profit.service';
+import { afterInclusive, loadProfit, loadProfitTrend, sqlEntryTime } from '../services/profit.service';
 import { loadSalesBridge } from '../services/sales-bridge.service';
 
 /**
@@ -366,21 +366,24 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
         // Accounts receivable is not money: a credit sale counts once it is paid.
         // Each entry counts by what it did to the three together, so banking the
         // day's cash is neither in nor out.
+        // An expense saved with a date and no time belongs to that trading day,
+        // by the rule profit uses; taken as midnight, a bar's fell on the night before.
+        const entryAt = sqlEntryTime('je.date', dayStartHour);
         const cashflowQuery = `
         SELECT
-        DATE(e.date):: text as date,
+        ${sqlTradingDay('e.at', dayStartHour)}:: text as date,
             SUM(GREATEST(e.net, 0)) as inflow,
             SUM(GREATEST(-e.net, 0)) as outflow
-            FROM (SELECT je.id, je.date,
+            FROM (SELECT je.id, ${entryAt} as at,
                          SUM(CASE WHEN jel.type = 'debit' THEN jel.amount ELSE -jel.amount END) as net
                     FROM journal_entries je
                              JOIN journal_entry_lines jel ON je.id = jel.journal_entry_id
                              JOIN accounts a ON jel.account_id = a.id
-                    WHERE je.date BETWEEN $1 AND $2
+                    WHERE ${entryAt} BETWEEN $1 AND $2
                       AND a.sub_type IN ('cash', 'mobile_money', 'bank')
                       AND je.store_id = $3
                     GROUP BY je.id, je.date) e
-            GROUP BY DATE(e.date)
+            GROUP BY 1
             ORDER BY date ASC;
         `;
         const cashflowResult = await db.query(cashflowQuery, [periodStart, adjustedEndDate, storeId]);
@@ -394,7 +397,7 @@ export const getDashboardData = async (req: express.Request, res: express.Respon
             JOIN journal_entry_lines jel_dest ON je.id = jel_dest.journal_entry_id
             JOIN accounts a_dest ON jel_dest.account_id = a_dest.id
             WHERE je.store_id = $3
-              AND je.date BETWEEN $1 AND $2
+              AND ${entryAt} BETWEEN $1 AND $2
               AND jel_dest.type = 'debit'
               AND COALESCE(a_dest.sub_type, '') NOT IN ('cash', 'mobile_money', 'bank')
               -- Once per entry, however many tenders paid it.
