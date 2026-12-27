@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { thresholdFor, isLow, reorderQuantity, FALLBACK_THRESHOLD } from '../dist/services/reorder.js';
+import { needsRestock, justRanLow } from '../dist/services/restock.js';
 
 let passed = 0;
 let failed = 0;
@@ -44,6 +45,26 @@ test('weighed goods ignore cartons', () =>
     assert.equal(reorderQuantity({ stock: 1.25, reorderPoint: 3, unitOfMeasure: 'kg', unitsPerCarton: 10 }, 0), 4.75));
 test('never below one unit', () => assert.equal(reorderQuantity({ stock: 50, reorderPoint: 5 }, 0), 1));
 test('negative stock still orders enough', () => assert.equal(reorderQuantity({ stock: -3, reorderPoint: 5 }, 0), 13));
+
+console.log('worth telling anybody');
+const sells = { stock: 2, ownReorderPoint: null, sold: 30, soldDays: 12, ageDays: 200 };
+test('sells daily, two left', () => assert.deepEqual(needsRestock(sells), { perDay: 1, daysLeft: 2 }));
+test('nobody buys it', () => assert.equal(needsRestock({ ...sells, sold: 0, soldDays: 0 }), null));
+test('empty and nobody buys it', () => assert.equal(needsRestock({ ...sells, stock: 0, sold: 0, soldDays: 0 }), null));
+test('one odd sale is not demand', () => assert.equal(needsRestock({ ...sells, sold: 4, soldDays: 1 }), null));
+test('sold and all brought back', () => assert.equal(needsRestock({ ...sells, sold: 0, soldDays: 3 }), null));
+test('slow seller whose stock lasts a month', () => assert.equal(needsRestock({ ...sells, stock: 4, sold: 3, soldDays: 3 }), null));
+test('the same, with a reorder point of its own', () => assert.equal(needsRestock({ ...sells, stock: 4, sold: 3, soldDays: 3, ownReorderPoint: 6 })?.daysLeft, 40));
+test('slow seller that is gone', () => assert.equal(needsRestock({ ...sells, stock: 0, sold: 3, soldDays: 3 })?.daysLeft, 0));
+test('stock below zero is none left', () => assert.equal(needsRestock({ ...sells, stock: -4 })?.daysLeft, 0));
+test('added this week: paced over a week', () => assert.equal(needsRestock({ ...sells, sold: 14, ageDays: 3 })?.perDay, 2));
+
+console.log('told once');
+test('reaching the level', () => assert.equal(justRanLow(6, 5, 5), true));
+test('already low', () => assert.equal(justRanLow(5, 4, 5), false));
+test('the last one', () => assert.equal(justRanLow(1, 0, 5), true));
+test('already empty', () => assert.equal(justRanLow(0, -1, 5), false));
+test('stock coming in', () => assert.equal(justRanLow(0, 3, 5), false));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

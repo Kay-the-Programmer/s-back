@@ -23,6 +23,7 @@ import { loadStoreConfig } from './queries';
 import { resolve, readParams } from './resolve';
 import { actionById, actionsFor, catalogueFor, matchablesFor, monitorsFor, startersFor } from './registry';
 import { sortFindings } from './rules';
+import { restockList } from '../restock.service';
 import type {
     ActionSpec, AgentAnswer, AgentContext, AgentPlan, AppliedResult, Finding,
 } from './types';
@@ -376,6 +377,12 @@ export const sweep = async (ctx: AgentContext): Promise<MonitorReport> => {
         try {
             const params = readParams('', action.params).params;
             const plan = await action.plan(ctx, params);
+            // Nobody asked: low stock is only volunteered for what still sells.
+            // Asked for, the action itself lists everything that is low.
+            if (plan.findings.some(f => f.rule === 'low_stock')) {
+                const wanted = new Set((await restockList(ctx.storeId)).map(i => i.id));
+                plan.findings = plan.findings.filter(f => f.rule !== 'low_stock' || wanted.has(String(f.facts.productId)));
+            }
             // Tagged with its source so a client can open the rule in full
             // without keeping its own rule-to-action map, which would drift.
             findings.push(...plan.findings.map(f => ({ ...f, source: action.id })));

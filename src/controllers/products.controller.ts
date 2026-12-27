@@ -6,6 +6,9 @@ import { generateId, toCamelCase } from '../utils/helpers';
 import { auditService } from '../services/audit.service';
 import { accountingService, sendIfBooksLocked } from '../services/accounting.service';
 import { storageService } from '../services/storage.service';
+import { thresholdFor } from '../services/reorder';
+import { justRanLow } from '../services/restock';
+import { tellRanLow } from '../services/restock.service';
 import { limitsForStore, withinLimit } from '../services/plan-limits';
 import { resolveKind, kindOf, rulesFor, isCounted, KIND_ERRORS, sendKindError, parseItemKind } from '../services/itemKind';
 
@@ -991,17 +994,12 @@ export const adjustStock = async (req: express.Request, res: express.Response) =
 
         // --- Low Stock Check ---
         const updated = updateResult.rows[0];
-        if (updated.reorder_point !== null && finalStock <= parseFloat(updated.reorder_point)) {
+        if (updated.track_stock !== false && finalStock < oldQuantity) {
             try {
-                const title = "Low Stock Alert ⚠️";
-                const message = `Low stock: ${updated.name} (${finalStock} left). Reorder at: ${updated.reorder_point}. Adjusted by: ${req.user!.name}`;
-
-                const { pushService } = await import('../services/push.service');
-                await pushService.sendToStore(storeId, {
-                    title: title,
-                    body: message,
-                    url: `/inventory`
-                });
+                const { rows: [shop] } = await db.query('SELECT low_stock_threshold FROM store_settings WHERE store_id = $1', [storeId]);
+                if (justRanLow(oldQuantity, finalStock, thresholdFor(updated.reorder_point, shop?.low_stock_threshold))) {
+                    await tellRanLow(storeId, [updated.id]);
+                }
             } catch (e) {
                 console.error('Low stock push failed for manual adjustment:', e);
             }

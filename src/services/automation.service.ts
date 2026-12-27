@@ -10,7 +10,8 @@ import { afterInclusive } from './profit.service';
 import { loadSalesBridge } from './sales-bridge.service';
 import db from '../db_client';
 import { generateId } from '../utils/helpers';
-import { isLow, thresholdFor } from './reorder';
+import { thresholdFor } from './reorder';
+import { restockList } from './restock.service';
 import {
     VELOCITY_WINDOW_DAYS, leadTimeDays, learnedReorderPoint, reorderPointChanged, storableReorderPoint,
     stockHealthIssues, StockIssue, priceSuggestion, median, marginOf, priceForMargin, DEFAULT_TARGET_MARGIN,
@@ -247,8 +248,8 @@ export const daySummary = async (storeId: string, localDate: string) => {
     const h = await getDayStartHour(storeId);
     const start = dayStartIso(localDate, h);
     const end = afterInclusive(dayEndIso(localDate, h));
-    const [store, day, items, till, stockRows, issues] = await Promise.all([
-        db.query(`SELECT s.name, ss.currency, ss.low_stock_threshold FROM stores s
+    const [store, day, items, till, restock, issues] = await Promise.all([
+        db.query(`SELECT s.name, ss.currency FROM stores s
                   LEFT JOIN store_settings ss ON ss.store_id = s.id WHERE s.id = $1`, [storeId]),
         loadSalesBridge(storeId, start, end, h),
         db.query(`SELECT p.name, SUM(${LINE_QUANTITY}) AS qty
@@ -258,7 +259,7 @@ export const daySummary = async (storeId: string, localDate: string) => {
                   GROUP BY p.name ORDER BY qty DESC LIMIT 3`, [storeId, start, end]),
         db.query(`SELECT SUM(variance) AS v, COUNT(*)::int AS n FROM cash_sessions
                   WHERE store_id = $1 AND status = 'closed' AND closed_at >= $2 AND closed_at < $3`, [storeId, start, end]),
-        db.query(`SELECT stock, reorder_point FROM products WHERE store_id = $1 AND status = 'active' AND COALESCE(track_stock, TRUE)`, [storeId]),
+        restockList(storeId),
         stockHealth(storeId),
     ]);
     const st = store.rows[0] || {};
@@ -272,7 +273,7 @@ export const daySummary = async (storeId: string, localDate: string) => {
         profit: day.profit.grossProfit,
         cashVariance: till.rows[0].n > 0 ? Number(till.rows[0].v) || 0 : null,
         topItems: items.rows.map((r: any) => ({ name: r.name, quantity: Number(r.qty) || 0 })),
-        lowStockCount: stockRows.rows.filter((r: any) => isLow({ stock: r.stock, reorderPoint: r.reorder_point }, st.low_stock_threshold)).length,
+        lowStockCount: restock.length,
         issueCount: issues.filter(i => i.severity !== 'low').length,
     }) };
 };

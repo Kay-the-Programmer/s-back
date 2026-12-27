@@ -29,6 +29,7 @@ import { isModuleEnabled } from './entitlements.service';
 import { MODULES } from './plans';
 import { NOT_CANCELLED, LINE_REVENUE, LINE_QUANTITY, SALE_NET_OF_REFUNDS } from '../utils/revenue';
 import { lowStockSql, stockRetailSql, stockValueSql } from './reorder';
+import { restockList } from './restock.service';
 import { CUSTOMERS_OWE_SQL, SUPPLIER_BILLS_OWED_SQL } from './receivables';
 import { expiringBatches } from './inventory-depth.service';
 import { getDayStartHour } from '../utils/dayStart';
@@ -66,7 +67,7 @@ export interface MetricValue {
     /** Web route of the filtered list this number stands for. */
     href?: string;
     series?: { label: string; value: number }[];
-    items?: { id: string; name: string; value: number; units?: number; note?: string; href?: string }[];
+    items?: { id: string; name: string; value: number; units?: number; perDay?: number; note?: string; href?: string }[];
     attention?: AttentionItem | null;
 }
 
@@ -184,6 +185,9 @@ const stockCounts = (ctx: MetricContext) => ctx.memo('stock', async () => {
     );
     return { low: n(r.low), out: n(r.out), valueCost: round2(n(r.value_cost)), valueRetail: round2(n(r.value_retail)), missingCost: n(r.missing_cost) };
 });
+
+/** Low stock that still sells: what a reminder is about. The counts beside it are of everything low. */
+const toRestock = (ctx: MetricContext) => ctx.memo('restock', () => restockList(ctx.storeId));
 
 /** Trend buckets that match the window: hours for a day, days, weeks, months. */
 const trendSeries = async (ctx: MetricContext, figure: 'revenue' | 'profit') => {
@@ -462,10 +466,11 @@ export const METRICS: MetricDef[] = [
         key: 'low_stock', label: 'Running low', format: 'count', scopes: ['home', 'inventory', 'procure'], requires: ['inventory:read'],
         async compute(ctx) {
             const s = await stockCounts(ctx);
+            const soon = (await toRestock(ctx)).filter(i => i.stock > 0).length;
             return {
                 value: s.low, tone: s.low > 0 ? 'warn' : 'good', href: '/inv/items?filter=low',
                 note: s.out > 0 ? `plus ${s.out} already out` : 'at or below reorder point',
-                attention: s.low > 0 ? { key: 'low_stock', severity: 'warn', message: `${s.low} item${s.low === 1 ? ' is' : 's are'} running low`, href: '/inv/items?filter=low' } : null,
+                attention: soon > 0 ? { key: 'low_stock', severity: 'warn', message: `${plural(soon, 'item')} that sell${soon === 1 ? 's' : ''} will run out soon`, href: '/inv/items?filter=low' } : null,
             };
         },
     },
@@ -473,9 +478,22 @@ export const METRICS: MetricDef[] = [
         key: 'out_of_stock', label: 'Out of stock', format: 'count', scopes: ['home', 'inventory'], requires: ['inventory:read'],
         async compute(ctx) {
             const s = await stockCounts(ctx);
+            const gone = (await toRestock(ctx)).filter(i => i.stock <= 0).length;
             return {
                 value: s.out, tone: s.out > 0 ? 'danger' : 'good', href: '/inv/items?filter=out',
-                attention: s.out > 0 ? { key: 'out_of_stock', severity: 'danger', message: `${s.out} item${s.out === 1 ? ' is' : 's are'} out of stock`, href: '/inv/items?filter=out' } : null,
+                attention: gone > 0 ? { key: 'out_of_stock', severity: 'danger', message: `${plural(gone, 'item')} that sell${gone === 1 ? 's' : ''} ${gone === 1 ? 'is' : 'are'} out of stock`, href: '/inv/items?filter=out' } : null,
+            };
+        },
+    },
+    {
+        // Asked for by name: the list a stock reminder opens.
+        key: 'restock', label: 'Buy soon', format: 'count', scopes: [], requires: ['inventory:read'],
+        async compute(ctx) {
+            const list = await toRestock(ctx);
+            return {
+                value: list.length, tone: list.length ? 'warn' : 'good', href: '/inv/items?filter=low',
+                // value: days left. units: what is on the shelf. perDay: how fast it goes.
+                items: list.slice(0, 50).map(i => ({ id: i.id, name: i.name, value: i.daysLeft, units: i.stock, perDay: i.perDay })),
             };
         },
     },

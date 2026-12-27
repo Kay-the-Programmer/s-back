@@ -337,6 +337,37 @@ const run = async () => {
     check('an unknown key is reported, not a 500',
         unknown.status === 200 && (unknown.data?.withheld || []).some(w => w.key === 'not_a_metric' && w.reason === 'unknown'));
     check('no token, no figures', (await req('GET', '/metrics')).status === 401);
+
+    // E: a reminder is only for low stock that still sells. The empty shelf
+    // was never sold and Store-Low sold once, so neither is worth a word.
+    const about = (d, key) => (d?.attention || []).find(a => a.key === key);
+    check('E: nobody is reminded of low stock that does not sell',
+        !about(home.data, 'low_stock') && !about(home.data, 'out_of_stock'), JSON.stringify(home.data?.attention));
+    for (const [i, days] of [2, 5].entries()) {
+        await sale({ id: `E${i}-${RUN}`, at: `NOW() - INTERVAL '${days} days'`, subtotal: 920, lines: [
+            { product: P_STORELOW, qty: 20, price: 40, cost: 25 }, { product: P_OUT, qty: 3, price: 40, cost: 25 }] });
+    }
+    const wanted = await req('GET', '/metrics?keys=low_stock,out_of_stock,restock&attention=1', null, OH);
+    check('E: what sells is in the list, soonest gone first',
+        wanted.data?.metrics?.restock?.items?.map(i => i.name).join() === 'Empty Shelf,Store-Low', JSON.stringify(wanted.data?.metrics?.restock));
+    check('E: it says how fast it goes and what is left',
+        wanted.data?.metrics?.restock?.items?.[1]?.units === 8 && wanted.data?.metrics?.restock?.items?.[1]?.perDay === 1.37);
+    check('E: and is reminded of', !!about(wanted.data, 'low_stock') && !!about(wanted.data, 'out_of_stock'));
+    // Sold down to its level: one message. Sold again below it: none.
+    const sell = (stock, n) => db.query('UPDATE products SET stock = $2 WHERE id = $1', [P_STORELOW, stock]).then(() =>
+        req('POST', '/sales', {
+            cart: [{ productId: P_STORELOW, name: 'Store-Low', quantity: n, price: 40, stock }], total: 40 * n, subtotal: 40 * n,
+            tax: 0, discount: 0, storeCreditUsed: 0, refundStatus: 'none', paymentStatus: 'paid', amountPaid: 40 * n,
+            payments: [{ amount: 40 * n, method: 'Cash' }],
+        }, OH));
+    const inbox = async () => Number((await db.query(
+        `SELECT COUNT(*)::int AS c FROM notifications WHERE store_id = $1 AND title = 'Time to buy more'`, [STORE])).rows[0].c);
+    const settle = () => new Promise(r => setTimeout(r, 1200));
+    const first = await sell(11, 1); await settle();
+    const after = await inbox();
+    check('E: running low is told', first.status === 201 && after > 0, `status=${first.status} ${JSON.stringify(first.data).slice(0, 200)} n=${after}`);
+    await sell(9, 1); await settle();
+    check('E: and not told again on the next sale', await inbox() === after, `n=${await inbox()}`);
 };
 
 run()

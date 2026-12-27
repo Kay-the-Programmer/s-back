@@ -27,6 +27,9 @@ import { notifyStoreOwner, sendTemplatedEmail } from '../services/email-template
 import { claimGatewayPayments, sendGatewayError, verifyGatewayPayments } from '../services/gateway-payments';
 import { applyExchangeCredit, ExchangeCreditError } from '../services/exchange-credit';
 import { awardPointsForSale } from '../services/loyalty.service';
+import { thresholdFor } from '../services/reorder';
+import { justRanLow } from '../services/restock';
+import { tellRanLow } from '../services/restock.service';
 import SocketService from '../services/socket.service';
 import { notCancelledFor, periodBounds } from '../utils/revenue';
 import { cancelSaleInTx, CancelRefusedError } from '../services/sale-cancel.service';
@@ -856,7 +859,8 @@ export const createSale = async (req: express.Request, res: express.Response) =>
         // the moment of sale.
         const productIds = [...new Set(saleData.cart.map(i => String(i.productId)))].sort();
         const productsResult = await client.query(
-            `SELECT id, name, cost_price, stock, reorder_point, track_stock, item_kind
+            `SELECT id, name, cost_price, stock, reorder_point, track_stock, item_kind,
+                    (SELECT low_stock_threshold FROM store_settings WHERE store_id = $2) AS store_threshold
                FROM products WHERE id = ANY($1::text[]) AND store_id = $2
               ORDER BY id FOR UPDATE`,
             [productIds, storeId],
@@ -915,7 +919,7 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             qtyByProduct.set(id, (qtyByProduct.get(id) || 0) + Number(item.quantity));
         }
         const stockIds = [...qtyByProduct.keys()].sort();
-        const lowStock: { name: string; stock: number; reorderPoint: number }[] = [];
+        const ranLow: { id: string; reorderPoint: number }[] = [];
         if (stockIds.length) {
             const moved = await client.query(
                 `UPDATE products p SET stock = p.stock - v.qty
@@ -927,8 +931,9 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             for (const row of moved.rows) {
                 const product = productMap.get(row.id);
                 const newStock = parseFloat(row.stock);
-                if (product && product.reorder_point !== null && newStock <= parseFloat(product.reorder_point)) {
-                    lowStock.push({ name: product.name, stock: newStock, reorderPoint: parseFloat(product.reorder_point) });
+                const reorderPoint = thresholdFor(product?.reorder_point, product?.store_threshold);
+                if (product && justRanLow(newStock + qtyByProduct.get(row.id)!, newStock, reorderPoint)) {
+                    ranLow.push({ id: row.id, reorderPoint });
                 }
             }
 
@@ -1043,20 +1048,16 @@ export const createSale = async (req: express.Request, res: express.Response) =>
             void (async () => {
                 const { pushService } = await import('../services/push.service');
 
-                for (const low of lowStock) {
-                    try {
-                        await pushService.sendToStore(storeId, {
-                            title: 'Low Stock Alert ⚠️',
-                            body: `Low stock: ${low.name} (${low.stock} left). Reorder at: ${low.reorderPoint}.`,
-                            url: `/inventory`,
-                        }, ['admin', 'inventory_manager', 'staff']);
+                try {
+                    const wanted = await tellRanLow(storeId, ranLow.map(l => l.id), ['admin', 'inventory_manager', 'staff']);
+                    for (const item of wanted) {
                         await notifyStoreOwner('LOW_STOCK_ALERT', storeId, {
-                            productName: low.name,
-                            currentStock: low.stock,
-                            reorderPoint: low.reorderPoint,
+                            productName: item.name,
+                            currentStock: item.stock,
+                            reorderPoint: ranLow.find(l => l.id === item.id)!.reorderPoint,
                         });
-                    } catch (e) { console.error('Low stock notification failed', e); }
-                }
+                    }
+                } catch (e) { console.error('Low stock notification failed', e); }
 
                 try {
                     await pushService.sendToStore(storeId, {
