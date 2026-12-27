@@ -133,6 +133,11 @@ const run = async () => {
     const oldFeed = (await req('GET', `/sales?startDate=${today}&endDate=${today}`)).data;
     const legacy = (oldFeed.items || oldFeed.sales || oldFeed)[0];
     check('GET /sales still answers the other apps as before (net of refunds)', near(legacy.total, 208.8), legacy.total);
+    // What the phone asks for a period it holds only part of.
+    const period = async (extra = '') => (await req('GET', `/sales?startDate=${today}&endDate=${today}&limit=1${extra}`)).data;
+    const first = await period('&summary=1');
+    check('one page can carry what the whole period comes to', first.summary?.count === 1 && near(first.summary.kept, 208.8), JSON.stringify(first.summary));
+    check('and only when it is asked for', (await period()).summary === undefined);
 
     // ── Cancelled the same day: no trace ──
     await cancel(await sell(SHOP, 100, 2));
@@ -181,6 +186,15 @@ const run = async () => {
     await db.query(`UPDATE products SET stock = stock + 10 WHERE id = $1`, [PID[SHOP]]);
     const apart = (await metrics(today, today)).metrics.discrepancies;
     check('stock that differs from the books is a second one, as of now', apart.value === 2 && apart.items.some(i => i.id === 'books_inventory' && i.note === 'as of now'), JSON.stringify(apart.items));
+
+    // ── The total of a period, against its sales one by one ──
+    const extraSale = await sell(SHOP, 100, 1); await cancel(extraSale); await sell(SHOP, 100, 2);
+    const all = (await req('GET', `/sales?startDate=${lastMonth}-01&endDate=${today}&limit=200`)).data.items;
+    const live = all.filter(s => s.fulfillmentStatus !== 'cancelled');
+    const whole = (await req('GET', `/sales?startDate=${lastMonth}-01&endDate=${today}&limit=1&summary=1`)).data;
+    check('the period total is every sale but the cancelled ones, after refunds',
+        live.length < all.length && whole.items.length === 1 && whole.total === all.length && whole.summary.count === live.length
+        && near(whole.summary.kept, sum(live.map(s => Number(s.total) + Number(s.storeCreditUsed || 0)))), JSON.stringify([whole.summary, all.length, live.length]));
 
     // ── A cashier ──
     const owner = H; H = cashier;

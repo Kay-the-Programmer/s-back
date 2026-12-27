@@ -138,7 +138,7 @@ export const getSales = async (req: express.Request, res: express.Response) => {
                COALESCE(json_agg(DISTINCT pay.*) FILTER (WHERE pay.id IS NOT NULL), '[]') as payments
         ${baseQuery}
         GROUP BY s.transaction_id, ret.total_refunded, ret.on_account, cust.name
-        ORDER BY s.timestamp DESC
+        ORDER BY s.timestamp DESC, s.transaction_id
     `;
 
     const usePagination = !!limitNum && limitNum! > 0;
@@ -161,11 +161,28 @@ export const getSales = async (req: express.Request, res: express.Response) => {
             selectQuery += ' LIMIT 1000';
         }
 
-        const result = await db.query(selectQuery, params);
+        // `?summary=1`: what ALL the matching sales come to, for a device that
+        // holds only some of them. Each at what is left after refunds, store
+        // credit included; a cancelled sale counts for nothing. The same rule as
+        // the phone's `SaleRecord.amountKept`.
+        const wantsSummary = usePagination && req.query.summary === '1';
+        const [result, sums] = await Promise.all([
+            db.query(selectQuery, params),
+            wantsSummary ? db.query(`
+                SELECT COUNT(*)::int AS count,
+                       COALESCE(SUM(s.total + COALESCE(s.store_credit_used, 0) - COALESCE(ret.total_refunded, 0)), 0) AS kept
+                  FROM sales s
+                  LEFT JOIN (SELECT original_sale_id, ${REFUNDS_OF_SALE} FROM returns WHERE store_id = $1 GROUP BY original_sale_id) ret
+                         ON ret.original_sale_id = s.transaction_id
+                 WHERE ${whereClauses.join(' AND ')} AND ${notCancelledFor()}`, params) : null,
+        ]);
         const rows = toCamelCase(result.rows);
 
         if (usePagination) {
-            res.status(200).json({ items: rows, total, page: Math.max(1, pageNum || 1), limit: limitNum });
+            res.status(200).json({
+                items: rows, total, page: Math.max(1, pageNum || 1), limit: limitNum,
+                ...(sums ? { summary: { count: sums.rows[0].count, kept: round2(Number(sums.rows[0].kept)) } } : {}),
+            });
         } else {
             res.status(200).json(rows);
         }
