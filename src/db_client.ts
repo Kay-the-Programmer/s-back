@@ -85,7 +85,7 @@ const reportPool = new Pool({
 
 const reporting = new AsyncLocalStorage<boolean>();
 
-/** Every `db.query` made by `work`, however deep, takes the report lane. */
+/** Every `db.query` made inside `work()`, however deep, takes the report lane. */
 export const asReport = <T>(work: () => T): T => reporting.run(true, work);
 
 /** Put before a report's handler (and after its permission checks). Reads only. */

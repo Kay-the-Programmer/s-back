@@ -1,4 +1,4 @@
-import dns from 'dns';
+import dns from 'node:dns';
 import express from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { noteSecurity } from './security-log.service';
