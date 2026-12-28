@@ -76,14 +76,18 @@ jobs:
       # long-lived dev database and breaks every fresh deployment. That is
       # exactly how payments.webhook_processed_at went missing.
       #
-      # In two halves with a restart between: every suite calls from one
+      # In three parts with a restart between: every suite calls from one
       # address, and together they pass the API's limit of 1500 requests in
       # five minutes. A restart starts the count again, so the limit itself
       # stays as it is in production.
+      #
+      # The suites run on the shops' clock and the server on UTC, as in
+      # production. On UTC a suite's "today" is the shops' yesterday from 22:00
+      # to midnight, and every figure it asks for comes back empty.
       - name: Boot backend and run every suite
         run: |
           status=0
-          for part in 1 2; do
+          for part in 1 2 3; do
             node dist/index.js >> server.log 2>&1 &
             pid=$!
             for i in $(seq 1 45); do
@@ -100,7 +104,7 @@ jobs:
             done
             # Steps run under `bash -e`, so a bare failing command would abort
             # here and skip the cleanup. Capture the status instead.
-            node scripts/run-all-tests.mjs --part=$part/2 || status=1
+            TZ=Africa/Lusaka node scripts/run-all-tests.mjs --part=$part/3 || status=1
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           done
